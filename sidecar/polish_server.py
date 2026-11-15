@@ -1,4 +1,11 @@
 #!/usr/bin/env python3
+# The engine runs this with `uv run --frozen --script`: these dependencies resolve only from
+# polish_server.py.lock next to this file, every wheel sha256-checked (`uv lock --script` to
+# update; tests/test_sidecar_locks.py checks the lock matches this block and the engine's pin).
+# /// script
+# requires-python = "==3.12.*"
+# dependencies = ["mlx-lm==0.31.3"]
+# ///
 """JSONL correction sidecar: load the pinned MLX correction model, polish transcripts.
 
 Speaks the same line protocol the engine already used for the correction stage:
@@ -120,7 +127,7 @@ GUARD_MIN_WORDS = 8
 POLISH_MLX_CACHE_LIMIT = 1 << 30
 WRITING_MODE_BY_CATEGORY = {
     "chat": "casual",  # personal chat: Discord, iMessage, WhatsApp
-    "work_chat": "formal",  # Slack, Teams, Google Chat
+    "work_chat": "casual",  # Slack, Teams, Google Chat: a chat message at work is still one
     "email": "formal",
     "ai_prompt": "prompt",
     "code": "prompt",  # terminals and editors: mostly prompts to a coding agent
@@ -525,19 +532,34 @@ def _gigabytes(size: int) -> str:
 
 
 def resolve_model_dir(model: str, revision: str) -> str:
-    """A local directory as it is; otherwise the pinned snapshot, from the cache
-    when it is complete (no network at all), else downloaded with progress."""
+    """A local directory as it is; otherwise the pinned snapshot (model_pins.json),
+    from the cache when it is complete (no network at all), else downloaded with
+    progress, and sha256-checked before it is used."""
     if os.path.isdir(model):
         return model
-    from huggingface_hub import snapshot_download
-
     try:
-        cached = snapshot_download(model, revision=revision, local_files_only=True)
-        if snapshot_is_complete(cached):
-            return cached
-    except Exception:  # noqa: BLE001, S110 - not cached yet
-        pass
-    return download_with_progress(model, revision)
+        from model_pins import verified_snapshot
+    except ImportError:
+        from sidecar.model_pins import verified_snapshot
+
+    def cached_or_download() -> str:
+        from huggingface_hub import snapshot_download
+
+        try:
+            cached = snapshot_download(model, revision=revision, local_files_only=True)
+            if snapshot_is_complete(cached):
+                return cached
+        except Exception:  # noqa: BLE001, S110 - not cached yet
+            pass
+        return download_with_progress(model, revision)
+
+    return verified_snapshot(
+        model,
+        revision,
+        cached_or_download,
+        label="correction model",
+        refetch=lambda: download_with_progress(model, revision),
+    )
 
 
 def download_with_progress(model: str, revision: str) -> str:

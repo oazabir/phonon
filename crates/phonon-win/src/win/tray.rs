@@ -46,11 +46,22 @@ const WM_COPILOT: u32 = WM_APP + 3;
 const ID_TOGGLE: usize = 1;
 const ID_OPEN_FOLDER: usize = 2;
 const ID_QUIT: usize = 3;
+const ID_HISTORY: usize = 4;
+const ID_CLEAR_HISTORY: usize = 5;
+const ID_SETTINGS: usize = 6;
+/// "Download Phonon X..." once an update check found a newer release (`update::available`).
+const ID_UPDATE: usize = 7;
+/// "Copy last dictation": the last dictation's text, held in memory only.
+const ID_COPY_LAST: usize = 8;
+/// "Recent dictations" submenu items: ID_RECENT + index into the recent list.
+const ID_RECENT: usize = 300;
 /// "Dictation key" submenu items: ID_KEY + index into `hook::CHOICES`.
 const ID_KEY: usize = 100;
+/// "Writing mode" submenu items: ID_MODE + index into `polish::MODES`.
+const ID_MODE: usize = 200;
 
 /// What the user picked from the menu.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     /// Start or stop dictation without touching the keyboard.
     Toggle,
@@ -60,7 +71,43 @@ pub enum Command {
     Quit,
     /// The dictation key changed (menu pick or Copilot-key fallback).
     KeyChanged,
+    /// Turn local history on or off.
+    ToggleHistory,
+    /// Delete the history log and the kept recordings.
+    ClearHistory,
+    /// Copy this text to the clipboard: the full text of the "Recent dictations"
+    /// item clicked, or the last dictation.
+    CopyRecent(String),
 }
+
+/// Local history as the menu shows it; the worker thread owns the files and
+/// refreshes this with `set_history`, so opening the menu reads no file.
+static HISTORY_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static RECENT: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Show history as on or off, with these recent dictations (newest first).
+pub fn set_history(on: bool, recent: Vec<String>) {
+    HISTORY_ON.store(on, std::sync::atomic::Ordering::Relaxed);
+    if let Ok(mut list) = RECENT.lock() {
+        *list = recent;
+    }
+}
+
+/// The last dictation's final text, for "Copy last dictation": in memory only,
+/// whatever Keep history says, so a paste that went nowhere is never lost and
+/// nothing is written to disk. Gone when Phonon quits.
+static LAST: Mutex<Option<String>> = Mutex::new(None);
+
+/// Remember (or, with `None`, forget) the last dictation.
+pub fn set_last(text: Option<String>) {
+    if let Ok(mut last) = LAST.lock() {
+        *last = text;
+    }
+}
+
+/// The recent list as the open (or last opened) menu listed it: a click on item
+/// `ID_RECENT + i` copies item `i` of this, never of the live `RECENT`.
+static SHOWN: Mutex<crate::history::Shown> = Mutex::new(crate::history::Shown::EMPTY);
 
 static TRAY: OnceLock<Mutex<TrayHandle>> = OnceLock::new();
 static COMMANDS: OnceLock<Mutex<Sender<Command>>> = OnceLock::new();
@@ -276,13 +323,31 @@ fn pick_key(index: usize) {
             let label = super::hook::key_label(code);
             notify(
                 &format!("Dictation key: {label}"),
-                &format!("Hold {label} to dictate, or tap it to start and tap again to stop."),
+                &format!("Hold {label} to dictate, or tap to toggle."),
                 false,
             );
             send(Command::KeyChanged);
         }
         Err(error) => notify(
             "Phonon could not change the key",
+            &format!("{error:#}"),
+            true,
+        ),
+    }
+}
+
+fn pick_mode(index: usize) {
+    let Some(mode) = crate::mode::names().nth(index) else {
+        return;
+    };
+    match crate::mode::choose(mode) {
+        Ok(()) => notify(
+            &format!("Writing mode: {}", crate::mode::label(mode)),
+            "Applies from the next dictation.",
+            false,
+        ),
+        Err(error) => notify(
+            "Phonon could not change the writing mode",
             &format!("{error:#}"),
             true,
         ),
@@ -365,6 +430,56 @@ fn send(command: Command) {
     }
 }
 
+/// A menu label shows `&` as an underline marker; `&&` is a literal one.
+fn menu_text(text: &str) -> String {
+    text.replace('&', "&&")
+}
+
+/// "Keep history", "Recent dictations" and "Clear history". AppendMenuW copies
+/// each label, so the buffers may go when this returns.
+fn append_history_items(menu: HMENU) {
+    let on = HISTORY_ON.load(std::sync::atomic::Ordering::Relaxed);
+    let shown = RECENT
+        .lock()
+        .map(|list| crate::history::Shown::of(&list))
+        .unwrap_or_default();
+    let recent: Vec<Vec<u16>> = shown
+        .labels()
+        .iter()
+        .map(|label| wide(&menu_text(label)))
+        .collect();
+    if let Ok(mut slot) = SHOWN.lock() {
+        *slot = shown;
+    }
+    let keep = wide("Keep history");
+    let recent_title = wide("Recent dictations");
+    let empty = wide(if on {
+        "Nothing yet"
+    } else {
+        "Turn on Keep history to list them"
+    });
+    let clear = wide("Clear history");
+    unsafe {
+        let submenu: HMENU = CreatePopupMenu();
+        if recent.is_empty() {
+            AppendMenuW(submenu, MF_STRING | MF_GRAYED, 0, empty.as_ptr());
+        }
+        for (index, label) in recent.iter().enumerate() {
+            AppendMenuW(submenu, MF_STRING, ID_RECENT + index, label.as_ptr());
+        }
+        AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+        let checked = if on { MF_CHECKED } else { 0 };
+        AppendMenuW(menu, MF_STRING | checked, ID_HISTORY, keep.as_ptr());
+        AppendMenuW(
+            menu,
+            MF_STRING | MF_POPUP,
+            submenu as usize,
+            recent_title.as_ptr(),
+        );
+        AppendMenuW(menu, MF_STRING, ID_CLEAR_HISTORY, clear.as_ptr());
+    }
+}
+
 fn show_menu(hwnd: HWND) {
     let menu: HMENU = unsafe { CreatePopupMenu() };
     if menu.is_null() {
@@ -372,8 +487,13 @@ fn show_menu(hwnd: HWND) {
     }
     let heading = wide(&format!("Phonon: {}", status()));
     let toggle = wide("Start or stop dictation");
+    let copy_last = wide("Copy last dictation");
+    let has_last = LAST.lock().map(|last| last.is_some()).unwrap_or(false);
     let folder = wide("Open the Phonon folder");
+    let settings = wide("Settings\u{2026}");
     let quit = wide("Quit Phonon");
+    let update = crate::update::available()
+        .map(|found| wide(&format!("Download Phonon {}\u{2026}", found.title)));
     let keys_title = wide(&format!("Dictation key: {}", super::hook::current_key().0));
     let keys: HMENU = unsafe { CreatePopupMenu() };
     let (_, current) = super::hook::current_key();
@@ -381,10 +501,20 @@ fn show_menu(hwnd: HWND) {
         .iter()
         .map(|(_, code)| wide(super::hook::key_label(*code)))
         .collect();
+    let mode = crate::mode::current();
+    let modes_title = wide(&format!("Writing mode: {}", crate::mode::label(mode)));
+    let modes: HMENU = unsafe { CreatePopupMenu() };
+    let mode_labels: Vec<(&str, Vec<u16>)> = crate::mode::names()
+        .map(|name| (name, wide(&crate::mode::menu_label(name))))
+        .collect();
     unsafe {
         for (index, ((_, code), label)) in super::hook::CHOICES.iter().zip(&labels).enumerate() {
             let checked = if *code == current { MF_CHECKED } else { 0 };
             AppendMenuW(keys, MF_STRING | checked, ID_KEY + index, label.as_ptr());
+        }
+        for (index, (name, label)) in mode_labels.iter().enumerate() {
+            let checked = if *name == mode { MF_CHECKED } else { 0 };
+            AppendMenuW(modes, MF_STRING | checked, ID_MODE + index, label.as_ptr());
         }
         AppendMenuW(
             menu,
@@ -394,14 +524,27 @@ fn show_menu(hwnd: HWND) {
         );
         AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
         AppendMenuW(menu, MF_STRING, ID_TOGGLE, toggle.as_ptr());
+        let greyed = if has_last { 0 } else { MF_GRAYED };
+        AppendMenuW(menu, MF_STRING | greyed, ID_COPY_LAST, copy_last.as_ptr());
         AppendMenuW(
             menu,
             MF_STRING | MF_POPUP,
             keys as usize,
             keys_title.as_ptr(),
         );
+        AppendMenuW(
+            menu,
+            MF_STRING | MF_POPUP,
+            modes as usize,
+            modes_title.as_ptr(),
+        );
+        AppendMenuW(menu, MF_STRING, ID_SETTINGS, settings.as_ptr());
         AppendMenuW(menu, MF_STRING, ID_OPEN_FOLDER, folder.as_ptr());
+        append_history_items(menu);
         AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+        if let Some(update) = &update {
+            AppendMenuW(menu, MF_STRING, ID_UPDATE, update.as_ptr());
+        }
         AppendMenuW(menu, MF_STRING, ID_QUIT, quit.as_ptr());
 
         let mut point: POINT = std::mem::zeroed();
@@ -440,8 +583,34 @@ unsafe extern "system" fn window_proc(
                 ID_TOGGLE => send(Command::Toggle),
                 ID_OPEN_FOLDER => send(Command::OpenFolder),
                 ID_QUIT => send(Command::Quit),
+                ID_HISTORY => send(Command::ToggleHistory),
+                ID_CLEAR_HISTORY => send(Command::ClearHistory),
+                ID_UPDATE => {
+                    if let Some(found) = crate::update::available() {
+                        crate::update::open_page(&found.page);
+                    }
+                }
+                // A separate process, started off this thread (it runs the keyboard hook).
+                ID_SETTINGS => {
+                    std::thread::spawn(crate::window::open);
+                }
+                ID_COPY_LAST => {
+                    let text = LAST.lock().ok().and_then(|last| last.clone());
+                    if let Some(text) = text {
+                        send(Command::CopyRecent(text))
+                    }
+                }
+                id if (ID_RECENT..ID_RECENT + crate::history::RECENT).contains(&id) => {
+                    let text = SHOWN.lock().ok().and_then(|s| s.text(id - ID_RECENT));
+                    if let Some(text) = text {
+                        send(Command::CopyRecent(text))
+                    }
+                }
                 id if (ID_KEY..ID_KEY + super::hook::CHOICES.len()).contains(&id) => {
                     pick_key(id - ID_KEY)
+                }
+                id if (ID_MODE..ID_MODE + crate::polish::MODES.len()).contains(&id) => {
+                    pick_mode(id - ID_MODE)
                 }
                 _ => {}
             }

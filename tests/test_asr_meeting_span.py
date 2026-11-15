@@ -64,6 +64,19 @@ def test_read_span_without_a_covering_chunk_fails():
         read_span([], 0, 10)
 
 
+def test_a_16k_track_reaches_the_model_as_recorded(tmp_path):
+    # meetings since 2026-11-10 are recorded at the model's rate: no resampling at all
+    a = _chunk(tmp_path / "0000.wav", range(-5, 5), rate=16_000)
+    b = _chunk(tmp_path / "0001.wav", range(5, 15), rate=16_000)
+    chunks = [{"path": a, "start_sample": 0}, {"path": b, "start_sample": 10}]
+
+    samples, rate = read_span(chunks, 3, 17)
+
+    assert rate == 16_000
+    assert resample_linear(samples, rate, 16_000) is samples
+    assert (samples * 32768).round().tolist() == list(range(-2, 12))
+
+
 def test_resample_linear_takes_48k_to_16k_and_keeps_16k():
     tone = np.sin(np.arange(48_000) / 48_000 * 2 * np.pi * 200).astype(np.float32)
 
@@ -102,6 +115,32 @@ def test_sentences_of_keeps_times_and_drops_empty_sentences():
         {"start": 2.0, "end": 2.0, "text": "Next one"},
     ]
     assert sentences_of(types.SimpleNamespace(text="no sentences")) == []
+
+
+def test_sentences_carry_their_words_grouped_from_tokens():
+    def token(text, start, duration):
+        return types.SimpleNamespace(text=text, start=start, end=start + duration)
+
+    sentence = types.SimpleNamespace(
+        text=" Send the inv oice.",
+        start=1.0,
+        end=2.2,
+        tokens=[
+            token(" Send", 1.0, 0.3),
+            token(" the", 1.32, 0.1),
+            token(" inv", 1.5, 0.2),
+            token("oice", 1.7, 0.3),
+            token(".", 2.0, 0.2),
+        ],
+    )
+
+    [row] = sentences_of(types.SimpleNamespace(sentences=[sentence]))
+
+    assert row["words"] == [
+        {"start": 1.0, "end": 1.3, "text": "Send"},
+        {"start": 1.32, "end": 1.42, "text": "the"},
+        {"start": 1.5, "end": 2.2, "text": "invoice."},
+    ]
 
 
 def test_model_label_never_carries_a_local_path(tmp_path):

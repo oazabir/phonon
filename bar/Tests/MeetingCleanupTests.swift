@@ -107,8 +107,41 @@ final class MeetingCleanupTests: XCTestCase {
                 XCTAssertTrue(item.output.contains("TL;DR:"), "the answer had one to strip: \(item.id)")
             case .rejected(let reason):
                 XCTAssertEqual(reason, item.verdict, item.id)
+            case .mixed:
+                XCTFail("one answer is never mixed: \(item.id)")
             }
         }
+    }
+
+    /// N13: a kept line must not be glued onto an earlier filler line of the same speaker. The
+    /// answer below dropped "Right." and kept every word; the greedy walk matched Speaker 2's
+    /// line to "Right." and then called the real line lost.
+    func testAKeptLineIsNotGluedOntoAnEarlierFillerLineOfTheSameSpeaker() {
+        let input = chunk(
+            "Speaker 1: We should ship on Friday because the build is green and QA signed off.\n"
+                + "Speaker 2: Right.\n"
+                + "Speaker 2: I agree, Friday works for the whole team and for the release notes.")
+        let output =
+            "Speaker 1: We should ship on Friday because the build is green and QA signed off.\n"
+            + "Speaker 2: I agree, Friday works for the whole team and for the release notes.\nTL;DR: ship Friday."
+        guard case .cleaned(let lines) = MeetingCleanupValidator.check(input, output: output) else {
+            return XCTFail("a correct answer is accepted")
+        }
+        XCTAssertNil(lines[1], "the filler line is the one dropped")
+        XCTAssertEqual(lines[2], "I agree, Friday works for the whole team and for the release notes.")
+        // still rejected: a real line dropped, and lines out of order
+        let lost = "Speaker 1: We should ship on Friday because the build is green and QA signed off.\nSpeaker 2: Right."
+        XCTAssertEqual(MeetingCleanupValidator.check(input, output: lost), .rejected("speaker line lost"))
+        let swapped =
+            "Speaker 2: I agree, Friday works for the whole team and for the release notes.\n"
+            + "Speaker 1: We should ship on Friday because the build is green and QA signed off."
+        XCTAssertEqual(MeetingCleanupValidator.check(input, output: swapped), .rejected("speaker order"))
+        // of two same-label lines the answer line goes to the one it shares its words with
+        let twice = chunk("Speaker 1: Okay.\nSpeaker 1: Okay so the budget is fine for the next quarter.")
+        guard case .cleaned(let picked) = MeetingCleanupValidator.check(
+            twice, output: "Speaker 1: The budget is fine for the next quarter.")
+        else { return XCTFail("accepted") }
+        XCTAssertEqual(picked, [nil, "The budget is fine for the next quarter."])
     }
 
     func testTheTLDRIsStrippedAndFillerOnlyLinesMayBeDropped() {
@@ -302,7 +335,11 @@ final class MeetingCleanupTests: XCTestCase {
             XCTAssertEqual(component.asset.sha256.count, 64)
             XCTAssertGreaterThan(component.asset.bytes, 0)
         }
-        XCTAssertNil(MeetingCleanupManifest.adapter.asset.url, "not published yet")
+        // published, and pinned to a commit rather than a branch
+        let adapterURL = try XCTUnwrap(MeetingCleanupManifest.adapter.asset.url).absoluteString
+        XCTAssertTrue(adapterURL.hasPrefix("https://huggingface.co/Infatoshi/phonon-refiner-1.7b/resolve/"))
+        XCTAssertFalse(adapterURL.contains("/resolve/main/"))
+        XCTAssertTrue(adapterURL.hasSuffix("/" + MeetingCleanupManifest.adapter.asset.name))
         let candidates = MeetingCleanupManifest.baseCandidates(support: directory, environment: ["HF_HUB_CACHE": "/hub"])
         XCTAssertEqual(
             candidates.last?.path,
@@ -587,9 +624,11 @@ final class MeetingCleanerTests: XCTestCase {
         let chunks = MeetingCleanupChunker.chunks(transcript.turns)
         let runtime = FakeRuntime()
         let normal = runtime.answer
+        let halves = try XCTUnwrap(MeetingCleanupChunker.halves(chunks[0]))
+        let firstChunk = [chunks[0].prompt, halves.0.prompt, halves.1.prompt]
         runtime.answer = { prompt in
-            // the first chunk's answer loses a speaker line
-            prompt == chunks[0].prompt ? String(prompt.split(separator: "\n").first!) : normal(prompt)
+            // the first chunk's answer loses a speaker line, and so does each half's
+            firstChunk.contains(prompt) ? String(prompt.split(separator: "\n").first!) + "\nSpeaker 9: x" : normal(prompt)
         }
         runtime.failNext = 0
         let cleaner = cleaner(runtime)
@@ -599,6 +638,7 @@ final class MeetingCleanerTests: XCTestCase {
         await waitUntil("finished") { CleanedTranscript.load(from: folder) != nil }
         var cleaned = try XCTUnwrap(CleanedTranscript.load(from: folder))
         XCTAssertEqual(cleaned.rawChunks, 1)
+        XCTAssertEqual(runtime.prompts.count, chunks.count + 2, "the rejected chunk is asked again as two halves")
         let firstTurns = Set(chunks[0].lines.map(\.turn))
         for (index, turn) in cleaned.turns.enumerated() where firstTurns.contains(index) && chunks.count > 1 {
             if turn.source == .raw { XCTAssertEqual(turn.text, transcript.turns[index].text) }
@@ -614,6 +654,64 @@ final class MeetingCleanerTests: XCTestCase {
         cleaned = try XCTUnwrap(CleanedTranscript.load(from: folder))
         XCTAssertEqual(cleaned.rawChunks, 1)
         XCTAssertEqual(runtime.started, 3, "the first start and one restart per failure")
+    }
+
+    /// N13 second pass: a rejected chunk asked again as two halves, each checked by the same
+    /// validator. Both pass: the chunk is cleaned. One fails: only its lines stay raw.
+    @MainActor
+    func testARejectedChunkIsAskedAgainAsTwoHalves() async throws {
+        let (folder, transcript) = try meeting("meeting_halves", turns: 8)
+        let chunks = MeetingCleanupChunker.chunks(transcript.turns)
+        let halves = try XCTUnwrap(MeetingCleanupChunker.halves(chunks[0]))
+        XCTAssertEqual(halves.0.lines + halves.1.lines, chunks[0].lines, "whole lines, none lost or repeated")
+        XCTAssertLessThanOrEqual(abs(halves.0.wordCount - halves.1.wordCount), chunks[0].lines.map(\.wordCount).max()!)
+        XCTAssertNil(MeetingCleanupChunker.halves(CleanupChunk(index: 0, lines: [chunks[0].lines[0]])))
+
+        let runtime = FakeRuntime()
+        let normal = runtime.answer
+        func lose(_ prompt: String) -> String { String(prompt.split(separator: "\n").first!) + "\nSpeaker 9: x" }
+        runtime.answer = { prompt in prompt == chunks[0].prompt ? lose(prompt) : normal(prompt) }
+        let cleaner = cleaner(runtime)
+        cleaner.setEngineReady(true)
+        cleaner.setDictationQuiet(true)
+        cleaner.enqueue(directory: folder)
+        await waitUntil("finished") { CleanedTranscript.load(from: folder) != nil }
+        var cleaned = try XCTUnwrap(CleanedTranscript.load(from: folder))
+        XCTAssertEqual(cleaned.rawChunks, 0, "both halves passed")
+        XCTAssertEqual(Array(runtime.prompts.prefix(3)), [chunks[0].prompt, halves.0.prompt, halves.1.prompt])
+        let firstTurns = Set(chunks[0].lines.map(\.turn))
+        for index in firstTurns { XCTAssertEqual(cleaned.turns[index].source, .cleaned) }
+
+        // the second half fails again: the first half is cleaned, the second keeps its raw lines
+        try FileManager.default.removeItem(at: folder.appendingPathComponent(CleanedTranscript.fileName))
+        runtime.prompts = []
+        runtime.answer = { prompt in
+            prompt == chunks[0].prompt || prompt == halves.1.prompt ? lose(prompt) : normal(prompt)
+        }
+        cleaner.enqueue(directory: folder)
+        await waitUntil("finished again") { CleanedTranscript.load(from: folder) != nil }
+        cleaned = try XCTUnwrap(CleanedTranscript.load(from: folder))
+        XCTAssertEqual(cleaned.rawChunks, 1, "a chunk with any raw line counts as kept raw")
+        for line in halves.0.lines where !halves.1.lines.contains(where: { $0.turn == line.turn }) {
+            XCTAssertEqual(cleaned.turns[line.turn].source, .cleaned)
+        }
+        for line in halves.1.lines where !halves.0.lines.contains(where: { $0.turn == line.turn }) {
+            XCTAssertEqual(cleaned.turns[line.turn].source, .raw)
+            XCTAssertEqual(cleaned.turns[line.turn].text, transcript.turns[line.turn].text)
+        }
+
+        // the combination by itself
+        let a = CleanupOutcome.cleaned(halves.0.lines.map { Optional("c " + $0.text) })
+        let b = CleanupOutcome.rejected("speaker order")
+        guard case .mixed(let lines, let raw, let why) = CleanupOutcome.combine(a, b, halves: halves, original: "x")
+        else { return XCTFail("mixed") }
+        XCTAssertEqual(raw, Array(halves.0.lines.count..<chunks[0].lines.count))
+        XCTAssertEqual(lines.count, chunks[0].lines.count)
+        XCTAssertEqual(why, "speaker order")
+        XCTAssertEqual(CleanupOutcome.combine(b, b, halves: halves, original: "speaker line lost"), .rejected("speaker line lost"))
+        let result = CleanupChunkResult(chunk: 0, outcome: .mixed(lines, raw: raw, reason: why), retried: "x")
+        XCTAssertTrue(result.keptRaw)
+        XCTAssertFalse(CleanupChunkResult(chunk: 0, outcome: a, retried: "x").keptRaw)
     }
 
     @MainActor
@@ -1012,5 +1110,183 @@ final class PinnedDownloaderTests: XCTestCase {
             XCTFail("no sentinel")
         } catch {}
         XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("runtime/wrong").path))
+    }
+}
+
+// MARK: - Recording to cleaned transcript with no click (GOAL N5)
+
+final class MeetingPipelineTests: XCTestCase {
+    private var support: URL!
+    private var meetings: URL { support.appendingPathComponent("Meetings", isDirectory: true) }
+
+    override func setUpWithError() throws {
+        support = FileManager.default.temporaryDirectory
+            .appendingPathComponent("phonon-pipeline-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
+    }
+
+    override func tearDownWithError() throws {
+        try? FileManager.default.removeItem(at: support)
+    }
+
+    /// A stopped recording: metadata only (the stand-in engine never reads audio), 30 s on each
+    /// track at 1 kHz.
+    private func recorded(_ id: String) throws -> URL {
+        let folder = meetings.appendingPathComponent(id, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        var metadata = MeetingMetadata(id: id, startedAt: "2026-11-10T12:00:00Z", startedHostNs: 0)
+        metadata.sampleRate = 1_000
+        let chunks = (0..<6).map {
+            MeetingChunk(index: $0, file: ChunkedWavWriter.fileName($0), startSample: Int64($0) * 5_000, sampleCount: 5_000)
+        }
+        metadata.micChunks = chunks
+        metadata.systemChunks = chunks
+        metadata.endedAt = "2026-11-10T12:00:30Z"
+        try JSONEncoder().encode(metadata).write(to: folder.appendingPathComponent("metadata.json"))
+        return folder
+    }
+
+    /// The engine's answer to a span: one 60-word sentence per span.
+    private func answer(_ command: [String: Any]) -> [String: Any] {
+        let start = command["start_sample"] as! Int64
+        let words = (0..<60).map { "s\(start)w\($0)" }.joined(separator: " ") + "."
+        return [
+            "type": "meeting_span", "id": command["id"] as! String,
+            "sentences": [["start": 0.5, "end": 20.0, "text": words]], "model": "test-model",
+        ]
+    }
+
+    @MainActor
+    private func waitUntil(_ what: String, _ condition: () -> Bool) async {
+        for _ in 0..<400 where !condition() {
+            try? await Task.sleep(nanoseconds: 5_000_000)
+        }
+        XCTAssertTrue(condition(), what)
+    }
+
+    @MainActor
+    private func cleaner(_ runtime: FakeRuntime) -> MeetingCleaner {
+        MeetingCleaner(
+            environment: .init(
+                available: { true }, physicalMemory: { 32 << 30 }, availableMemory: { 8 << 30 },
+                makeRuntime: { (runtime, "adaptersha") }))
+    }
+
+    @MainActor
+    func testAStoppedRecordingIsTranscribedThenCleanedWithNoClick() async throws {
+        let store = NativeAppStore(supportDirectory: support)
+        let transcriber = MeetingTranscriber()
+        let runtime = FakeRuntime()
+        let cleaner = cleaner(runtime)
+        var sent: [[String: Any]] = []
+        transcriber.send = { sent.append($0) }
+        transcriber.onJobsChanged = { store.meetingTranscription = $0 }
+        cleaner.onJobsChanged = { store.meetingCleanup = $0 }
+        MeetingPipeline.connect(
+            transcriber: transcriber, cleaner: cleaner, meetings: meetings, changed: { store.loadMeetings() })
+        store.onTranscribeMeeting = { transcriber.enqueue(directory: $0) }
+        transcriber.setEngineReady(true)
+        cleaner.setEngineReady(true)
+
+        // a dictation is under way when the call ends: the transcript waits in the engine's
+        // queue (its holds), the cleanup waits here
+        cleaner.setDictationQuiet(false)
+        let folder = try recorded("meeting_1")
+        store.meetingRecordingFinished(directory: folder)
+        XCTAssertEqual(store.transcriptState(store.meetings[0]), .transcribing(progress: 0))
+        XCTAssertEqual(sent.count, 1, "the first span goes to the engine with no click")
+        var answered = 0
+        while answered < sent.count, answered < 10 {
+            transcriber.handle(answer(sent[answered]))
+            answered += 1
+        }
+        XCTAssertEqual(answered, 2, "one span per track")
+        XCTAssertNotNil(MeetingTranscript.load(from: folder))
+        XCTAssertFalse(
+            FileManager.default.fileExists(
+                atPath: folder.appendingPathComponent(MeetingTranscriptProgress.fileName).path))
+        // Notes has the raw transcript now and shows the cleanup waiting for the dictation
+        guard case .ready = store.transcriptState(store.meetings[0]) else {
+            return XCTFail("the transcript is listed")
+        }
+        await waitUntil("queued for cleanup") { store.meetingCleanup["meeting_1"] != nil }
+        XCTAssertTrue(runtime.prompts.isEmpty, "no chunk while the user dictates")
+        if case .cleaning(_, let paused) = store.cleanupState(store.meetings[0]) {
+            XCTAssertTrue(paused || store.meetingCleanup["meeting_1"] == .queued)
+        } else {
+            XCTFail("Notes shows the cleanup")
+        }
+
+        cleaner.setDictationQuiet(true)
+        await waitUntil("cleaned") { CleanedTranscript.load(from: folder) != nil }
+        await waitUntil("Notes reloaded") {
+            if case .cleaned = store.cleanupState(store.meetings[0]) { return true }
+            return false
+        }
+        XCTAssertEqual(runtime.prompts.count, 1)
+        XCTAssertNil(MeetingCleanupProgress.load(from: folder))
+        XCTAssertTrue(transcriber.isIdle)
+        XCTAssertTrue(cleaner.isIdle)
+    }
+
+    @MainActor
+    func testAQuitBetweenTheTranscriptAndItsCleanupIsHandedOffAtTheNextLaunch() async throws {
+        let folder = try recorded("meeting_2")
+        // the transcript was written and the app quit before cleanup took it: its marker is still there
+        MeetingTranscriber.markPending(directory: folder)
+        let transcript = MeetingTranscript(
+            model: "m", createdAt: "",
+            turns: [
+                MeetingTranscript.Turn(
+                    startSeconds: 0, endSeconds: 20, speaker: .me,
+                    text: (0..<60).map { "w\($0)" }.joined(separator: " ") + ".")
+            ])
+        try transcript.save(to: folder)
+        XCTAssertNil(MeetingCleanupProgress.load(from: folder))
+
+        let transcriber = MeetingTranscriber()
+        var sent: [[String: Any]] = []
+        transcriber.send = { sent.append($0) }
+        let runtime = FakeRuntime()
+        let cleaner = cleaner(runtime)
+        var changes = 0
+        MeetingPipeline.connect(transcriber: transcriber, cleaner: cleaner, meetings: meetings, changed: { changes += 1 })
+        MeetingPipeline.resume(transcriber: transcriber, cleaner: cleaner, meetings: meetings)
+        XCTAssertTrue(sent.isEmpty, "never transcribed twice")
+        XCTAssertFalse(
+            FileManager.default.fileExists(
+                atPath: folder.appendingPathComponent(MeetingTranscriptProgress.fileName).path))
+        XCTAssertEqual(cleaner.jobs["meeting_2"], .queued)
+        XCTAssertNotNil(MeetingCleanupProgress.load(from: folder), "a second quit now resumes the cleanup")
+
+        transcriber.setEngineReady(true)
+        cleaner.setEngineReady(true)
+        cleaner.setDictationQuiet(true)
+        await waitUntil("cleaned") { CleanedTranscript.load(from: folder) != nil }
+        XCTAssertEqual(runtime.prompts.count, 1)
+        XCTAssertGreaterThanOrEqual(changes, 2)
+    }
+
+    @MainActor
+    func testAQuitMidTranscriptResumesAndStillGoesOnToCleanup() async throws {
+        let folder = try recorded("meeting_3")
+        MeetingTranscriber.markPending(directory: folder)
+        let transcriber = MeetingTranscriber()
+        var sent: [[String: Any]] = []
+        transcriber.send = { sent.append($0) }
+        let runtime = FakeRuntime()
+        let cleaner = cleaner(runtime)
+        MeetingPipeline.connect(transcriber: transcriber, cleaner: cleaner, meetings: meetings, changed: {})
+        MeetingPipeline.resume(transcriber: transcriber, cleaner: cleaner, meetings: meetings)
+        transcriber.setEngineReady(true)
+        cleaner.setEngineReady(true)
+        cleaner.setDictationQuiet(true)
+        var answered = 0
+        while answered < sent.count, answered < 10 {
+            transcriber.handle(answer(sent[answered]))
+            answered += 1
+        }
+        await waitUntil("cleaned") { CleanedTranscript.load(from: folder) != nil }
+        XCTAssertEqual(runtime.prompts.count, 1)
     }
 }

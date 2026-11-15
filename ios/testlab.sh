@@ -7,6 +7,14 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 MODEL=${PHONON_MODEL:?set PHONON_MODEL to the refiner GGUF}
+# The refiner needs the patched llama build (ggml_cpu_phonon_set from the threadpool patch, llama_phonon_sl_sample
+# from the shortlist patch), not the stock release; a here-string rather than a pipe, so grep -q closing early cannot
+# fail the check under pipefail.
+SYMS=$(nm -gU Frameworks/llama.xcframework/ios-arm64/llama.framework/llama 2>/dev/null || true)
+if ! grep -q ggml_cpu_phonon_set <<< "$SYMS" || ! grep -q llama_phonon_sl_sample <<< "$SYMS"; then
+  echo "Frameworks/llama.xcframework is missing or unpatched (no ggml_cpu_phonon_set or llama_phonon_sl_sample); building it with ./build_llama.sh"
+  ./build_llama.sh
+fi
 mkdir -p build/selftest-model
 cp -c "$MODEL" build/selftest-model/refiner.gguf 2>/dev/null || cp "$MODEL" build/selftest-model/refiner.gguf
 xcodegen generate --quiet

@@ -1,3 +1,4 @@
+import AVFoundation
 import CoreMedia
 import XCTest
 
@@ -19,11 +20,11 @@ final class MeetingDetectorTests: XCTestCase {
 
     private func evidence(
         holders: [String], front: String? = nil, url: String? = nil,
-        denylist: [String] = ContextPolicy.defaultDenylist
+        denylist: [String] = ContextPolicy.defaultDenylist, outputs: [String] = []
     ) -> MeetingDetector.Evidence {
         MeetingDetector.Evidence(
             microphoneHolders: holders, frontmostBundleID: front,
-            frontmostURL: url.flatMap(URL.init(string:)), denylist: denylist)
+            frontmostURL: url.flatMap(URL.init(string:)), denylist: denylist, audioOutputs: outputs)
     }
 
     func testACallAppHoldingTheMicIsAMeeting() {
@@ -33,13 +34,59 @@ final class MeetingDetectorTests: XCTestCase {
         XCTAssertEqual(MeetingDetector.evaluate(evidence(holders: [])), .none, "Zoom open, no call")
     }
 
-    func testAChatAppCountsOnlyWhenFrontAndHoldingTheMic() {
+    func testAChatAppCountsOnlyWhenFrontHoldingTheMicAndPlayingTheFarSide() {
         let slack = "com.tinyspeck.slackmacgap"
         XCTAssertEqual(
-            MeetingDetector.evaluate(evidence(holders: [slack], front: slack)),
+            MeetingDetector.evaluate(evidence(holders: [slack], front: slack, outputs: [slack])),
             .meeting(app: "Slack", bundleID: slack))
         XCTAssertEqual(
-            MeetingDetector.evaluate(evidence(holders: [slack], front: "com.apple.Notes")), .none)
+            MeetingDetector.evaluate(evidence(holders: [slack], front: "com.apple.Notes", outputs: [slack])), .none)
+        // a voice message or clip only captures: no prompt
+        XCTAssertEqual(MeetingDetector.evaluate(evidence(holders: [slack], front: slack)), .none)
+        // a huddle runs in Slack's helper; the recording follows Slack itself
+        let helper = "com.tinyspeck.slackmacgap.helper"
+        XCTAssertEqual(
+            MeetingDetector.evaluate(evidence(holders: [helper], front: slack, outputs: [helper])),
+            .meeting(app: "Slack", bundleID: slack))
+        XCTAssertTrue(MeetingDetector.stillInCall(recordingBundleID: slack, holders: [helper]))
+    }
+
+    /// Wispr Flow 1.6's process table: the process holding the mic is often not the app.
+    func testHelperProcessesCountAsTheirApp() {
+        XCTAssertEqual(MeetingDetector.owner(of: "com.google.Chrome.helper"), "com.google.chrome")
+        XCTAssertEqual(MeetingDetector.owner(of: "company.thebrowser.browser.helper"), "company.thebrowser.browser")
+        XCTAssertEqual(MeetingDetector.owner(of: "com.hnc.Discord.helper.renderer"), "com.hnc.discord")
+        XCTAssertEqual(MeetingDetector.owner(of: "com.apple.WebKit.GPU"), "com.apple.safari")
+        XCTAssertEqual(MeetingDetector.owner(of: "com.apple.avconferenced"), "com.apple.facetime")
+        XCTAssertEqual(MeetingDetector.owner(of: "com.microsoft.teams2.modulehost"), "com.microsoft.teams2")
+        XCTAssertEqual(MeetingDetector.owner(of: "com.example.helperapp"), "com.example.helperapp", "a word, not a helper")
+        // helper bundle ids as installed on the owner's Mac (2026-11-10, Info.plist of each helper)
+        XCTAssertEqual(MeetingDetector.owner(of: "com.google.Chrome.helper.renderer"), "com.google.chrome")
+        XCTAssertEqual(MeetingDetector.owner(of: "com.brave.Browser.helper"), "com.brave.browser")
+        XCTAssertEqual(MeetingDetector.owner(of: "com.hnc.Discord.helper.GPU"), "com.hnc.discord")
+        XCTAssertEqual(MeetingDetector.owner(of: "us.zoom.CptHost"), "us.zoom.xos")
+        XCTAssertEqual(MeetingDetector.owner(of: "us.zoom.ZoomCefHelper.renderer"), "us.zoom.xos")
+        XCTAssertEqual(MeetingDetector.owner(of: "avconferenced"), "com.apple.facetime", "a daemon by its executable")
+        XCTAssertEqual(
+            MeetingDetector.evaluate(evidence(holders: ["us.zoom.CptHost"])), .meeting(app: "Zoom", bundleID: "us.zoom.xos"))
+        XCTAssertEqual(
+            MeetingDetector.evaluate(evidence(holders: ["com.apple.avconferenced"])),
+            .meeting(app: "FaceTime", bundleID: "com.apple.FaceTime"))
+        XCTAssertEqual(
+            MeetingDetector.evaluate(evidence(holders: ["com.microsoft.teams2.modulehost"])),
+            .meeting(app: "Microsoft Teams", bundleID: "com.microsoft.teams2"))
+        let arc = "company.thebrowser.Browser"
+        XCTAssertTrue(
+            MeetingDetector.shouldReadTabURL(
+                holders: ["company.thebrowser.browser.helper"], frontmostBundleID: arc,
+                denylist: ContextPolicy.defaultDenylist))
+        XCTAssertEqual(
+            MeetingDetector.evaluate(
+                evidence(holders: ["company.thebrowser.browser.helper"], front: arc, url: "https://meet.google.com/a-b-c")),
+            .meeting(app: "meet.google.com", bundleID: arc))
+        XCTAssertTrue(
+            MeetingDetector.stillInCall(recordingBundleID: "com.apple.Safari", holders: ["com.apple.WebKit.GPU"]))
+        XCTAssertFalse(MeetingDetector.stillInCall(recordingBundleID: "com.apple.Safari", holders: ["us.zoom.xos"]))
     }
 
     func testABrowserTabOnAConferenceSiteHoldingTheMicIsAMeeting() {
@@ -54,17 +101,42 @@ final class MeetingDetectorTests: XCTestCase {
             .none, "a browser using the mic elsewhere is not a meeting")
     }
 
+    /// Bugbot on #63: with helpers mapped to their browser, a voice note recorded in a chat site
+    /// (Discord /channels/, Teams web, a Slack huddle page) held the mic without a call. Like the
+    /// chat apps, those hosts count only while the browser also plays the far side.
+    func testAVoiceNoteOnAChatSiteIsNotACall() {
+        let helper = "com.google.Chrome.helper"
+        let chrome = "com.google.Chrome"
+        for url in [
+            "https://discord.com/channels/1/2", "https://teams.live.com/v2/", "https://teams.microsoft.com/v2/",
+            "https://app.slack.com/huddle/T1/C1",
+        ] {
+            XCTAssertEqual(
+                MeetingDetector.evaluate(evidence(holders: [helper], front: chrome, url: url)), .none, url)
+            XCTAssertEqual(
+                MeetingDetector.evaluate(
+                    evidence(holders: [helper], front: chrome, url: url, outputs: ["com.google.Chrome.helper"])),
+                .meeting(app: ContextPolicy.host(of: URL(string: url)!) ?? "browser", bundleID: chrome), url)
+        }
+        // a site that is only for calls needs no far side (alone in the room before others join)
+        XCTAssertEqual(
+            MeetingDetector.evaluate(evidence(holders: [helper], front: chrome, url: "https://meet.google.com/a-b-c")),
+            .meeting(app: "meet.google.com", bundleID: chrome))
+    }
+
     /// 2026-10-29: the user expected a Discord call to be offered. The private
     /// list stops reading, not asking: the call is offered and nothing about
     /// its window is recorded.
     func testPrivateCallAppsAreOfferedButNeverRead() {
         XCTAssertEqual(
-            MeetingDetector.evaluate(evidence(holders: ["com.hnc.Discord"], front: "com.hnc.Discord")),
+            MeetingDetector.evaluate(
+                evidence(holders: ["com.hnc.Discord"], front: "com.hnc.Discord", outputs: ["com.hnc.Discord"])),
             .meeting(app: "Discord", bundleID: "com.hnc.Discord"))
         let chrome = "com.google.Chrome"
         XCTAssertEqual(
             MeetingDetector.evaluate(
-                evidence(holders: [chrome], front: chrome, url: "https://discord.com/channels/1/2")),
+                evidence(
+                    holders: [chrome], front: chrome, url: "https://discord.com/channels/1/2", outputs: [chrome])),
             .meeting(app: "discord.com", bundleID: chrome))
         var titleReads = 0
         let info = MeetingWindowInfo.read(
@@ -81,14 +153,22 @@ final class MeetingDetectorTests: XCTestCase {
     }
 
     func testPromptsOncePerCallAndBacksOffAfterNotNow() {
+        let zoom = "us.zoom.xos", facetime = "com.apple.FaceTime"
         var policy = MeetingPromptPolicy()
-        XCTAssertTrue(policy.shouldAsk(meeting: "Zoom", now: 0))
-        XCTAssertFalse(policy.shouldAsk(meeting: "Zoom", now: 4), "same call")
+        policy.observe(holders: [zoom], now: 0)
+        XCTAssertTrue(policy.shouldAsk(meeting: "Zoom", bundleID: zoom, now: 0))
+        policy.observe(holders: [zoom], now: 4)
+        XCTAssertFalse(policy.shouldAsk(meeting: "Zoom", bundleID: zoom, now: 4), "same call")
         policy.declined("Zoom", now: 5)
-        XCTAssertFalse(policy.shouldAsk(meeting: nil, now: 8))
-        XCTAssertFalse(policy.shouldAsk(meeting: "Zoom", now: 60), "declined recently")
-        XCTAssertTrue(policy.shouldAsk(meeting: "Zoom", now: 5 + MeetingPromptPolicy.quietAfterDecline))
-        XCTAssertTrue(policy.shouldAsk(meeting: "FaceTime", now: 70))
+        // that call ends; a new Zoom call soon after is still quiet
+        policy.observe(holders: [], now: 8)
+        policy.observe(holders: [], now: 8 + MeetingPromptPolicy.callEndGap)
+        XCTAssertFalse(
+            policy.shouldAsk(meeting: "Zoom", bundleID: zoom, now: 9 + MeetingPromptPolicy.callEndGap),
+            "declined recently")
+        policy.observe(holders: [], now: 10 + 2 * MeetingPromptPolicy.callEndGap)
+        XCTAssertTrue(policy.shouldAsk(meeting: "Zoom", bundleID: zoom, now: 5 + MeetingPromptPolicy.quietAfterDecline))
+        XCTAssertTrue(policy.shouldAsk(meeting: "FaceTime", bundleID: facetime, now: 70))
     }
 
     /// Review item 3: nothing is read from an app before the private filter;
@@ -335,6 +415,64 @@ final class MeetingRecordingFilesTests: XCTestCase {
         XCTAssertEqual(u32(4), 36 + 84_000)
     }
 
+    /// A write that fails mid-meeting (a full disk; here the process file-size limit, which
+    /// fails the same `write` with EFBIG) throws instead of raising the Objective-C exception
+    /// `FileHandle.write(_:)` raised, which crashed the app. The chunk is closed with every
+    /// sample written before the failure, and later appends do nothing.
+    func testAFailedWriteThrowsAndKeepsWhatWasWritten() throws {
+        var closed = [MeetingChunk]()
+        let folder = directory.appendingPathComponent("full")
+        let writer = try ChunkedWavWriter(
+            directory: folder, chunkSeconds: 60, onChunkClosed: { closed.append($0) })
+        let buffer = [Float](repeating: 0.25, count: 4_096)  // 8,192 bytes per append
+        var limit = rlimit()
+        getrlimit(RLIMIT_FSIZE, &limit)
+        let saved = limit
+        let oldHandler = signal(SIGXFSZ, SIG_IGN)
+        limit.rlim_cur = 100_000
+        setrlimit(RLIMIT_FSIZE, &limit)
+        var appended = 0
+        var failure: Error?
+        while appended < 40 {
+            do {
+                try writer.append(buffer)
+                appended += 1
+            } catch {
+                failure = error
+                break
+            }
+        }
+        var restore = saved
+        setrlimit(RLIMIT_FSIZE, &restore)
+        signal(SIGXFSZ, oldHandler)
+
+        XCTAssertNotNil(failure, "the write past the limit throws")
+        XCTAssertGreaterThan(appended, 0)
+        XCTAssertTrue(writer.finished, "no more appends after a failure")
+        XCTAssertEqual(closed.count, 1, "the open chunk is closed")
+        XCTAssertEqual(closed.first?.sampleCount, Int64(appended * 4_096))
+        try writer.append(buffer)
+        try writer.finish()
+        XCTAssertEqual(closed.count, 1)
+        let data = try Data(contentsOf: folder.appendingPathComponent("0000.wav"))
+        let size = data[40..<44].enumerated().reduce(UInt32(0)) { $0 | UInt32($1.element) << (8 * $1.offset) }
+        XCTAssertEqual(Int(size), appended * 4_096 * 2, "the header counts what was written")
+        XCTAssertGreaterThanOrEqual(data.count, 44 + Int(size))
+    }
+
+    func testTheUserIsToldWhyTheRecordingStopped() {
+        let full = NSError(domain: NSPOSIXErrorDomain, code: Int(ENOSPC))
+        XCTAssertTrue(MeetingWriteFailure.isOutOfSpace(full))
+        XCTAssertTrue(MeetingWriteFailure.isOutOfSpace(CocoaError(.fileWriteOutOfSpace)))
+        XCTAssertTrue(
+            MeetingWriteFailure.isOutOfSpace(
+                NSError(domain: NSCocoaErrorDomain, code: 512, userInfo: [NSUnderlyingErrorKey: full])))
+        XCTAssertTrue(MeetingWriteFailure.message(for: full).detail.contains("disk is full"))
+        let other = MeetingWriteFailure.message(for: NSError(domain: NSPOSIXErrorDomain, code: Int(EIO)))
+        XCTAssertFalse(other.detail.contains("disk is full"))
+        XCTAssertTrue(other.detail.contains("saved in Notes"))
+    }
+
     /// Second review, item 5: samples arriving after the stop (late SCK or
     /// mic buffers) reopened a chunk that nobody would ever close.
     func testSamplesAfterFinishAreDropped() throws {
@@ -380,7 +518,7 @@ final class MeetingRecordingFilesTests: XCTestCase {
         index.end(reason: "call_ended")
         let object = try XCTUnwrap(
             JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
-        XCTAssertEqual(object["sample_rate"] as? Int, 48_000)
+        XCTAssertEqual(object["sample_rate"] as? Int, 16_000)
         XCTAssertEqual(object["chunk_seconds"] as? Int, 5)
         XCTAssertEqual(object["system_source"] as? String, "screencapturekit")
         XCTAssertEqual((object["mic_chunks"] as? [[String: Any]])?.count, 1)
@@ -401,12 +539,68 @@ final class MeetingRecordingFilesTests: XCTestCase {
         let writer = try ChunkedWavWriter(
             directory: directory.appendingPathComponent("mic"),
             onChunkClosed: { closed.append($0) })
-        XCTAssertEqual(writer.samplesPerChunk, 240_000)
-        try writer.append([Float](repeating: 0.1, count: 500_000))
-        XCTAssertEqual(closed.map(\.sampleCount), [240_000, 240_000])
+        XCTAssertEqual(MeetingFormat.sampleRate, 16_000)
+        XCTAssertEqual(writer.samplesPerChunk, 80_000)
+        try writer.append([Float](repeating: 0.1, count: 170_000))
+        XCTAssertEqual(closed.map(\.sampleCount), [80_000, 80_000])
         try writer.finish()
-        XCTAssertEqual(closed.map(\.sampleCount), [240_000, 240_000, 20_000])
-        XCTAssertEqual(closed.map(\.startSample), [0, 240_000, 480_000])
+        XCTAssertEqual(closed.map(\.sampleCount), [80_000, 80_000, 10_000])
+        XCTAssertEqual(closed.map(\.startSample), [0, 80_000, 160_000])
+        let full = try FileManager.default.attributesOfItem(
+            atPath: directory.appendingPathComponent("mic/0000.wav").path)[.size] as? Int
+        XCTAssertEqual(full, 44 + 80_000 * 2)
+    }
+
+    /// GOAL N4, at most 250 MB of disk per hour of meeting: two tracks of 720 chunks an hour,
+    /// plus metadata.json (about 105 KB for a 26-minute meeting at 48 kHz, so well under 1 MB).
+    func testAnHourOfTwoTracksFitsTheDiskBar() {
+        let chunkBytes = 44 + MeetingFormat.sampleRate * MeetingFormat.chunkSeconds * 2
+        let chunksPerHour = 3_600 / MeetingFormat.chunkSeconds
+        let audioBytes = 2 * chunksPerHour * chunkBytes
+        XCTAssertEqual(audioBytes, 230_463_360)
+        XCTAssertLessThanOrEqual(audioBytes + 1_000_000, 250_000_000)
+    }
+
+    /// A 48 kHz capture (the usual built-in and USB microphone, or ScreenCaptureKit if it ever
+    /// ignores the asked-for rate) converted buffer by buffer to the track's 16 kHz: a third of
+    /// the samples, no seams between buffers, speech-band tones kept and content above 8 kHz
+    /// filtered out instead of folded down.
+    func testCaptureAt48kHzIsConvertedTo16kHzWithoutSeamsOrAliasing() throws {
+        let source = try XCTUnwrap(
+            AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48_000, channels: 1, interleaved: false))
+        let target = try XCTUnwrap(
+            AVAudioFormat(
+                commonFormat: .pcmFormatFloat32, sampleRate: Double(MeetingFormat.sampleRate), channels: 1,
+                interleaved: false))
+        func run(frequency: Double) throws -> [Float] {
+            let converter = try XCTUnwrap(AVAudioConverter(from: source, to: target))
+            var out: [Float] = []
+            for block in 0..<24 {
+                let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: source, frameCapacity: 4_096))
+                buffer.frameLength = 4_096
+                let channel = try XCTUnwrap(buffer.floatChannelData?[0])
+                for n in 0..<4_096 {
+                    let t = Double(block * 4_096 + n) / 48_000
+                    channel[n] = Float(0.5 * sin(2 * .pi * frequency * t))
+                }
+                out += try XCTUnwrap(MeetingRecorder.convert(buffer, with: converter, to: target))
+            }
+            return out
+        }
+        func rms(_ x: ArraySlice<Float>) -> Double {
+            sqrt(x.reduce(0) { $0 + Double($1) * Double($1) } / Double(max(1, x.count)))
+        }
+        let voice = try run(frequency: 1_000)
+        // 24 x 4,096 = 98,304 samples in; the converter holds back at most a few dozen
+        XCTAssertEqual(Double(voice.count), 98_304.0 / 3, accuracy: 64)
+        let steady = voice[2_000..<(voice.count - 2_000)]
+        XCTAssertEqual(rms(steady), 0.5 / 2.0.squareRoot(), accuracy: 0.01)
+        // no seam: sample to sample a 1 kHz tone at 16 kHz moves at most 2 sin(pi/16) x 0.5
+        let jump = zip(steady.dropFirst(), steady).map { abs($0 - $1) }.max() ?? 0
+        XCTAssertLessThan(Double(jump), 2 * sin(Double.pi / 16) * 0.5 + 0.01)
+        // 12 kHz would fold to 4 kHz with plain decimation; it is filtered instead
+        let above = try run(frequency: 12_000)
+        XCTAssertLessThan(rms(above[2_000..<(above.count - 2_000)]), 0.005)
     }
 
     /// Both tracks on one clock: a click captured at the same host time in
@@ -414,15 +608,17 @@ final class MeetingRecordingFilesTests: XCTestCase {
     /// each track is shifted by its start offset, and summing works.
     func testTracksShareOneSampleClockAndSumAligned() throws {
         let origin: UInt64 = 5_000_000_000
-        let metadata = MeetingMetadata(
+        // at 48 kHz (meetings before 2026-11-10): the clock is the same at any rate
+        var metadata = MeetingMetadata(
             id: "meeting_2", startedAt: "2026-10-29T18:00:00Z", startedHostNs: origin,
             appBundleID: nil, appName: nil, windowTitle: nil, conferenceURL: nil, micDevice: nil)
+        metadata.sampleRate = 48_000
         let index = try MeetingIndex(directory: directory, metadata: metadata)
         let mic = try ChunkedWavWriter(
-            directory: directory.appendingPathComponent("mic"), chunkSeconds: 1,
+            directory: directory.appendingPathComponent("mic"), sampleRate: 48_000, chunkSeconds: 1,
             onChunkClosed: { index.chunkClosed($0, track: .mic) })
         let system = try ChunkedWavWriter(
-            directory: directory.appendingPathComponent("system"), chunkSeconds: 1,
+            directory: directory.appendingPathComponent("system"), sampleRate: 48_000, chunkSeconds: 1,
             onChunkClosed: { index.chunkClosed($0, track: .system) })
         let micStart = origin + 10_000_000  // 10 ms after the start: 480 samples
         let systemStart = origin + 250_000_000  // SCK starts later: 12,000 samples
@@ -492,7 +688,7 @@ final class MeetingRecordingFilesTests: XCTestCase {
     func testGapsBecomeSilenceAndCapturedSamplesAreNeverDroppedOrGated() throws {
         var closed = [MeetingChunk]()
         let writer = try ChunkedWavWriter(
-            directory: directory.appendingPathComponent("system"), chunkSeconds: 10,
+            directory: directory.appendingPathComponent("system"), sampleRate: 48_000, chunkSeconds: 10,
             onChunkClosed: { closed.append($0) })
         let t0: UInt64 = 1_000_000_000
         let quiet = [Float](repeating: 0.001, count: 1_000)  // about -60 dBFS
@@ -524,14 +720,14 @@ final class MeetingRecordingFilesTests: XCTestCase {
     /// clock and is recorded; a later stall is padded again.
     func testAnOverLimitJumpReanchorsAndLaterGapsArePadded() throws {
         let origin: UInt64 = 1_000_000_000
-        let index = try MeetingIndex(
-            directory: directory,
-            metadata: MeetingMetadata(
-                id: "m", startedAt: "2026-10-29T18:00:00Z", startedHostNs: origin,
-                appBundleID: nil, appName: nil, windowTitle: nil, conferenceURL: nil,
-                micDevice: nil))
+        var metadata = MeetingMetadata(
+            id: "m", startedAt: "2026-10-29T18:00:00Z", startedHostNs: origin,
+            appBundleID: nil, appName: nil, windowTitle: nil, conferenceURL: nil,
+            micDevice: nil)
+        metadata.sampleRate = 48_000
+        let index = try MeetingIndex(directory: directory, metadata: metadata)
         let writer = try ChunkedWavWriter(
-            directory: directory.appendingPathComponent("system"), chunkSeconds: 10,
+            directory: directory.appendingPathComponent("system"), sampleRate: 48_000, chunkSeconds: 10,
             onChunkClosed: { index.chunkClosed($0, track: .system) })
         let block = [Float](repeating: 0.1, count: 1_000)
         try writer.append(block, hostNs: origin)
@@ -575,36 +771,47 @@ final class MeetingRecordingFilesTests: XCTestCase {
         func decode(_ json: String) throws -> NativeSettings {
             try JSONDecoder().decode(NativeSettings.self, from: Data(json.utf8))
         }
-        // Fresh install, and files without the key: detection on, auto-start off.
+        // What a Zoom call would do with these settings.
+        func zoom(_ settings: NativeSettings) -> MeetingDecision {
+            MeetingRules.decide(
+                mode: settings.meetingMode, rule: settings.meetingRules.rule(for: "us.zoom.xos"))
+        }
+        // Fresh install, and files without the key: detection on, remember per app with no
+        // rules yet, so the first call in any app asks (auto-start off).
         XCTAssertTrue(NativeSettings().meetingCapture)
-        XCTAssertFalse(NativeSettings().meetingAutoStart)
+        XCTAssertEqual(NativeSettings().meetingMode, .perApp)
+        XCTAssertEqual(zoom(NativeSettings()), .ask)
         for json in [#"{}"#, #"{"schema_version":2}"#, #"{"schema_version":3}"#] {
             XCTAssertTrue(try decode(json).meetingCapture, json)
-            XCTAssertFalse(try decode(json).meetingAutoStart, json)
+            XCTAssertEqual(try decode(json).meetingMode, .perApp, json)
+            XCTAssertEqual(zoom(try decode(json)), .ask, json)
         }
         // Before schema 3 every save wrote the old default, so a stored false is
         // turned on once.
         let upgraded = try decode(
             #"{"schema_version":2,"meeting_capture":false,"meeting_auto_start":false}"#)
         XCTAssertTrue(upgraded.meetingCapture)
-        XCTAssertFalse(upgraded.meetingAutoStart)
+        XCTAssertEqual(upgraded.meetingMode, .perApp)
+        XCTAssertEqual(zoom(upgraded), .ask)
         // Auto-start enabled once, then detection switched off: the upgrade turns detection
-        // on but auto-start off, so no call is recorded without asking.
+        // on but auto-start off (no rules seeded), so no call is recorded without asking.
         for schema in [1, 2] {
             let armed = try decode(
                 #"{"schema_version":\#(schema),"meeting_capture":false,"meeting_auto_start":true}"#)
             XCTAssertTrue(armed.meetingCapture, "schema \(schema)")
-            XCTAssertFalse(armed.meetingAutoStart, "schema \(schema): must ask before recording")
+            XCTAssertTrue(armed.meetingRules.rules.isEmpty, "schema \(schema)")
+            XCTAssertEqual(zoom(armed), .ask, "schema \(schema): must ask before recording")
         }
-        XCTAssertFalse(
-            try decode(#"{"schema_version":2,"meeting_auto_start":true}"#).meetingAutoStart)
-        // Detection already on: nothing is forced, auto-start keeps the owner's choice.
-        XCTAssertTrue(
-            try decode(#"{"schema_version":2,"meeting_capture":true,"meeting_auto_start":true}"#)
-                .meetingAutoStart)
-        XCTAssertTrue(
-            try decode(#"{"schema_version":3,"meeting_capture":true,"meeting_auto_start":true}"#)
-                .meetingAutoStart)
+        XCTAssertEqual(zoom(try decode(#"{"schema_version":2,"meeting_auto_start":true}"#)), .ask)
+        // Detection already on: nothing is forced, auto-start keeps the owner's choice (as
+        // rules that record every known app and site).
+        for json in [
+            #"{"schema_version":2,"meeting_capture":true,"meeting_auto_start":true}"#,
+            #"{"schema_version":3,"meeting_capture":true,"meeting_auto_start":true}"#,
+        ] {
+            XCTAssertEqual(try decode(json).meetingMode, .perApp, json)
+            XCTAssertEqual(zoom(try decode(json)), .record, json)
+        }
         // From schema 3 a false is the owner's choice and stays off.
         let chosen = try decode(#"{"schema_version":3,"meeting_capture":false}"#)
         XCTAssertFalse(chosen.meetingCapture)
@@ -626,6 +833,6 @@ final class MeetingRecordingFilesTests: XCTestCase {
 
         let relaunched = NativeAppStore(supportDirectory: support)
         XCTAssertFalse(relaunched.settings.meetingCapture, "the owner's off stays off")
-        XCTAssertFalse(relaunched.settings.meetingAutoStart)
+        XCTAssertEqual(relaunched.settings.meetingMode, .off)
     }
 }

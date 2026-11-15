@@ -41,11 +41,31 @@ pub const MODES: [(&str, &str); 4] = [
     ),
 ];
 
-/// The mode Windows and Linux use: nothing tells them yet which app has focus.
+/// The mode a dictation uses until the user picks another from the tray
+/// (`crate::mode`), and the one the startup check, the warm-up and the speed probe
+/// always use. Nothing tells Windows and Linux yet which app has focus.
 pub const DEFAULT_MODE: &str = "minimal";
 
 /// The model may take this long to load before the server is called dead.
 const READY_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// Every GPU try of one runtime together (listing, start, warm-up, speed probe)
+/// gets this long; then the next path in the fallback order starts. A GPU server
+/// on a 3090 is ready in a few seconds; a hung driver must not hold up the CPU
+/// fallback for `READY_TIMEOUT`.
+const GPU_BUDGET: Duration = Duration::from_secs(120);
+
+/// One GPU listing, warm-up or speed probe request may take at most this long.
+const GPU_STEP: Duration = Duration::from_secs(30);
+
+/// The warm-up and the corrections themselves (CPU or a GPU that passed its
+/// checks) may take this long.
+const CORRECTION_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// What is left of `deadline`, at most `cap`.
+fn left(deadline: Instant, cap: Duration) -> Duration {
+    deadline.saturating_duration_since(Instant::now()).min(cap)
+}
 
 /// The mode line for a mode name; unknown names fall back to minimal.
 pub fn mode_line(mode: &str) -> &'static str {
@@ -58,8 +78,24 @@ pub fn mode_line(mode: &str) -> &'static str {
 
 /// The whole prompt for one transcript, as the iPhone builds it.
 pub fn prompt(raw: &str, mode: &str) -> String {
+    prompt_with(raw, mode, &[])
+}
+
+/// The prompt with the personal dictionary's vocabulary line after the mode line, as
+/// the Mac's sidecar builds it for this refiner (`refiner_system_prompt`); no line
+/// for an empty vocabulary.
+pub fn prompt_with(raw: &str, mode: &str, vocabulary: &[String]) -> String {
+    let vocabulary = if vocabulary.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\n{}{}",
+            crate::dictionary::VOCAB_PREFIX,
+            vocabulary.join(", ")
+        )
+    };
     format!(
-        "<|startoftext|><|im_start|>system\n{SYSTEM_PROMPT}\n{}<|im_end|>\n<|im_start|>user\n{}<|im_end|>\n\
+        "<|startoftext|><|im_start|>system\n{SYSTEM_PROMPT}\n{}{vocabulary}<|im_end|>\n<|im_start|>user\n{}<|im_end|>\n\
          <|im_start|>assistant\n<think></think>",
         mode_line(mode),
         raw.trim()
@@ -112,7 +148,16 @@ pub fn parse_reply(value: &serde_json::Value) -> Result<String> {
         .get("content")
         .and_then(|c| c.as_str())
         .map(str::to_string)
-        .ok_or_else(|| anyhow!("correction reply has no content: {value}"))
+        .ok_or_else(|| anyhow!("correction reply has no content ({})", fields(value)))
+}
+
+/// A reply's field names, for an error: the reply itself can echo the prompt,
+/// which holds the dictation, and these errors reach stderr (the journal on Linux).
+fn fields(value: &serde_json::Value) -> String {
+    match value.as_object() {
+        Some(object) => object.keys().cloned().collect::<Vec<_>>().join(", "),
+        None => "not an object".into(),
+    }
 }
 
 /// What the correction server computes on.
@@ -132,6 +177,57 @@ pub enum Device {
 /// 29 / 5.7 t/s; QA VM (8 vCPU): 4 threads 21.9 / 1.7, 1 thread 96.6 / 12.7
 /// (DEVLOG 2026-11-07 9:50 pm and 10:30 pm).
 pub const SATURATED: f64 = 0.85;
+
+/// Threads of the fallback corrector used while the CPU is saturated. Windows 11
+/// VM, 8 vCPU, a Normal-priority busy loop on every vCPU, llama-bench pp16+tg32 at
+/// AboveNormal, two rounds (2026-11-10): 1 thread 16.0 / 15.6 t/s, 2 threads
+/// 17.2 / 17.1, 3 threads 16.7 / 3.5 (one round stalled). Two looked stable on
+/// that one VM, but bare metal was never measured, so it stays at one until a
+/// bare-metal comparison.
+const LEAN_THREADS: usize = 1;
+
+/// Threads of the fallback corrector on a machine with `logical_cpus` logical
+/// CPUs: `LEAN_THREADS`, never more than the main server gets.
+fn lean_threads(logical_cpus: usize) -> usize {
+    LEAN_THREADS.min(thread_count(logical_cpus))
+}
+
+/// PCI vendor ids of GPU makers that ship a Vulkan driver on Windows: NVIDIA,
+/// AMD, Intel. A machine with none of them (a VM's virtual adapter, Microsoft
+/// Basic Display) has no device `--list-devices` could offer, and the listing is
+/// not free: cold, with real-time scanning on and every vCPU busy, it hit its
+/// 20 s timeout (W11, Windows 11 VM, 2026-11-10). Integrated GPUs keep the
+/// listing: registry memory sizes cannot tell them from discrete ones (DEVLOG
+/// 2026-11-07), and `MIN_GPU_DECODE` still decides.
+const GPU_VENDORS: &[&str] = &["VEN_10DE", "VEN_1002", "VEN_8086"];
+
+/// Whether any display adapter id ("PCI\VEN_10DE&DEV_2204&...") is from a GPU vendor.
+#[cfg(any(windows, test))]
+fn any_gpu_vendor(adapter_ids: &[String]) -> bool {
+    adapter_ids.iter().any(|id| {
+        let id = id.to_ascii_uppercase();
+        id.strip_prefix("PCI\\")
+            .is_some_and(|rest| GPU_VENDORS.iter().any(|vendor| rest.starts_with(vendor)))
+    })
+}
+
+/// The PnP ids of the display adapters Windows knows (EnumDisplayDevicesW).
+#[cfg(windows)]
+pub fn display_adapter_ids() -> Vec<String> {
+    use windows_sys::Win32::Graphics::Gdi::{EnumDisplayDevicesW, DISPLAY_DEVICEW};
+    let mut ids = Vec::new();
+    for index in 0..32 {
+        // SAFETY: a zeroed DISPLAY_DEVICEW with `cb` set is what the call expects.
+        let mut device: DISPLAY_DEVICEW = unsafe { std::mem::zeroed() };
+        device.cb = std::mem::size_of::<DISPLAY_DEVICEW>() as u32;
+        if unsafe { EnumDisplayDevicesW(std::ptr::null(), index, &mut device, 0) } == 0 {
+            break;
+        }
+        let end = device.DeviceID.iter().position(|&c| c == 0).unwrap_or(128);
+        ids.push(String::from_utf16_lossy(&device.DeviceID[..end]));
+    }
+    ids
+}
 
 /// The `VulkanN` device to offload to: the first one `llama-server --list-devices`
 /// prints ("  Vulkan0: NVIDIA GeForce RTX 3090 (24322 MiB, 23554 MiB free)").
@@ -156,7 +252,10 @@ const MIN_GPU_DECODE: f64 = 60.0;
 
 /// Decode speed of the server at `base`, from llama-server's own timings for a
 /// 32-token greedy completion.
-fn decode_rate(base: &str) -> Option<f64> {
+fn decode_rate(base: &str, timeout: Duration) -> Option<f64> {
+    if timeout.is_zero() {
+        return None;
+    }
     let tokens = tokenize(
         base,
         &prompt(
@@ -167,7 +266,7 @@ fn decode_rate(base: &str) -> Option<f64> {
     .ok()?;
     let value: serde_json::Value = http::agent()
         .post(&format!("{base}/completion"))
-        .timeout(Duration::from_secs(60))
+        .timeout(timeout)
         .send_json(serde_json::json!({
             "prompt": tokens, "n_predict": 32, "temperature": 0.0, "top_k": 1,
             "cache_prompt": false, "stream": false,
@@ -238,14 +337,16 @@ fn runtime_files() -> Result<(PathBuf, PathBuf)> {
 
 /// A command for the bundled server that shows no console window (Windows) and
 /// finds its shared libraries (Linux). `env` is set on the child only (a tuned
-/// runtime pins its device with CUDA_VISIBLE_DEVICES).
-fn server_command(server: &Path, env: &[(String, String)]) -> Result<Command> {
+/// runtime pins its device with CUDA_VISIBLE_DEVICES). `workdir` is the CPU
+/// runtime's directory for every server: ggml loads its backends from the
+/// executable's directory and the working directory, so a tuned CUDA-only
+/// runtime (no libggml-cpu-*.so of its own, which keeps its download near 15 MB)
+/// takes its CPU variant from the CPU runtime every install already has.
+fn server_command(server: &Path, env: &[(String, String)], workdir: &Path) -> Result<Command> {
     let mut command = Command::new(server);
     command.stdin(Stdio::null());
     command.envs(env.iter().map(|(k, v)| (k, v)));
-    if let Some(dir) = server.parent() {
-        command.current_dir(dir);
-    }
+    command.current_dir(workdir);
     #[cfg(windows)]
     {
         // Without CREATE_NO_WINDOW the server owns a console window that sits on
@@ -266,8 +367,13 @@ fn server_command(server: &Path, env: &[(String, String)]) -> Result<Command> {
 /// What the server prints for `--list-devices` (stdout and stderr, which carries
 /// ggml's per-device lines). A machine without the driver lists no device; a
 /// module that fails to load (wrong driver, missing library) lists none either.
-fn device_listing(server: &Path, env: &[(String, String)]) -> Option<String> {
-    let mut command = server_command(server, env).ok()?;
+fn device_listing(
+    server: &Path,
+    env: &[(String, String)],
+    workdir: &Path,
+    timeout: Duration,
+) -> Option<String> {
+    let mut command = server_command(server, env, workdir).ok()?;
     command
         .arg("--list-devices")
         .stdout(Stdio::piped())
@@ -276,12 +382,13 @@ fn device_listing(server: &Path, env: &[(String, String)]) -> Option<String> {
     let started = Instant::now();
     // A driver can take seconds to initialise; a hung one must not hold up startup.
     while child.try_wait().ok()?.is_none() {
-        if started.elapsed() > Duration::from_secs(20) {
+        if started.elapsed() > timeout {
             let _ = child.kill();
-            eprintln!("phonon: listing GPUs took over 20 s; using the CPU");
+            let _ = child.wait();
+            eprintln!("phonon: listing GPUs took over {timeout:?}; not using them");
             return None;
         }
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(Duration::from_millis(50));
     }
     let output = child.wait_with_output().ok()?;
     Some(format!(
@@ -301,17 +408,50 @@ struct Target<'a> {
     pinned: Option<&'a str>,
 }
 
+/// How long a server may take to become ready and to answer its warm-up.
+#[derive(Debug, Clone, Copy)]
+struct Limits {
+    ready_by: Instant,
+    warm_up: Duration,
+}
+
+impl Limits {
+    /// The CPU server: the model may load slowly (real-time scanning, a busy CPU).
+    fn cpu() -> Self {
+        Self {
+            ready_by: Instant::now() + READY_TIMEOUT,
+            warm_up: CORRECTION_TIMEOUT,
+        }
+    }
+
+    /// A GPU try that must finish by `deadline`.
+    fn gpu(deadline: Instant) -> Self {
+        Self {
+            ready_by: deadline,
+            warm_up: left(deadline, GPU_STEP),
+        }
+    }
+}
+
 /// A server on the target GPU of the runtime at `server`, if it lists it, starts,
-/// and decodes fast enough. `label` names the runtime in the log.
+/// and decodes fast enough, all by `deadline`. `label` names the runtime in the log.
+#[allow(clippy::too_many_arguments)]
 fn gpu_server(
     server: &Path,
     target: &Target,
     label: &str,
     model: &Path,
     threads: usize,
+    workdir: &Path,
+    deadline: Instant,
 ) -> Option<Server> {
     let kind = target.kind;
-    let listing = device_listing(server, &target.env).unwrap_or_default();
+    let budget = left(deadline, GPU_STEP);
+    if budget.is_zero() {
+        eprintln!("phonon: no time left to try {label}");
+        return None;
+    }
+    let listing = device_listing(server, &target.env, workdir, budget).unwrap_or_default();
     if let Some(name) = target.pinned {
         if !crate::backends::listing_matches(&listing, name) {
             eprintln!("phonon: {label} does not list the chosen {name} alone; not using it");
@@ -322,13 +462,25 @@ fn gpu_server(
         eprintln!("phonon: {label} lists no {kind} device");
         return None;
     };
-    match Server::spawn(server, model, threads, Some(&gpu), &target.env) {
+    let limits = Limits::gpu(deadline);
+    match Server::spawn(
+        server,
+        model,
+        threads,
+        Some(&gpu),
+        &target.env,
+        workdir,
+        limits,
+    ) {
         // Twice: the first Vulkan run after an install compiles the GPU's shaders
         // (3090: 66 tokens/s cold, 300 warm).
-        Ok(main) => match [decode_rate(&main.base), decode_rate(&main.base)]
-            .into_iter()
-            .flatten()
-            .reduce(f64::max)
+        Ok(main) => match [
+            decode_rate(&main.base, left(deadline, GPU_STEP)),
+            decode_rate(&main.base, left(deadline, GPU_STEP)),
+        ]
+        .into_iter()
+        .flatten()
+        .reduce(f64::max)
         {
             Some(rate) if rate >= MIN_GPU_DECODE => {
                 eprintln!("phonon: correction runs on {gpu} with {label} ({rate:.0} tokens/s)");
@@ -350,6 +502,12 @@ fn gpu_server(
 }
 
 impl Server {
+    /// The CPU runtime's server on the CPU, from its own directory.
+    fn cpu(server: &Path, model: &Path, threads: usize) -> Result<Self> {
+        let workdir = server.parent().unwrap_or(Path::new("."));
+        Self::spawn(server, model, threads, None, &[], workdir, Limits::cpu())
+    }
+
     /// Start a server and wait until the model answers its health check.
     fn spawn(
         server: &Path,
@@ -357,9 +515,11 @@ impl Server {
         threads: usize,
         gpu: Option<&str>,
         env: &[(String, String)],
+        workdir: &Path,
+        limits: Limits,
     ) -> Result<Self> {
         let port = free_port()?;
-        let mut command = server_command(server, env)?;
+        let mut command = server_command(server, env, workdir)?;
         command
             .arg("-m")
             .arg(model)
@@ -391,6 +551,11 @@ impl Server {
         }
         #[cfg(target_os = "linux")]
         let log_path = {
+            // No host-memory prompt cache (default up to 8 GiB): one client and one
+            // prompt prefix, which the slot's own KV cache already reuses. The server's
+            // private memory grew 125 -> 174 MB over ten dictations without this
+            // (Ubuntu QA VM, 2026-11-10). Linux only: Windows keeps its server as it was.
+            command.arg("--cache-ram").arg("0");
             // A pipe that nobody drains fills during model loading on Linux.
             // Keep diagnostics on disk so startup and later requests cannot block.
             let logs = crate::paths::data_root().join("logs");
@@ -398,13 +563,16 @@ impl Server {
             let path = logs.join(format!("llama-server-{port}.log"));
             let log = std::fs::File::create(&path).context("create the correction server log")?;
             command.stdout(Stdio::null()).stderr(log);
-            // SIGTERM the server when Phonon dies, however it dies: a `pkill phonon`
+            // Kill the server when Phonon dies, however it dies: a `pkill phonon`
             // left the old server running with 2 GB (QA VM, 2026-11-07). The signal
-            // follows the spawning thread, which is the main thread here.
+            // follows the spawning thread, which is the main thread here. SIGKILL, not
+            // SIGTERM: llama-server's own SIGTERM shutdown can hang, and one did after a
+            // `pkill phonon` (main thread inside the handler, SIGTERM blocked, 1.1 GB
+            // left for 13 minutes; QA VM, 2026-11-10). The server keeps no state to save.
             use std::os::unix::process::CommandExt;
             unsafe {
                 command.pre_exec(|| {
-                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
+                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
                         return Err(std::io::Error::last_os_error());
                     }
                     Ok(())
@@ -448,9 +616,13 @@ impl Server {
             {
                 break;
             }
-            if started.elapsed() > READY_TIMEOUT {
+            if Instant::now() >= limits.ready_by {
                 let _ = child.kill();
-                bail!("llama-server did not become ready within {READY_TIMEOUT:?}");
+                let _ = child.wait();
+                bail!(
+                    "llama-server did not become ready within {:?}",
+                    started.elapsed()
+                );
             }
             std::thread::sleep(Duration::from_millis(500));
         }
@@ -468,7 +640,9 @@ impl Server {
             job,
         };
         // warm-up, as on the iPhone and Android: loads the weights' pages and caches the prompt head
-        let _ = correct_at(&server.base, "warm up", DEFAULT_MODE);
+        if !limits.warm_up.is_zero() {
+            let _ = correct_one_within(&server.base, "warm up", DEFAULT_MODE, &[], limits.warm_up);
+        }
         Ok(server)
     }
 }
@@ -497,36 +671,96 @@ fn tokenize(base: &str, text: &str) -> Result<Vec<serde_json::Value>> {
         .get("tokens")
         .and_then(|t| t.as_array())
         .cloned()
-        .ok_or_else(|| anyhow!("tokenize reply has no tokens: {value}"))
+        .ok_or_else(|| anyhow!("tokenize reply has no tokens ({})", fields(&value)))
 }
 
-/// Correct one transcript on the server at `base`.
-fn correct_at(base: &str, raw: &str, mode: &str) -> Result<String> {
+/// Correct one transcript on the server at `base`, with the personal dictionary
+/// when there is one (`crate::dictionary`; an empty one changes nothing).
+fn correct_at(
+    base: &str,
+    raw: &str,
+    mode: &str,
+    dictionary: Option<&crate::dictionary::DictionaryFile>,
+) -> Result<String> {
     if raw.trim().is_empty() {
         return Ok(String::new());
     }
+    let prepared = dictionary.and_then(|dictionary| crate::dictionary::prepare(dictionary, raw));
+    let (input, vocabulary) = match &prepared {
+        Some(prepared) => (prepared.input.as_str(), prepared.vocabulary.as_slice()),
+        None => (raw, &[][..]),
+    };
     // A long transcript is corrected in sentence groups: the prompt plus its output
     // budget must fit the server's context, or the answer stops mid-text (410 s
     // dictation: "n_tokens = 2047, truncated = 1", the tail lost) or the request
     // fails (900 s: "request (3239 tokens) exceeds the available context size").
     let mut parts = Vec::new();
     let mut guard_fired = false;
-    for group in sentence_groups(raw, GROUP_WORDS) {
-        let (text, fired) = correct_one(base, &group, mode)?;
+    for group in sentence_groups(input, GROUP_WORDS) {
+        let (text, fired) = correct_one(base, &group, mode, vocabulary)?;
         guard_fired |= fired;
         parts.push(text);
     }
-    let text = parts.join(" ");
+    Ok(finish(
+        raw,
+        parts.join(" "),
+        guard_fired,
+        mode,
+        dictionary.zip(prepared.as_ref()),
+        number_pass_on_in(&crate::paths::data_root()),
+    ))
+}
+
+/// The output stage after the refiner. `dictionary`: the personal dictionary and
+/// what `dictionary::prepare` sent, `None` without one.
+pub fn finish(
+    raw: &str,
+    text: String,
+    guard_fired: bool,
+    mode: &str,
+    dictionary: Option<(
+        &crate::dictionary::DictionaryFile,
+        &crate::dictionary::Prepared,
+    )>,
+    number_pass: bool,
+) -> String {
+    let mut text = text;
+    // a one-word term the refiner swapped for another goes back (the sidecar does this
+    // right after its guard), then the exact replacements, as safe_polish_output does
+    let replace = |text: String| match dictionary {
+        Some((dictionary, _)) => crate::dictionary::apply_replacements(dictionary, &text),
+        None => text,
+    };
+    if let Some((_, prepared)) = dictionary {
+        text = crate::dictionary::restore_terms(&prepared.input, &text, &prepared.vocabulary);
+    }
     // a length-guard fallback is the raw transcript and stays as it is, as on the Mac
     if guard_fired {
-        return Ok(text);
+        return replace(text);
     }
     // the shared output stage, same as the Mac engine: the opener the refiner dropped
     // back in front (phonon_llm::opener), then numbered steps one per line
     // (phonon_llm::linebreak); greeting and sign-off lines are for email only, and
     // this corrector does not know the target app, so it never splits them
     let text = phonon_llm::opener::restore(raw, &text, mode);
-    Ok(phonon_llm::linebreak::layout(&text, mode, false))
+    let text = replace(text);
+    let text = phonon_llm::linebreak::layout(&text, mode, false);
+    // then spoken phone numbers, money and dates as digits (phonon_llm::numpass)
+    if number_pass {
+        return phonon_llm::numpass::apply(raw, &text);
+    }
+    text
+}
+
+/// The number pass switch, the Mac's settings.json `number_pass`: one word in this file in
+/// the data root, next to `writing_mode.txt`. "on" turns it on; no file or anything else
+/// leaves it off (the default until the do-no-harm audit passes). Read at each dictation,
+/// so an edit applies to the next one.
+const NUMBER_PASS_FILE: &str = "number_pass.txt";
+
+fn number_pass_on_in(root: &Path) -> bool {
+    std::fs::read_to_string(root.join(NUMBER_PASS_FILE))
+        .is_ok_and(|text| text.trim().eq_ignore_ascii_case("on"))
 }
 
 /// Words per correction request. With the 2048-token context: about 330 transcript
@@ -568,12 +802,23 @@ fn sentence_groups(raw: &str, max_words: usize) -> Vec<String> {
 
 /// One correction request, with the length guard (true when it kept the raw
 /// text); no layout.
-fn correct_one(base: &str, raw: &str, mode: &str) -> Result<(String, bool)> {
-    let tokens = tokenize(base, &prompt(raw, mode))?;
+fn correct_one(base: &str, raw: &str, mode: &str, vocabulary: &[String]) -> Result<(String, bool)> {
+    correct_one_within(base, raw, mode, vocabulary, CORRECTION_TIMEOUT)
+}
+
+/// `correct_one` with the completion request bounded by `timeout`.
+fn correct_one_within(
+    base: &str,
+    raw: &str,
+    mode: &str,
+    vocabulary: &[String],
+    timeout: Duration,
+) -> Result<(String, bool)> {
+    let tokens = tokenize(base, &prompt_with(raw, mode, vocabulary))?;
     let budget = output_budget(tokenize(base, raw.trim())?.len() as u32);
     let value: serde_json::Value = http::agent()
         .post(&format!("{base}/completion"))
-        .timeout(Duration::from_secs(300))
+        .timeout(timeout)
         .send_json(serde_json::json!({
             "prompt": tokens,
             "n_predict": budget,
@@ -597,7 +842,8 @@ fn correct_one(base: &str, raw: &str, mode: &str) -> Result<(String, bool)> {
 
 /// The correction model, resident: a server on the GPU when the machine has a
 /// discrete one (Windows), otherwise on the CPU, plus (Windows, CPU only) a
-/// one-thread server for dictations that start while every core is busy.
+/// small fallback server (`LEAN_THREADS` threads) for dictations that start while
+/// every core is busy.
 pub struct Corrector {
     main: Server,
     device: Device,
@@ -609,7 +855,7 @@ pub struct Corrector {
     pending: Option<crate::backends::Installed>,
 }
 
-/// The one-thread server's state. It starts on a background thread: on the QA VM
+/// The fallback server's state. It starts on a background thread: on the QA VM
 /// with every vCPU busy, starting it took about 12 s (2026-11-07), and started at
 /// key-down that held up the dictation's text by about 7 s.
 enum Lean {
@@ -634,14 +880,23 @@ impl Corrector {
                 .map(|count| count.get())
                 .unwrap_or(2),
         );
+        // every server runs from the CPU runtime's directory (see `server_command`)
+        let workdir = server.parent().unwrap_or(Path::new(".")).to_path_buf();
         if let Some(url) = backends {
-            match crate::backends::prepare(url) {
+            let started = Instant::now();
+            let prepared = crate::backends::prepare_within(url, crate::backends::PREPARE_BUDGET);
+            eprintln!(
+                "phonon: tuned GPU runtime prepared in {} ms",
+                started.elapsed().as_millis()
+            );
+            match prepared {
                 Ok(Some(tuned)) => {
                     let target = Target {
                         kind: "CUDA",
                         env: tuned.env(),
                         pinned: Some(&tuned.device.name),
                     };
+                    let deadline = Instant::now() + GPU_BUDGET;
                     // the manifest's build first, then earlier builds still on disk
                     for candidate in &tuned.servers {
                         let label = candidate
@@ -649,8 +904,9 @@ impl Corrector {
                             .and_then(|dir| dir.file_name())
                             .map(|name| name.to_string_lossy().into_owned())
                             .unwrap_or_else(|| tuned.id.clone());
-                        if let Some(main) = gpu_server(candidate, &target, &label, &model, threads)
-                        {
+                        if let Some(main) = gpu_server(
+                            candidate, &target, &label, &model, threads, &workdir, deadline,
+                        ) {
                             let mut corrector = Self::new(main, Device::Gpu, server, model);
                             corrector.pending =
                                 candidate.parent().map(|dir| crate::backends::Installed {
@@ -667,16 +923,26 @@ impl Corrector {
         }
         #[cfg(windows)]
         {
-            let vulkan = Target {
-                kind: "Vulkan",
-                env: Vec::new(),
-                pinned: None,
-            };
-            if let Some(main) = gpu_server(&server, &vulkan, "vulkan", &model, threads) {
-                return Ok(Self::new(main, Device::Gpu, server, model));
+            let adapters = display_adapter_ids();
+            if any_gpu_vendor(&adapters) {
+                let vulkan = Target {
+                    kind: "Vulkan",
+                    env: Vec::new(),
+                    pinned: None,
+                };
+                let deadline = Instant::now() + GPU_BUDGET;
+                if let Some(main) = gpu_server(
+                    &server, &vulkan, "vulkan", &model, threads, &workdir, deadline,
+                ) {
+                    return Ok(Self::new(main, Device::Gpu, server, model));
+                }
+            } else {
+                eprintln!(
+                    "phonon: no NVIDIA, AMD or Intel display adapter; not listing Vulkan devices"
+                );
             }
         }
-        let main = Server::spawn(&server, &model, threads, None, &[])?;
+        let main = Server::cpu(&server, &model, threads)?;
         eprintln!("phonon: correction runs on the CPU");
         Ok(Self::new(main, Device::Cpu, server, model))
     }
@@ -716,14 +982,14 @@ impl Corrector {
                 .map(|count| count.get())
                 .unwrap_or(2),
         );
-        self.main = Server::spawn(&self.server, &self.model, threads, None, &[])?;
+        self.main = Server::cpu(&self.server, &self.model, threads)?;
         self.device = Device::Cpu;
         self.pending = None;
         Ok(())
     }
 
     /// Call while idle and at key-down with the machine's busy fraction. The first
-    /// time the CPU is saturated this starts the one-thread server in the
+    /// time the CPU is saturated this starts the fallback server in the
     /// background (it shares the mapped weights; about 240 MB of its own), so it is
     /// usually ready before the user dictates. Returns whether a saturated
     /// dictation can use it. Windows only: Linux's scheduler degrades gracefully
@@ -735,6 +1001,22 @@ impl Corrector {
         if !busy.is_some_and(|busy| busy >= SATURATED) {
             return false;
         }
+        self.spawn_lean()
+    }
+
+    /// Start the fallback corrector now, whatever the load (Windows, CPU only):
+    /// on a machine that is already saturated when the user first dictates, the
+    /// first-busy-moment start in `warm` left that dictation waiting for it
+    /// (W2, Windows 11 VM, 2026-11-10: ready 8.1 s and 25.4 s after the load began).
+    pub fn start_lean(&self) {
+        if self.device == Device::Cpu && cfg!(windows) {
+            self.spawn_lean();
+        }
+    }
+
+    /// Start the fallback server in the background unless it already started.
+    /// Returns whether a saturated dictation can use it.
+    fn spawn_lean(&self) -> bool {
         let Ok(mut lean) = self.lean.lock() else {
             return false;
         };
@@ -745,18 +1027,23 @@ impl Corrector {
                 self.server.clone(),
                 self.model.clone(),
             );
+            let threads = lean_threads(
+                std::thread::available_parallelism()
+                    .map(|count| count.get())
+                    .unwrap_or(2),
+            );
             std::thread::spawn(move || {
                 let started = Instant::now();
-                let next = match Server::spawn(&server, &model, 1, None, &[]) {
+                let next = match Server::cpu(&server, &model, threads) {
                     Ok(server) => {
                         eprintln!(
-                            "phonon: one-thread corrector ready in {} ms",
+                            "phonon: {threads}-thread corrector ready in {} ms",
                             started.elapsed().as_millis()
                         );
                         Lean::Ready(server)
                     }
                     Err(error) => {
-                        eprintln!("phonon: one-thread corrector did not start: {error:#}");
+                        eprintln!("phonon: {threads}-thread corrector did not start: {error:#}");
                         Lean::Failed
                     }
                 };
@@ -769,13 +1056,13 @@ impl Corrector {
     }
 
     /// Call at key-down with the machine's busy fraction: a saturated CPU sends
-    /// this dictation's correction to the one-thread server.
+    /// this dictation's correction to the fallback server.
     pub fn prepare(&self, busy: Option<f64>) {
         let lean = self.warm(busy);
         self.use_lean.store(lean, Ordering::Release);
     }
 
-    /// Whether the next correction goes to the one-thread server.
+    /// Whether the next correction goes to the fallback server.
     pub fn lean(&self) -> bool {
         self.use_lean.load(Ordering::Acquire)
     }
@@ -805,13 +1092,75 @@ impl Corrector {
 
     /// Correct one transcript in a writing mode (minimal, casual, formal, prompt).
     pub fn correct_in(&self, raw: &str, mode: &str) -> Result<String> {
-        correct_at(&self.base(), raw, mode)
+        correct_at(&self.base(), raw, mode, None)
+    }
+
+    /// `correct_in` with the personal dictionary (a dictation).
+    pub fn correct_with(
+        &self,
+        raw: &str,
+        mode: &str,
+        dictionary: &crate::dictionary::DictionaryFile,
+    ) -> Result<String> {
+        correct_at(&self.base(), raw, mode, Some(dictionary))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn number_pass_is_off_unless_the_file_says_on() {
+        let root = std::env::temp_dir().join(format!("phonon-win-numpass-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        assert!(!number_pass_on_in(&root)); // no file
+        for (text, on) in [
+            ("off\n", false),
+            ("", false),
+            ("yes", false),
+            ("on\n", true),
+            (" ON ", true),
+        ] {
+            std::fs::write(root.join(NUMBER_PASS_FILE), text).unwrap();
+            assert_eq!(number_pass_on_in(&root), on, "{text:?}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn vulkan_is_listed_only_with_a_gpu_vendors_adapter() {
+        let ids = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // RTX 3090 desktop with a Radeon iGPU; an Intel laptop; an AMD APU alone
+        assert!(any_gpu_vendor(&ids(&[
+            "PCI\\VEN_10DE&DEV_2204&SUBSYS_38811462&REV_A1",
+            "PCI\\VEN_1002&DEV_13C0&SUBSYS_00000000&REV_C1",
+        ])));
+        assert!(any_gpu_vendor(&ids(&[
+            "PCI\\VEN_8086&DEV_A7A0&SUBSYS_0B141028&REV_04"
+        ])));
+        assert!(any_gpu_vendor(&ids(&["pci\\ven_1002&dev_15bf&rev_c4"])));
+        // a QEMU VM (virtio-vga, Bochs/stdvga), Microsoft Basic Display, Hyper-V, nothing
+        assert!(!any_gpu_vendor(&ids(&[
+            "PCI\\VEN_1AF4&DEV_1050&SUBSYS_11001AF4&REV_01"
+        ])));
+        assert!(!any_gpu_vendor(&ids(&[
+            "PCI\\VEN_1234&DEV_1111&SUBSYS_11001AF4&REV_02"
+        ])));
+        assert!(!any_gpu_vendor(&ids(&[
+            "ROOT\\BasicDisplay",
+            "ROOT\\BasicRender"
+        ])));
+        assert!(!any_gpu_vendor(&ids(&[
+            "VMBUS\\{DA0A7802-E377-4AAC-8E77-0558EB1073F8}"
+        ])));
+        assert!(!any_gpu_vendor(&[]));
+        // a vendor id later in the string (a subsystem id) is not the adapter's vendor
+        assert!(!any_gpu_vendor(&ids(&[
+            "PCI\\VEN_1AF4&DEV_1050&SUBSYS_VEN_10DE"
+        ])));
+    }
 
     #[test]
     fn a_short_transcript_is_one_group() {
@@ -891,6 +1240,11 @@ mod tests {
         let reply = serde_json::json!({ "content": "Hello, Fluid Voice.", "stop": true });
         assert_eq!(parse_reply(&reply).unwrap(), "Hello, Fluid Voice.");
         assert!(parse_reply(&serde_json::json!({})).is_err());
+        // an error names the fields, never the prompt a reply may echo
+        let echo = serde_json::json!({ "prompt": "zebra quartz", "stop": true });
+        let error = format!("{:#}", parse_reply(&echo).unwrap_err());
+        assert!(!error.contains("zebra"), "{error}");
+        assert!(error.contains("prompt, stop"), "{error}");
     }
 
     #[test]
@@ -937,5 +1291,97 @@ mod tests {
         assert_eq!(thread_count(16), 8);
         assert_eq!(thread_count(32), 16);
         assert_eq!(thread_count(64), 16);
+    }
+
+    #[test]
+    fn fallback_threads_never_exceed_the_main_server() {
+        for logical_cpus in [1, 2, 3, 4, 8, 16, 64] {
+            let lean = lean_threads(logical_cpus);
+            assert!(lean >= 1);
+            assert!(lean <= LEAN_THREADS);
+            assert!(lean <= thread_count(logical_cpus));
+        }
+        assert_eq!(lean_threads(2), 1);
+    }
+
+    /// A fake `llama-server`: a shell script that answers `--list-devices` with
+    /// `listing` and otherwise runs `serve`. No GPU and no model are involved.
+    #[cfg(unix)]
+    fn fake_server(dir: &Path, listing: &str, serve: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(dir).unwrap();
+        let path = dir.join("llama-server");
+        let script = format!(
+            "#!/bin/sh\nif [ \"$1\" = --list-devices ]; then\n{listing}\nexit 0\nfi\n{serve}\n"
+        );
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    /// Every way a tuned CUDA server can fail at start ends in None (the caller
+    /// goes on to the next build, Vulkan or the CPU) within the GPU deadline.
+    #[cfg(unix)]
+    #[test]
+    fn a_failing_gpu_server_is_given_up_within_its_deadline() {
+        let root = std::env::temp_dir().join(format!("phonon-win-fakegpu-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let rtx3090 = "echo '  CUDA0: NVIDIA GeForce RTX 3090 (24145 MiB, 21037 MiB free)'";
+        let target = Target {
+            kind: "CUDA",
+            env: vec![("CUDA_VISIBLE_DEVICES".into(), "GPU-test".into())],
+            pinned: Some("NVIDIA GeForce RTX 3090"),
+        };
+        let cases = [
+            // the pin did not take: another card, or two cards
+            ("wrong-device", "echo '  CUDA0: NVIDIA GeForce RTX 2080 Ti (11000 MiB, 10000 MiB free)'", "exit 1"),
+            ("two-devices", "echo '  CUDA0: NVIDIA GeForce RTX 3090 (1 MiB, 1 MiB free)'; echo '  CUDA1: NVIDIA GeForce RTX 3090 (1 MiB, 1 MiB free)'", "exit 1"),
+            // the module did not load (old driver, missing library): no device
+            ("no-device", "echo 'Available devices:'", "exit 1"),
+            // a hung driver during the listing
+            ("listing-hangs", "exec sleep 60", "exit 1"),
+            // the server crashes while loading
+            ("server-crashes", rtx3090, "echo 'CUDA error: no kernel image' >&2; exit 134"),
+            // the server never answers its health check
+            ("server-hangs", rtx3090, "exec sleep 60"),
+        ];
+        for (name, listing, serve) in cases {
+            let dir = root.join(name);
+            let server = fake_server(&dir, listing, serve);
+            let started = Instant::now();
+            let deadline = started + Duration::from_secs(3);
+            let main = gpu_server(
+                &server,
+                &target,
+                name,
+                &dir.join("model.gguf"),
+                1,
+                &dir,
+                deadline,
+            );
+            assert!(main.is_none(), "{name}");
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "{name} took {:?}",
+                started.elapsed()
+            );
+        }
+        // no time left: nothing is started at all
+        let server = fake_server(&root.join("late"), rtx3090, "exit 1");
+        let started = Instant::now();
+        assert!(gpu_server(&server, &target, "late", &root.join("m"), 1, &root, started).is_none());
+        assert!(started.elapsed() < Duration::from_secs(1));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn deadlines_never_go_negative() {
+        let now = Instant::now();
+        assert_eq!(left(now, GPU_STEP), Duration::ZERO);
+        assert!(left(now + Duration::from_secs(5), GPU_STEP) <= Duration::from_secs(5));
+        assert_eq!(left(now + Duration::from_secs(500), GPU_STEP), GPU_STEP);
+        let gpu = Limits::gpu(now + Duration::from_secs(5));
+        assert!(gpu.warm_up <= Duration::from_secs(5));
+        assert!(Limits::cpu().ready_by > now + GPU_BUDGET);
     }
 }

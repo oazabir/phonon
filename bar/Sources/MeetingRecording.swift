@@ -6,7 +6,8 @@ import ScreenCaptureKit
 import os
 
 // Meeting capture: the user's microphone and the system audio, each as its
-// own 48 kHz mono 16-bit track, in closed 5 s WAV chunks under
+// own 16 kHz mono 16-bit track (48 kHz before 2026-11-10; a meeting's
+// metadata.json says which), in closed 5 s WAV chunks under
 // ~/Library/Application Support/Phonon/Meetings/<id>/{mic,system}/NNNN.wav
 // with a metadata.json index rewritten atomically as each chunk closes. A
 // crash loses at most the open chunk, and a rolling transcriber can read
@@ -15,7 +16,7 @@ import os
 // meeting lane measured chunk length to be the end-of-meeting latency lever.
 //
 // The two tracks share one clock, the host clock (ns since boot): sample n
-// of a track was captured at `<track>_first_sample_host_ns + n / 48 kHz`,
+// of a track was captured at `<track>_first_sample_host_ns + n / sample_rate`,
 // and `<track>_start_offset_samples` is that first sample's offset from
 // `started_host_ns`. To sum the tracks sample-aligned, put sample n of each
 // track at timeline sample `<track>_start_offset_samples + n`. A track that
@@ -33,7 +34,10 @@ import os
 // Recording permission Phonon already asks for, so there is no new prompt.
 
 enum MeetingFormat {
-    static let sampleRate = 48_000
+    /// What the speech model consumes (Parakeet, 16 kHz) and what the call-echo gate analyses
+    /// (16 kHz, 220 Hz to 4 kHz). Two tracks cost 230.4 MB per hour (GOAL N4: at most 250 MB);
+    /// at 48 kHz they cost 691 MB, and the sidecar threw two thirds of it away before the model.
+    static let sampleRate = 16_000
     static let chunkSeconds = 5
 }
 
@@ -256,6 +260,52 @@ struct MeetingMetadata: Codable, Equatable {
         case systemDiscontinuities = "system_discontinuities"
         case endedAt = "ended_at"
         case endReason = "end_reason"
+        case dictations
+    }
+
+    /// Dictations made to Phonon while this meeting recorded (GOAL N9): their words are
+    /// taken out of the "me" transcript.
+    var dictations: [MeetingDictation]?
+
+    /// Host time as seconds on the mic track (from its sample 0), by the last anchor at or
+    /// before it: a chunk's first sample or a clock re-anchor inside a chunk (from it on, the
+    /// track follows the re-anchor's host time). Nil before any timed chunk.
+    func micSeconds(hostNs: UInt64) -> Double? {
+        let rate = Double(max(1, sampleRate))
+        var anchors: [(sample: Int64, hostNs: UInt64)] = micChunks.compactMap { chunk in
+            chunk.startHostNs.map { (chunk.startSample, $0) }
+        }
+        let jumps = (micDiscontinuities ?? []) + micChunks.flatMap { $0.discontinuities ?? [] }
+        anchors += jumps.map { ($0.sample, $0.hostNs) }
+        anchors.sort { $0.sample < $1.sample }
+        guard let anchor = anchors.last(where: { $0.hostNs <= hostNs }) ?? anchors.first else {
+            guard let first = micFirstSampleHostNs else { return nil }
+            return (Double(hostNs) - Double(first)) / 1e9
+        }
+        return Double(anchor.sample) / rate + (Double(hostNs) - Double(anchor.hostNs)) / 1e9
+    }
+
+    /// The dictations as stretches of mic-track seconds.
+    func dictationWindows() -> [ClosedRange<Double>] {
+        (dictations ?? []).compactMap { dictation in
+            guard dictation.endHostNs >= dictation.startHostNs,
+                let start = micSeconds(hostNs: dictation.startHostNs),
+                let end = micSeconds(hostNs: dictation.endHostNs)
+            else { return nil }
+            return start...max(start, end)
+        }
+    }
+}
+
+/// One dictation during a meeting, on the host clock: from the start of its capture to the
+/// end of it.
+struct MeetingDictation: Codable, Equatable {
+    var startHostNs: UInt64
+    var endHostNs: UInt64
+
+    enum CodingKeys: String, CodingKey {
+        case startHostNs = "start_host_ns"
+        case endHostNs = "end_host_ns"
     }
 }
 
@@ -335,7 +385,14 @@ final class ChunkedWavWriter {
                     out[index] = Self.pcm16(sample(offset + index)).littleEndian
                 }
             }
-            handle?.write(pcm)
+            do {
+                // The throwing write: the old `write(_:)` raised an Objective-C exception on a
+                // full disk, which no Swift code can catch, and took the app down.
+                try handle?.write(contentsOf: pcm)
+            } catch {
+                fail()
+                throw error
+            }
             chunkSamples += take
             trackSamples += Int64(take)
             offset += take
@@ -355,11 +412,30 @@ final class ChunkedWavWriter {
         try closeChunk()
     }
 
+    /// A write failed (a full disk): no more appends, and the open chunk is closed with the
+    /// samples written so far, so everything before the failure stays readable.
+    private func fail() {
+        finished = true
+        try? closeChunk()
+    }
+
     private func openChunk(hostNs: UInt64?) throws {
         let url = directory.appendingPathComponent(Self.fileName(chunkIndex))
-        FileManager.default.createFile(atPath: url.path, contents: Self.header(samples: 0, rate: sampleRate))
-        handle = try FileHandle(forWritingTo: url)
-        handle?.seekToEndOfFile()
+        guard
+            FileManager.default.createFile(
+                atPath: url.path, contents: Self.header(samples: 0, rate: sampleRate))
+        else {
+            finished = true
+            throw CocoaError(.fileWriteOutOfSpace, userInfo: [NSFilePathErrorKey: url.path])
+        }
+        let handle = try FileHandle(forWritingTo: url)
+        self.handle = handle
+        do {
+            try handle.seekToEnd()
+        } catch {
+            fail()
+            throw error
+        }
         chunkSamples = 0
         chunkStart = trackSamples
         chunkStartHostNs = hostNs
@@ -367,10 +443,17 @@ final class ChunkedWavWriter {
 
     private func closeChunk() throws {
         guard let handle else { return }
-        handle.seek(toFileOffset: 0)
-        handle.write(Self.header(samples: chunkSamples, rate: sampleRate))
-        try handle.close()
+        // The handle goes and the chunk is reported whatever happens to the header: a header
+        // rewrite overwrites bytes already on disk, so it normally succeeds even on a full disk.
         self.handle = nil
+        var headerError: Error?
+        do {
+            try handle.seek(toOffset: 0)
+            try handle.write(contentsOf: Self.header(samples: chunkSamples, rate: sampleRate))
+        } catch {
+            headerError = error
+        }
+        try? handle.close()
         let end = chunkStart + Int64(chunkSamples)
         let inside = pendingDiscontinuities.filter { $0.sample < end }
         pendingDiscontinuities.removeAll { $0.sample < end }
@@ -380,6 +463,7 @@ final class ChunkedWavWriter {
             discontinuities: inside.isEmpty ? nil : inside)
         chunkIndex += 1
         onChunkClosed(chunk)
+        if let headerError { throw headerError }
     }
 
     static func header(samples: Int, rate: Int) -> Data {
@@ -463,6 +547,14 @@ final class MeetingIndex {
         try? save()
     }
 
+    /// A dictation made while recording (times only, never its text).
+    func dictation(_ dictation: MeetingDictation) {
+        lock.withLock {
+            metadata.dictations = (metadata.dictations ?? []) + [dictation]
+        }
+        try? save()
+    }
+
     /// The call window's title and conference URL, read after recording
     /// started.
     func setWindowInfo(title: String?, conferenceURL: String?) {
@@ -504,6 +596,38 @@ struct MeetingEndPolicy {
     mutating func observe(stillInCall: Bool, now: TimeInterval) -> Bool {
         if stillInCall { lastSeen = now }
         return now - lastSeen >= Self.grace
+    }
+
+    enum Step: Equatable {
+        case keep
+        /// Off the mic for `grace`: stop capturing, keep the meeting open.
+        case pause
+        /// Back on the mic: capture again into the same meeting.
+        case resume
+        /// Off the mic for `MeetingPromptPolicy.callEndGap`: the call is over.
+        case finish
+    }
+
+    private(set) var paused = false
+
+    /// What the controller does each poll. A call that leaves the mic (mute, a device switch,
+    /// a back-to-back call in the same app) and comes back within the call window stays one
+    /// meeting: capture pauses after `grace`, so nothing is recorded meanwhile, and the
+    /// track clock fills the gap with silence when it resumes.
+    mutating func step(stillInCall: Bool, now: TimeInterval) -> Step {
+        if stillInCall {
+            lastSeen = now
+            guard paused else { return .keep }
+            paused = false
+            return .resume
+        }
+        let off = now - lastSeen
+        if off >= MeetingPromptPolicy.callEndGap { return .finish }
+        if !paused, off >= Self.grace {
+            paused = true
+            return .pause
+        }
+        return .keep
     }
 }
 
@@ -547,6 +671,24 @@ struct RecorderLifecycle: Equatable {
     }
 }
 
+/// What the user is told when a meeting recording stops because a write failed.
+enum MeetingWriteFailure {
+    static func isOutOfSpace(_ error: Error) -> Bool {
+        let ns = error as NSError
+        if ns.domain == NSCocoaErrorDomain, ns.code == CocoaError.fileWriteOutOfSpace.rawValue { return true }
+        if ns.domain == NSPOSIXErrorDomain, ns.code == Int(ENOSPC) || ns.code == Int(EDQUOT) { return true }
+        if let underlying = ns.userInfo[NSUnderlyingErrorKey] as? Error { return isOutOfSpace(underlying) }
+        return false
+    }
+
+    static func message(for error: Error) -> (title: String, detail: String) {
+        let kept = "What was recorded until then is saved in Notes."
+        return isOutOfSpace(error)
+            ? ("Meeting recording stopped", "The disk is full. \(kept)")
+            : ("Meeting recording stopped", "Phonon could not write the recording. \(kept)")
+    }
+}
+
 enum MeetingRecorderError: LocalizedError {
     case noMicrophone
 
@@ -572,6 +714,8 @@ final class MeetingRecorder: NSObject, SCStreamOutput, @unchecked Sendable {
     /// so a stop can never miss a stream that is being attached.
     private struct State {
         var lifecycle = RecorderLifecycle()
+        /// Capture is off while the call is away from the mic (`pause`); the files stay open.
+        var paused = false
         var stream: SCStream?
         var systemRestarts = RestartBudget(limit: 3)
     }
@@ -617,6 +761,10 @@ final class MeetingRecorder: NSObject, SCStreamOutput, @unchecked Sendable {
         index.setWindowInfo(title: title, conferenceURL: conferenceURL)
     }
 
+    func noteDictation(_ dictation: MeetingDictation) {
+        index.dictation(dictation)
+    }
+
     /// System audio stopped by itself (a display change, a capture error):
     /// start it again while recording, a few times per meeting at most. The
     /// track clock pads the gap with silence.
@@ -632,7 +780,53 @@ final class MeetingRecorder: NSObject, SCStreamOutput, @unchecked Sendable {
         try? await Task.sleep(for: .seconds(1))
         guard let stream = try? await startSystemAudio() else { return }
         let attached = state.withLock { current -> Bool in
-            guard current.lifecycle.phase == .running, current.stream == nil else { return false }
+            guard current.lifecycle.phase == .running, !current.paused, current.stream == nil else {
+                return false
+            }
+            current.stream = stream
+            return true
+        }
+        if !attached { try? await stream.stopCapture() }
+    }
+
+    /// The call left the mic: stop both captures and keep the files open, so a call that comes
+    /// back stays one meeting. Nothing is captured meanwhile.
+    func pause() async {
+        let stream = state.withLock { current -> SCStream?? in
+            guard current.lifecycle.phase == .running, !current.paused else { return nil }
+            current.paused = true
+            let stream = current.stream
+            current.stream = nil
+            return .some(stream)
+        }
+        guard let stream else { return }
+        control.sync { stopMicrophone() }
+        if let running = stream { try? await running.stopCapture() }
+    }
+
+    /// The call is back on the mic: capture again into the same files. The track clock fills
+    /// the paused stretch with silence from the buffer timestamps.
+    func resume() async {
+        let resuming = state.withLock { current -> Bool in
+            guard current.lifecycle.phase == .running, current.paused else { return false }
+            current.paused = false
+            return true
+        }
+        guard resuming else { return }
+        do {
+            try control.sync {
+                try startMicrophone()
+                // Stopped or paused again meanwhile: leave the mic off.
+                if !state.withLock({ $0.lifecycle.phase == .running && !$0.paused }) { stopMicrophone() }
+            }
+        } catch {
+            NSLog("phonon meeting: microphone did not resume: \(error.localizedDescription)")
+        }
+        guard let stream = try? await startSystemAudio() else { return }
+        let attached = state.withLock { current -> Bool in
+            guard current.lifecycle.phase == .running, !current.paused, current.stream == nil else {
+                return false
+            }
             current.stream = stream
             return true
         }
@@ -699,11 +893,13 @@ final class MeetingRecorder: NSObject, SCStreamOutput, @unchecked Sendable {
         var raised: NSError?
         let installed = PhononCatchException({
             input.installTap(onBus: 0, bufferSize: 4_096, format: format) { [weak self] buffer, when in
-                guard let self, let samples = self.convert(buffer, with: converter) else { return }
+                guard let self, let samples = Self.convert(buffer, with: converter, to: self.target) else {
+                    return
+                }
                 let hostNs = HostClock.plausible(
                     when.isHostTimeValid ? HostClock.nanoseconds(machTicks: when.hostTime) : nil,
                     now: HostClock.now())
-                self.queue.async { try? self.mic.append(samples, hostNs: hostNs) }
+                self.queue.async { self.write(self.mic, samples, hostNs: hostNs) }
             }
         }, &raised)
         guard installed else { throw raised ?? MeetingRecorderError.noMicrophone }
@@ -713,7 +909,7 @@ final class MeetingRecorder: NSObject, SCStreamOutput, @unchecked Sendable {
 
     /// On `control`: re-install the tap on the new input while recording.
     private func restartMicrophone() {
-        guard state.withLock({ $0.lifecycle.mayRestartInput }) else { return }
+        guard state.withLock({ $0.lifecycle.mayRestartInput && !$0.paused }) else { return }
         engine.inputNode.removeTap(onBus: 0)
         engine.stop()
         do {
@@ -732,9 +928,11 @@ final class MeetingRecorder: NSObject, SCStreamOutput, @unchecked Sendable {
         engine.stop()
     }
 
-    private func convert(_ buffer: AVAudioPCMBuffer, with converter: AVAudioConverter)
-        -> [Float]?
-    {
+    /// One captured buffer at the track's rate (mono float32). `converter` keeps its state from
+    /// buffer to buffer, so a stream converted buffer by buffer has no seams.
+    static func convert(
+        _ buffer: AVAudioPCMBuffer, with converter: AVAudioConverter, to target: AVAudioFormat
+    ) -> [Float]? {
         let ratio = target.sampleRate / buffer.format.sampleRate
         let capacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio + 32)
         guard let output = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: capacity) else {
@@ -780,13 +978,67 @@ final class MeetingRecorder: NSObject, SCStreamOutput, @unchecked Sendable {
         _ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer,
         of type: SCStreamOutputType
     ) {
-        guard type == .audio, let samples = Self.floatSamples(sampleBuffer) else { return }
+        guard type == .audio, let captured = Self.floatSamples(sampleBuffer) else { return }
         // ScreenCaptureKit stamps buffers on the host time clock.
         let hostNs = HostClock.plausible(
             HostClock.nanoseconds(CMSampleBufferGetPresentationTimeStamp(sampleBuffer)),
             now: HostClock.now())
-        // Already on `queue`.
-        try? system.append(samples, hostNs: hostNs)
+        // Already on `queue`. The stream is asked for the track's rate; should it deliver
+        // another, convert rather than write samples the track clock would misplace.
+        let rate = Self.sampleRate(sampleBuffer) ?? target.sampleRate
+        guard let samples = systemSamples(captured, rate: rate) else { return }
+        write(system, samples, hostNs: hostNs)
+    }
+
+    /// Called once, on the writer queue, when a write fails (a full disk). Set before `start`.
+    var onWriteFailed: ((Error) -> Void)?
+    /// On `queue`.
+    private var writeFailed = false
+
+    /// On `queue`: a failed write closes that track's open chunk (ChunkedWavWriter) and is
+    /// reported once, so the controller stops the recording and keeps what was written.
+    private func write(_ writer: ChunkedWavWriter, _ samples: [Float], hostNs: UInt64?) {
+        do {
+            try writer.append(samples, hostNs: hostNs)
+        } catch {
+            guard !writeFailed else { return }
+            writeFailed = true
+            NSLog("phonon meeting: write failed: \(error.localizedDescription)")
+            onWriteFailed?(error)
+        }
+    }
+
+    /// On `queue`: the converter for system audio delivered at a rate other than the track's.
+    private var systemConverter: (rate: Double, converter: AVAudioConverter)?
+
+    private func systemSamples(_ captured: [Float], rate: Double) -> [Float]? {
+        if abs(rate - target.sampleRate) < 0.5 || captured.isEmpty { return captured }
+        if systemConverter?.rate != rate {
+            guard
+                let format = AVAudioFormat(
+                    commonFormat: .pcmFormatFloat32, sampleRate: rate, channels: 1, interleaved: false),
+                let converter = AVAudioConverter(from: format, to: target)
+            else { return nil }
+            NSLog("phonon meeting: system audio arrives at \(Int(rate)) Hz; converting")
+            systemConverter = (rate, converter)
+        }
+        guard let converter = systemConverter?.converter,
+            let buffer = AVAudioPCMBuffer(
+                pcmFormat: converter.inputFormat, frameCapacity: AVAudioFrameCount(captured.count)),
+            let channel = buffer.floatChannelData?[0]
+        else { return nil }
+        buffer.frameLength = AVAudioFrameCount(captured.count)
+        captured.withUnsafeBufferPointer { channel.update(from: $0.baseAddress!, count: captured.count) }
+        return Self.convert(buffer, with: converter, to: target)
+    }
+
+    /// The sample rate a ScreenCaptureKit audio buffer says it holds.
+    static func sampleRate(_ sampleBuffer: CMSampleBuffer) -> Double? {
+        guard let description = CMSampleBufferGetFormatDescription(sampleBuffer),
+            let basic = CMAudioFormatDescriptionGetStreamBasicDescription(description)
+        else { return nil }
+        let rate = basic.pointee.mSampleRate
+        return rate > 0 ? rate : nil
     }
 
     /// Mono float samples from a ScreenCaptureKit audio buffer (deinterleaved

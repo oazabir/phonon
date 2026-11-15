@@ -10,6 +10,7 @@ import AppKit
 import ApplicationServices
 import AudioToolbox
 import Carbon.HIToolbox
+import Combine
 import CoreAudio
 import Darwin
 import Foundation
@@ -73,6 +74,8 @@ final class PillState: ObservableObject {
     @Published var meetingRecording = false
     /// The pointer is over the recording capsule: the stop button replaces the light.
     @Published var stopButtonShown = false
+    /// The pointer is over the idle capsule: the note taker's start button shows.
+    @Published var startButtonShown = false
     /// Settings `show_idle_capsule`: off hides the capsule between dictations.
     @Published var showWhenIdle = true
 
@@ -89,7 +92,11 @@ final class PillState: ObservableObject {
     func apply(_ flow: MeetingFlow) {
         if meetingRecording != flow.isRecording { meetingRecording = flow.isRecording }
         if stopButtonShown != flow.showsStopButton { stopButtonShown = flow.showsStopButton }
+        if startButtonShown != flow.showsStartButton { startButtonShown = flow.showsStartButton }
     }
+
+    /// Where hovering offers the start button: the idle capsule, drawn.
+    var offersStartButton: Bool { mode == .idle && capsuleVisible && !meetingRecording }
 }
 
 struct ModelLoadStream: Identifiable {
@@ -480,9 +487,9 @@ struct HoldKeyTapLatch {
     }
 }
 
-/// When a latched dictation (one tap of fn or Right Option) stops on its own, so a stray tap
-/// cannot leave the mic recording until the next press. A held key never stops this way (its
-/// release does), and neither do Ctrl+Space or a meeting.
+/// When a latched dictation (one tap of fn or Right Option, or a start by Ctrl+Space or the
+/// menu) stops on its own, so a stray tap cannot leave the mic recording until the next press.
+/// A held key never stops this way (its release does), and neither does a meeting.
 ///
 /// Speech is the capsule's `VoiceDetector` (the level meter against the room's floor), the
 /// same signal the live-text dot answers to, but only once it has lasted `speechRunSeconds`
@@ -518,6 +525,12 @@ struct LatchAutoStop {
 
     init(startedAt: TimeInterval) {
         self.startedAt = startedAt
+    }
+
+    /// Dictations started by a toggle (Ctrl+Space, the menu's Start or Stop Dictation): like a
+    /// tapped hold key, nothing but the next press ends them, so they are watched the same way.
+    static func watchesToggle(source: String) -> Bool {
+        source == "control-space" || source == "menu"
     }
 
     var heardSpeech: Bool { lastSpeechAt != nil }
@@ -956,22 +969,46 @@ enum ScreenContextCapture {
     }
 
     private static func recognize(_ image: CGImage) -> String {
-        let request = VNRecognizeTextRequest()
-        request.recognitionLevel = .accurate
-        // Language correction "fixes" identifiers toward English words and
-        // costs about 30% of the time; screen context exists to read exactly
-        // those identifiers. Measured 2026-10-29 (synthetic Retina screens,
-        // 316 dictionary terms, warm, M4 Max): on 96.9/96.1% of terms exact
-        // in 202/218 ms (code/UI screen), off 96.9/98.7% in 156/135 ms.
-        request.usesLanguageCorrection = false
-        let handler = VNImageRequestHandler(cgImage: image)
-        do {
-            try handler.perform([request])
+        recognizeText { level in
+            let request = VNRecognizeTextRequest()
+            request.recognitionLevel = level
+            // Language correction "fixes" identifiers toward English words and
+            // costs about 30% of the time; screen context exists to read exactly
+            // those identifiers. Measured 2026-10-29 (synthetic Retina screens,
+            // 316 dictionary terms, warm, M4 Max): on 96.9/96.1% of terms exact
+            // in 202/218 ms (code/UI screen), off 96.9/98.7% in 156/135 ms.
+            request.usesLanguageCorrection = false
+            try VNImageRequestHandler(cgImage: image).perform([request])
             return (request.results ?? [])
                 .compactMap { $0.topCandidates(1).first?.string }
                 .joined(separator: "\n")
+        }
+    }
+
+    private static let accurateFailureLogged = OSAllocatedUnfairLock(initialState: false)
+
+    /// Accurate recognition, else fast. macOS deletes Vision's compiled models
+    /// from the app's cache when disk runs low (CacheDelete); from then on every
+    /// accurate request in this process throws an e5rt error (code 13) until
+    /// Phonon relaunches, while the fast recognizer still works. Without the
+    /// fallback that error read as a blank screen and screen context went quiet
+    /// for days with nothing logged (2026-11-12). The first failure is logged.
+    static func recognizeText(
+        _ run: (VNRequestTextRecognitionLevel) throws -> String
+    ) -> String {
+        do {
+            return try run(.accurate)
         } catch {
-            return ""
+            let first = accurateFailureLogged.withLock { logged in
+                defer { logged = true }
+                return !logged
+            }
+            if first {
+                NSLog(
+                    "phonon screen context: accurate OCR failed (\(error)); using fast OCR until Phonon relaunches"
+                )
+            }
+            return (try? run(.fast)) ?? ""
         }
     }
 }
@@ -980,6 +1017,8 @@ struct PillView: View {
     @ObservedObject var state: PillState
     /// The stop button's action while a meeting records.
     var onStop: () -> Void = {}
+    /// The start button's action on the idle capsule (the note taker, by hand).
+    var onStart: () -> Void = {}
     /// Renders one instant (offscreen tests); nil follows the clock.
     var fixedTime: Date?
 
@@ -1020,6 +1059,8 @@ struct PillView: View {
                     if state.meetingRecording {
                         recordingMark(at: date)
                             .padding(.leading, dictating ? 4 : 0)
+                    } else if state.offersStartButton {
+                        startMark
                     }
                 }
                 .frame(width: 80, height: 16, alignment: .bottom)
@@ -1055,6 +1096,18 @@ struct PillView: View {
                 .animation(.spring(response: 0.16, dampingFraction: 0.62), value: shown)
         }
         .frame(width: RecordLight.diameter, height: RecordLight.diameter)
+    }
+
+    /// On hover over the idle capsule, the start button scales in over its center.
+    private var startMark: some View {
+        let shown = state.startButtonShown
+        return Button(action: onStart) { CapsuleStartButton() }
+            .buttonStyle(.plain)
+            .scaleEffect(shown ? 1 : 0.5)
+            .opacity(shown ? 1 : 0)
+            .allowsHitTesting(shown)
+            .animation(.spring(response: 0.16, dampingFraction: 0.62), value: shown)
+            .frame(width: RecordLight.diameter, height: RecordLight.diameter)
     }
 
     private func glow(_ energy: Double) -> Double {
@@ -1414,8 +1467,12 @@ final class EngineClient {
 final class MicRecorder {
     private let engine = AVAudioEngine()
     private let lock = NSLock()
-    private var samples: [Float] = []
+    private var samples = CaptureBuffer()
     private var hwSampleRate: Double = 48_000
+    /// The rate of the stream samples not yet sent (a mid-dictation change flushes them first).
+    private var streamRate: Double = 48_000
+    /// Seconds captured this dictation, across rate changes.
+    private var capturedSeconds = 0.0
     private var tapFormat: AVAudioFormat?
     private var meter = 0.0
     private var meterFrame = 0
@@ -1423,6 +1480,9 @@ final class MicRecorder {
     private var peakRms = 0.0
     private var capturedFrames = 0
     private var streamSamples: [Float] = []
+    /// Frames already sent as stream chunks this dictation, and its chunk cadence.
+    private var streamedFrames = 0
+    private var streamFastStart = false
     private var captureEnabled = false
     private var configuredDeviceID: AudioDeviceID?
     private(set) var wavPath: String?
@@ -1458,11 +1518,26 @@ final class MicRecorder {
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
+    /// Whether the microphone must be started again once a reselect has dropped the device:
+    /// held warm (Instant microphone), or a dictation is capturing right now. Without the
+    /// second case a cold start whose engine rebuilt its graph (a configuration change right
+    /// after `start()`) was stopped 0.4 s in and left deaf for the rest of that dictation.
+    static func shouldRestartAfterReselect(primed: Bool, capturing: Bool) -> Bool {
+        primed || capturing
+    }
+
+    private var isCapturing: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return captureEnabled
+    }
+
     private func reselectDevice(reason: String) {
         NSLog("phonon mic: reselect (\(reason))")
         pendingReselect = nil
+        let capturing = isCapturing
         forgetDevice()
-        guard primed else { return }
+        guard Self.shouldRestartAfterReselect(primed: primed, capturing: capturing) else { return }
         do {
             try ensureHardwareRunning()
             reselectRetries = 0
@@ -1545,15 +1620,20 @@ final class MicRecorder {
         }
     }
 
-    func start() throws {
+    /// `fastStart`: stream the opening seconds in short chunks (`StreamChunkCadence`), so the first
+    /// live word shows sooner; the live text card asks for it.
+    func start(fastStart: Bool = false) throws {
         try ensureHardwareRunning()
         lock.lock()
-        samples = []
+        samples = CaptureBuffer()
         meter = 0
         meterFrame = 0
         peakRms = 0
         capturedFrames = 0
+        capturedSeconds = 0
         streamSamples.removeAll(keepingCapacity: true)
+        streamedFrames = 0
+        streamFastStart = fastStart
         captureEnabled = true
         lock.unlock()
     }
@@ -1567,7 +1647,7 @@ final class MicRecorder {
     func capturedOnlySilence(atLeast seconds: Double) -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        return Double(capturedFrames) >= seconds * hwSampleRate && peakRms < Self.silentRms
+        return capturedSeconds >= seconds && peakRms < Self.silentRms
     }
 
     /// Whether this dictation has captured any audio at all.
@@ -1687,6 +1767,8 @@ final class MicRecorder {
         guard let ch = buffer.floatChannelData, buffer.frameLength > 0 else { return }
         let frames = Int(buffer.frameLength)
         let nCh = Int(buffer.format.channelCount)
+        // This buffer's own rate: the tap is reinstalled at a new rate when the device changes.
+        let rate = buffer.format.sampleRate > 0 ? buffer.format.sampleRate : hwSampleRate
 
         var chunk = [Float](repeating: 0, count: frames)
         var sumSq = 0.0
@@ -1710,24 +1792,31 @@ final class MicRecorder {
         meterFrame += 1
         peakRms = max(peakRms, rms)
         capturedFrames += frames
+        capturedSeconds += Double(frames) / rate
         let amp = meter
         let shouldPublishAmplitude = meterFrame.isMultiple(of: 2)
-        streamSamples.append(contentsOf: chunk)
         var streamPCM: Data?
-        if streamSamples.count >= Int(hwSampleRate * 0.4) {
-            let mono16k = Self.resample(streamSamples, from: hwSampleRate, to: 16_000)
-            streamPCM = Self.pcm16Data(mono16k)
+        if rate != streamRate {
+            // The rate changed: what is pending goes out at its own rate before the new audio.
+            if !streamSamples.isEmpty {
+                streamPCM = Self.pcm16Data(Self.resample(streamSamples, from: streamRate, to: 16_000))
+                streamSamples.removeAll(keepingCapacity: true)
+            }
+            streamedFrames = Int(Double(streamedFrames) * rate / streamRate)
+            streamRate = rate
+        }
+        streamSamples.append(contentsOf: chunk)
+        if StreamChunkCadence.shouldSend(
+            sentFrames: streamedFrames, pendingFrames: streamSamples.count, rate: rate,
+            fastStart: streamFastStart)
+        {
+            let mono16k = Self.resample(streamSamples, from: rate, to: 16_000)
+            streamPCM = (streamPCM ?? Data()) + Self.pcm16Data(mono16k)
+            streamedFrames += streamSamples.count
             streamSamples.removeAll(keepingCapacity: true)
         }
 
-        samples.append(contentsOf: chunk)
-        // 20 minutes (230 MB at 48 kHz, held only while recording). The old 120 s kept just
-        // the tail of longer dictations, so their corpus audio no longer matched the
-        // transcript (26 of 1,203 entries by 2026-11-04).
-        let maxSamples = Int(hwSampleRate * 1200)
-        if samples.count > maxSamples {
-            samples.removeFirst(samples.count - maxSamples)
-        }
+        samples.append(chunk, rate: rate)
         lock.unlock()
 
         if shouldPublishAmplitude {
@@ -1747,7 +1836,7 @@ final class MicRecorder {
     func drainStreamPCM16() -> Data? {
         lock.lock()
         let pending = streamSamples
-        let rate = hwSampleRate
+        let rate = streamRate
         streamSamples.removeAll(keepingCapacity: true)
         lock.unlock()
         guard !pending.isEmpty else { return nil }
@@ -1772,20 +1861,18 @@ final class MicRecorder {
         primed = false
     }
 
-    func takeSamples() -> (samples: [Float], sampleRate: Double) {
+    func takeSamples() -> CaptureBuffer {
         lock.lock()
         let captured = samples
-        let rate = hwSampleRate
-        samples.removeAll(keepingCapacity: true)
+        samples = CaptureBuffer()
         lock.unlock()
-        return (captured, rate)
+        return captured
     }
 
-    nonisolated static func writeWav(from captured: [Float], sampleRate srcRate: Double) -> String? {
+    nonisolated static func writeWav(from captured: CaptureBuffer) -> String? {
         guard !captured.isEmpty else { return nil }
         // Require at least ~80ms so we don't ship a silent stub from a cold start.
-        let minFrames = Int(srcRate * 0.08)
-        guard captured.count >= minFrames else { return nil }
+        guard captured.seconds >= 0.08 else { return nil }
 
         let base = FileManager.default.urls(
             for: .applicationSupportDirectory, in: .userDomainMask
@@ -1797,7 +1884,7 @@ final class MicRecorder {
         try? FileManager.default.createDirectory(
             at: directory, withIntermediateDirectories: true)
         let path = directory.appendingPathComponent("audio.wav").path
-        let mono16k = resample(captured, from: srcRate, to: 16_000)
+        let mono16k = captured.mono16k()
         do {
             try writeWavPCM16(path: path, samples: mono16k, sampleRate: 16_000)
             return path
@@ -1819,8 +1906,7 @@ final class MicRecorder {
     func stop(writeFile: Bool = true) {
         endCapture()
         if writeFile {
-            let (captured, rate) = takeSamples()
-            wavPath = Self.writeWav(from: captured, sampleRate: rate)
+            wavPath = Self.writeWav(from: takeSamples())
         } else {
             _ = takeSamples()
             wavPath = nil
@@ -1828,7 +1914,7 @@ final class MicRecorder {
         releaseHardware()
     }
 
-    nonisolated private static func resample(_ input: [Float], from src: Double, to dst: Double)
+    nonisolated static func resample(_ input: [Float], from src: Double, to dst: Double)
         -> [Float]
     {
         guard !input.isEmpty, src > 0, dst > 0 else { return input }
@@ -1936,7 +2022,7 @@ enum Typer {
                 return copy
             } : []
         pasteboard.clearContents()
-        guard pasteboard.setString(text, forType: .string) else {
+        guard pasteboard.writeObjects([dictationItem(text, temporary: restoreClipboard)]) else {
             throw NSError(
                 domain: "PhononBar", code: 2,
                 userInfo: [NSLocalizedDescriptionKey: "Could not copy dictation to the pasteboard"])
@@ -1964,6 +2050,23 @@ enum Typer {
             pasteboard.clearContents()
             pasteboard.writeObjects(previous)
         }
+    }
+
+    /// The nspasteboard.org markers clipboard managers honour: transient (on the clipboard only
+    /// for a moment) and concealed (do not keep it in a history).
+    static let transientType = NSPasteboard.PasteboardType("org.nspasteboard.TransientType")
+    static let concealedType = NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType")
+
+    /// What goes on the pasteboard for the paste. `temporary` (the user's clipboard comes back
+    /// after it): marked so clipboard managers skip it; otherwise plain text the user keeps.
+    static func dictationItem(_ text: String, temporary: Bool) -> NSPasteboardItem {
+        let item = NSPasteboardItem()
+        item.setString(text, forType: .string)
+        if temporary {
+            item.setData(Data(), forType: transientType)
+            item.setData(Data(), forType: concealedType)
+        }
+        return item
     }
 
     static func makePasteEvents() -> (CGEvent, CGEvent)? {
@@ -2239,11 +2342,16 @@ final class AppController: NSObject, NSApplicationDelegate {
     /// Hears speech from the start of every dictation; acted on only once a tap latched it.
     private var latchAutoStop = LatchAutoStop(startedAt: 0)
     private var latchAutoStopTimer: Timer?
+    /// The open dictation was started by a toggle (`LatchAutoStop.watchesToggle`).
+    private var toggleLatched = false
     /// Times macOS disabled the event tap (a lost key release is likely each time).
     private var eventTapDisables = 0
     private var hotkeyRepresses = 0
     private var eventTap: CFMachPort?
     private var eventTapSource: CFRunLoopSource?
+    /// The tap runs on its own thread (M13); the callback re-enables it from there.
+    nonisolated private let eventTapThread = EventTapThread()
+    nonisolated private let eventTapPort = OSAllocatedUnfairLock<CFMachPort?>(uncheckedState: nil)
     private var toggleHotKey: EventHotKeyRef?
     private var toggleHandler: EventHandlerRef?
     private var enginesReady = false
@@ -2256,6 +2364,11 @@ final class AppController: NSObject, NSApplicationDelegate {
     private var pendingTranscribe: (path: String, id: String)?
     private var submittedTranscribe: (path: String, id: String)?
     private var processing = false
+    /// Dictations still processing when the next one started: finished in the background,
+    /// their text shown on the "not pasted" card.
+    private var earlier = EarlierDictations()
+    /// What an earlier dictation put on that card, so a second one adds to it.
+    private var earlierCardText: String?
     private var streamActive = false
     private var latestAcousticPreview = ""
     /// Live text is on for the open dictation, so partials show as its uncorrected tail.
@@ -2297,6 +2410,8 @@ final class AppController: NSObject, NSApplicationDelegate {
         support: PhononDataPaths.supportDirectory())
     private lazy var newMicrophones = NewMicrophoneController(store: appStore)
     private var meetingMenuItem: NSMenuItem?
+    private let capsuleHover = CapsuleHoverWatch()
+    private var capsuleHoverArming: AnyCancellable?
     private lazy var updates = UpdateController(store: appStore)
     private var updateMenuItem: NSMenuItem?
 
@@ -2362,7 +2477,18 @@ final class AppController: NSObject, NSApplicationDelegate {
         Task.detached(priority: .utility) { _ = BrowserCatalog.httpsHandlers() }
         meetings.onRecordingChanged = { [weak self] app in self?.meetingRecordingChanged(app) }
         meetings.onFlowChanged = { [weak self] flow in self?.meetingFlowChanged(flow) }
+        meetings.onSettingsChanged = { [weak self] in self?.applySettings() }
+        meetings.onRecordingFailed = { [weak self] title, detail in
+            self?.notPasted.showMessage(title: title, detail: detail)
+        }
         meetings.refresh()
+        appStore.onStartNoteTaker = { [weak self] in self?.meetings.startManually() }
+        appStore.onStopNoteTaker = { [weak self] in self?.meetings.stopFromUser() }
+        // An install from before the meeting questions is asked them once, on the card above
+        // the capsule (non-activating), a little after launch and never mid-dictation.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 12) { [weak self] in
+            self?.offerMeetingQuestions()
+        }
         // Meeting transcripts: after each recording stops, from the Notes button, and at
         // launch for any a quit interrupted. Spans go through the engine's meeting queue.
         meetingTranscriber.send = { [weak self] command in self?.engine.send(command) }
@@ -2371,25 +2497,21 @@ final class AppController: NSObject, NSApplicationDelegate {
         meetingTranscriber.onJobsChanged = { [weak self] jobs in
             self?.appStore.meetingTranscription = jobs
         }
-        meetingTranscriber.onFinished = { [weak self] id in
-            guard let self else { return }
-            self.appStore.loadMeetings()
-            // then cleaned in the background, on the CPU, dictation first
-            self.meetingCleaner.enqueue(
-                directory: self.appStore.meetingsDirectory.appendingPathComponent(id, isDirectory: true))
-        }
+        appStore.meetingCleanupAvailable = meetingCleaner.isAvailable
+        meetingCleaner.onJobsChanged = { [weak self] jobs in self?.appStore.meetingCleanup = jobs }
+        // A finished transcript is then cleaned in the background, on the CPU, dictation first.
+        MeetingPipeline.connect(
+            transcriber: meetingTranscriber, cleaner: meetingCleaner, meetings: appStore.meetingsDirectory,
+            changed: { [weak self] in self?.appStore.loadMeetings() })
         // From the Notes button and from `meetingRecordingFinished` (a recording that stopped).
         appStore.onTranscribeMeeting = { [weak self] directory in
             self?.meetingTranscriber.enqueue(directory: directory)
         }
-        meetingTranscriber.resumePending(in: appStore.meetingsDirectory)
-        appStore.meetingCleanupAvailable = meetingCleaner.isAvailable
-        meetingCleaner.onJobsChanged = { [weak self] jobs in self?.appStore.meetingCleanup = jobs }
-        meetingCleaner.onFinished = { [weak self] _ in self?.appStore.loadMeetings() }
         appStore.onCleanMeeting = { [weak self] directory in
             self?.meetingCleaner.enqueue(directory: directory)
         }
-        meetingCleaner.resumePending(in: appStore.meetingsDirectory)
+        MeetingPipeline.resume(
+            transcriber: meetingTranscriber, cleaner: meetingCleaner, meetings: appStore.meetingsDirectory)
 
         // A competitor quit with consent leaves Phonon's tap in place; re-install
         // it so it sits at the head of the tap chain (SPEC step 5).
@@ -2465,11 +2587,24 @@ final class AppController: NSObject, NSApplicationDelegate {
         let panel = PillPanel(contentRect: PillPanelLayout.frame(screen: PillPanel.screenFrame()))
         let host = PillHostingView(
             rootView: PillPanelContent(
-                state: state, onStop: { [weak self] in self?.meetings.stopFromUser() }))
+                state: state, onStop: { [weak self] in self?.meetings.stopFromUser() },
+                onStart: { [weak self] in self?.meetings.startManually() }))
         host.frame = NSRect(origin: .zero, size: PillPanelLayout.size)
         host.onHover = { [weak self] inside in self?.meetings.hover(inside) }
         panel.contentView = host
         self.panel = panel
+        // Hovering the idle capsule shows the note taker's start button. The panel ignores
+        // the mouse until the pointer is over it, so a global mouse-moved watch notices.
+        capsuleHover.area = { [weak self] in self?.panel?.frame ?? .zero }
+        capsuleHover.onChange = { [weak self] inside in self?.meetings.hover(inside) }
+        capsuleHoverArming = state.$mode.combineLatest(state.$meetingRecording, state.$showWhenIdle)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.capsuleHover.setArmed(self.state.offersStartButton)
+                }
+            }
         let livePanel = LiveTextPanel()
         let liveHost = NSHostingController(rootView: LiveTextView(state: liveText))
         liveHost.view.frame = NSRect(origin: .zero, size: LiveTextPanel.size)
@@ -2623,9 +2758,9 @@ final class AppController: NSObject, NSApplicationDelegate {
             NSMenuItem(
                 title: "Quit Other Dictation Apps…", action: #selector(quitCompetingApps),
                 keyEquivalent: ""))
+        // Start Note Taker, or Stop Meeting Notes (<app>) while one records.
         let meetingItem = NSMenuItem(
-            title: "Stop Meeting Notes", action: #selector(stopMeetingNotes), keyEquivalent: "")
-        meetingItem.isHidden = true
+            title: "Start Note Taker", action: #selector(toggleMeetingNotes), keyEquivalent: "")
         menu.addItem(meetingItem)
         meetingMenuItem = meetingItem
         menu.addItem(.separator())
@@ -2728,17 +2863,29 @@ final class AppController: NSObject, NSApplicationDelegate {
         if enginesReady { sendOwnEndpoint() }
         syncToggleHotKey()
         competitors.settingsChanged()
-        if !appStore.settings.meetingCapture { meetings.stop(reason: "turned_off") }
-        meetings.refresh()
+        meetings.settingsChanged()
     }
 
-    /// A recording meeting is always visible: a dot on the menu bar item and
-    /// a Stop item in its menu.
+    /// A recording meeting is always visible: a dot on the menu bar item, a red light in
+    /// the capsule, and a Stop item in its menu (Start Note Taker otherwise).
     private func meetingRecordingChanged(_ app: String?) {
         statusBase = app == nil ? "ϕ" : "ϕ ●"
         refreshStatusTitle()
-        meetingMenuItem?.isHidden = app == nil
-        meetingMenuItem?.title = app.map { "Stop Meeting Notes (\($0))" } ?? "Stop Meeting Notes"
+        appStore.noteTakerRecording = app != nil
+        meetingMenuItem?.title = app.map { "Stop Meeting Notes (\($0))" } ?? "Start Note Taker"
+    }
+
+    /// The one-time meeting questions, when the pipeline is idle (retried while dictating).
+    private func offerMeetingQuestions(attempt: Int = 0) {
+        guard !appStore.settings.meetingQuestionsAsked else { return }
+        if isRecording || processing {
+            guard attempt < 40 else { return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
+                self?.offerMeetingQuestions(attempt: attempt + 1)
+            }
+            return
+        }
+        meetings.offerQuestions()
     }
 
     /// The capsule follows the meeting UI: red light while recording, the stop
@@ -2748,8 +2895,12 @@ final class AppController: NSObject, NSApplicationDelegate {
         panel?.ignoresMouseEvents = !flow.capsuleAcceptsMouse
     }
 
-    @objc private func stopMeetingNotes() {
-        meetings.stopFromUser()
+    @objc private func toggleMeetingNotes() {
+        if meetings.isRecording {
+            meetings.stopFromUser()
+        } else {
+            meetings.startManually()
+        }
     }
 
     @objc private func showUpdate() {
@@ -2842,7 +2993,8 @@ final class AppController: NSObject, NSApplicationDelegate {
             if isRecording && state.streamingPreviewEnabled && !streamActive {
                 startAsrStream()
             }
-            // Flush first-pass work that arrived early.
+            // Flush first-pass work that arrived early, earlier dictations first.
+            run(earlier.engineReady())
             if let pending = pendingTranscribe {
                 pendingTranscribe = nil
                 sendTranscribe(path: pending.path, id: pending.id)
@@ -2882,6 +3034,12 @@ final class AppController: NSObject, NSApplicationDelegate {
                     showLiveTextTail(stable)
                     return
                 }
+                if let id, let steps = earlier.transcript(
+                    id: id, text: text, keepAudio: appStore.settings.localHistory)
+                {
+                    run(steps)
+                    return
+                }
                 guard id == activeId else { return }
                 if e2eTrace?.passId == id {
                     e2eTrace?.asrResultNs = DispatchTime.now().uptimeNanoseconds
@@ -2904,6 +3062,12 @@ final class AppController: NSObject, NSApplicationDelegate {
                 }
                 submitFinalPolish(text, id: pid)
             } else if kind == "polish" {
+                if let id, let steps = earlier.corrected(
+                    id: id, text: ev["text"] as? String, keepAudio: appStore.settings.localHistory)
+                {
+                    run(steps)
+                    return
+                }
                 guard id == activeId else { return }
                 if e2eTrace?.passId == id {
                     e2eTrace?.polishResultNs = DispatchTime.now().uptimeNanoseconds
@@ -3010,6 +3174,12 @@ final class AppController: NSObject, NSApplicationDelegate {
             if PromptTester.shared.handleError(id: ev["id"] as? String, message: msg) { return }
             appStore.lastError = msg
             NSLog("phonon engine error: \(msg)")
+            if let id = ev["id"] as? String, let steps = earlier.failed(
+                id: id, keepAudio: appStore.settings.localHistory)
+            {
+                run(steps)
+                return
+            }
             if let id = ev["id"] as? String, id != activeId { return }
             if isRecording { return }
             // Don't kill a queued first pass on boot-stream noise.
@@ -3203,6 +3373,10 @@ final class AppController: NSObject, NSApplicationDelegate {
             stopDictation(source: source, eventNs: eventNs, callbackNs: callbackNs)
         } else {
             startDictation(source: source, eventNs: eventNs, callbackNs: callbackNs)
+            if isRecording, LatchAutoStop.watchesToggle(source: source) {
+                toggleLatched = true
+                armLatchAutoStop()
+            }
         }
     }
 
@@ -3210,18 +3384,15 @@ final class AppController: NSObject, NSApplicationDelegate {
         source: String = "direct", eventNs: UInt64 = DispatchTime.now().uptimeNanoseconds,
         callbackNs: UInt64 = DispatchTime.now().uptimeNanoseconds
     ) {
-        // If previous pass still polishing, abandon it for snappy re-trigger.
-        if processing {
-            if let pendingTranscribe {
-                MicRecorder.discardWav(at: pendingTranscribe.path)
-            }
-            pendingTranscribe = nil
-            submittedTranscribe = nil
-            pendingFinalPolish = nil
-            processing = false
-        }
         guard !isRecording else { return }
-        notPasted.dismiss()
+        // The previous pass is still processing: start at once, and finish that one in the
+        // background; its text goes to the "not pasted" card, never dropped.
+        if processing { setEarlierAside() }
+        // A card holding an earlier dictation's text stays until it times out or is closed.
+        if earlierCardText == nil || notPasted.current?.text != earlierCardText {
+            notPasted.dismiss()
+            earlierCardText = nil
+        }
         editLearning.interrupt(reason: .nextDictation)
         let ownPID = ProcessInfo.processInfo.processIdentifier
         if let frontmost = NSWorkspace.shared.frontmostApplication,
@@ -3300,6 +3471,7 @@ final class AppController: NSObject, NSApplicationDelegate {
         recordingStartedAt = Date()
         voiceDetector = VoiceDetector()
         stopLatchAutoStop()
+        toggleLatched = false
         latchAutoStop = LatchAutoStop(startedAt: ProcessInfo.processInfo.systemUptime)
         // No buffers at all never calls onAmplitude, so check on a timer too.
         micSilenceCheck?.cancel()
@@ -3324,7 +3496,8 @@ final class AppController: NSObject, NSApplicationDelegate {
             startAsrStream()
         }
         do {
-            try recorder.start()
+            try recorder.start(fastStart: liveTextPass)
+            meetings.dictationStarted()
             updateMicrophoneStatus()
             e2eTrace?.recordingStartedNs = DispatchTime.now().uptimeNanoseconds
         } catch {
@@ -3388,16 +3561,23 @@ final class AppController: NSObject, NSApplicationDelegate {
         }
 
         recorder.endCapture(keepHardwareWarm: appStore.settings.instantMic)
+        meetings.dictationEnded()
         e2eTrace?.captureEndedNs = DispatchTime.now().uptimeNanoseconds
-        let (captured, rate) = recorder.takeSamples()
+        let captured = recorder.takeSamples()
         let id = activeId ?? "p\(pass)"
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let path = MicRecorder.writeWav(from: captured, sampleRate: rate)
+            let path = MicRecorder.writeWav(from: captured)
             DispatchQueue.main.async {
                 guard let self else { return }
                 guard self.activeId == id, self.processing else {
-                    if let path { MicRecorder.discardWav(at: path) }
+                    if let steps = self.earlier.wavWritten(
+                        id: id, path: path, engineReady: self.enginesReady)
+                    {
+                        self.run(steps)
+                    } else if let path {
+                        MicRecorder.discardWav(at: path)
+                    }
                     return
                 }
                 if self.e2eTrace?.passId == id {
@@ -3405,7 +3585,7 @@ final class AppController: NSObject, NSApplicationDelegate {
                 }
                 guard let path else {
                     NSLog(
-                        "phonon: empty/short capture (\(captured.count) frames @ \(rate) Hz) — pass \(id)"
+                        "phonon: empty/short capture (\(captured.seconds) s) — pass \(id)"
                     )
                     // No WAV, so no transcribe: tell the engine the dictation is over.
                     self.engine.send(["cmd": "dictation_end", "id": id])
@@ -3436,7 +3616,7 @@ final class AppController: NSObject, NSApplicationDelegate {
     }
 
     private func checkLatchAutoStop() {
-        guard isRecording, fnTapLatch.latched || optionTapLatch.latched else {
+        guard isRecording, fnTapLatch.latched || optionTapLatch.latched || toggleLatched else {
             stopLatchAutoStop()
             return
         }
@@ -3445,6 +3625,7 @@ final class AppController: NSObject, NSApplicationDelegate {
         // The key is up (it latched), so the next press must start, not stop.
         fnTapLatch.reset()
         optionTapLatch.reset()
+        toggleLatched = false
         switch decision {
         case .commit:
             NSLog(
@@ -3483,6 +3664,7 @@ final class AppController: NSObject, NSApplicationDelegate {
             engine.send(["cmd": "dictation_end", "id": activeId ?? "p\(pass)"])
         }
         recorder.endCapture(keepHardwareWarm: appStore.settings.instantMic)
+        meetings.dictationEnded()
         _ = recorder.takeSamples()
         e2eTrace = nil
         hidePill()
@@ -3515,6 +3697,86 @@ final class AppController: NSObject, NSApplicationDelegate {
         }
         submittedTranscribe = (path, id)
         engine.send(["cmd": "transcribe", "path": path, "id": id, "source": "bar"])
+    }
+
+    /// The pass being processed is set aside (EarlierDictations) so the next can start: the
+    /// stage it reached, its WAV, and its own correction context come with it.
+    private func setEarlierAside() {
+        defer {
+            pendingTranscribe = nil
+            submittedTranscribe = nil
+            pendingFinalPolish = nil
+            screenWaitWork?.cancel()
+            screenWaitWork = nil
+            activeWavPath = nil
+            e2eTrace = nil
+            processing = false
+        }
+        guard let id = activeId else { return }
+        let stage: EarlierDictations.Stage
+        var path = activeWavPath
+        var polishSent = true
+        if let pending = pendingTranscribe, pending.id == id {
+            stage = .awaitingTranscribe
+            path = pending.path
+        } else if let submitted = submittedTranscribe, submitted.id == id {
+            stage = .transcribing
+            path = submitted.path
+        } else if let pending = pendingFinalPolish, pending.id == id {
+            stage = .polishing(raw: pending.text)
+            polishSent = false
+        } else if !rawText.isEmpty {
+            stage = .polishing(raw: rawText)
+        } else if activeWavPath == nil {
+            stage = .writingWav
+        } else {
+            return  // nothing in flight that can still produce text
+        }
+        let target = dictationTarget
+        let textbox = appStore.settings.textboxContext ? dictationTextbox : nil
+        let screen = screenCollection.text
+        let history = appStore.settings.localHistory
+        run(
+            earlier.add(
+                id: id, stage: stage, wavPath: path, polishSent: polishSent, engineReady: enginesReady,
+                polishCommand: { raw in
+                    PolishCommand.make(
+                        text: raw, id: id, screenText: screen, target: target, textbox: textbox,
+                        localHistory: history)
+                }))
+    }
+
+    /// Carries out what EarlierDictations asks for.
+    private func run(_ steps: [EarlierDictations.Step]) {
+        for step in steps {
+            switch step {
+            case let .transcribe(path, id):
+                engine.send(["cmd": "transcribe", "path": path, "id": id, "source": "bar"])
+            case let .polish(raw, id):
+                if let command = earlier.polishCommand(raw: raw, id: id) { engine.send(command) }
+            case let .dictationEnd(id):
+                engine.send(["cmd": "dictation_end", "id": id])
+            case let .show(raw, candidate):
+                let final = MacroBook.expand(
+                    PreviewRevisionPolicy.safeFinalText(source: raw, candidate: candidate),
+                    macros: appStore.macros)
+                guard !final.isEmpty else { continue }
+                let onCard = notPasted.current?.text == earlierCardText ? earlierCardText : nil
+                let text = EarlierDictations.cardText(onCard: onCard, adding: final)
+                earlierCardText = text
+                notPasted.show(text)
+            case let .deleteWav(path):
+                MicRecorder.discardWav(at: path)
+            }
+        }
+        // History lists the finished dictation, as after a paste.
+        let finished = steps.contains {
+            switch $0 {
+            case .show, .deleteWav: return true
+            default: return false
+            }
+        }
+        if finished { appStore.reloadAll() }
     }
 
     private func finishRecordingRetention() {
@@ -3856,14 +4118,14 @@ final class AppController: NSObject, NSApplicationDelegate {
             guard let refcon else { return Unmanaged.passUnretained(event) }
             let app = Unmanaged<AppController>.fromOpaque(refcon).takeUnretainedValue()
             if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-                if let tap = app.eventTap {
+                if let tap = app.eventTapPort.withLockUnchecked({ $0 }) {
                     CGEvent.tapEnable(tap: tap, enable: true)
                 }
                 // Key events while the tap was off are gone, a release among them
                 // perhaps: re-read which modifiers are held now.
                 let held = CGEventSource.flagsState(.combinedSessionState)
                 let reason = type == .tapDisabledByTimeout ? "timeout" : "user input"
-                Task { @MainActor in app.resyncHoldKeys(held: held, reason: reason) }
+                AppController.onMain { app.resyncHoldKeys(held: held, reason: reason) }
                 return Unmanaged.passUnretained(event)
             }
             app.handleCGEvent(type: type, event: event)
@@ -3893,11 +4155,18 @@ final class AppController: NSObject, NSApplicationDelegate {
             return
         }
         eventTap = tap
+        eventTapPort.withLockUnchecked { $0 = tap }
         appStore.inputMonitoringAvailable = true
         let src = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
         eventTapSource = src
-        CFRunLoopAddSource(CFRunLoopGetMain(), src, .commonModes)
+        eventTapThread.add(src!)
         CGEvent.tapEnable(tap: tap, enable: true)
+    }
+
+    /// Runs `body` on the main thread after everything posted before it, in posting order
+    /// (the tap thread posts key edges: a release must never overtake its press).
+    nonisolated static func onMain(_ body: @escaping @MainActor () -> Void) {
+        DispatchQueue.main.async { MainActor.assumeIsolated { body() } }
     }
 
     private func refreshPermissionDependentServices() {
@@ -3920,8 +4189,9 @@ final class AppController: NSObject, NSApplicationDelegate {
 
     private func removeEventTap() {
         if let eventTapSource {
-            CFRunLoopRemoveSource(CFRunLoopGetMain(), eventTapSource, .commonModes)
+            eventTapThread.remove(eventTapSource)
         }
+        eventTapPort.withLockUnchecked { $0 = nil }
         if let eventTap { CFMachPortInvalidate(eventTap) }
         eventTapSource = nil
         eventTap = nil
@@ -3932,7 +4202,7 @@ final class AppController: NSObject, NSApplicationDelegate {
             guard editKeyWatch.withLock({ $0 }) else { return }
             let keyCode = Int(event.getIntegerValueField(.keyboardEventKeycode))
             let flags = event.flags
-            Task { @MainActor in
+            Self.onMain {
                 self.editLearning.noteKey(
                     keyCode: keyCode, command: flags.contains(.maskCommand),
                     option: flags.contains(.maskAlternate), shift: flags.contains(.maskShift))
@@ -3957,7 +4227,7 @@ final class AppController: NSObject, NSApplicationDelegate {
                 && !flags.contains(.maskShift)
             let eventNs = event.timestamp
             let callbackNs = DispatchTime.now().uptimeNanoseconds
-            Task { @MainActor in
+            Self.onMain {
                 if self.shortcutAllows(source: "right-option") {
                     // Same logic as the Globe key: hold to talk, or tap to start
                     // and tap again to stop.

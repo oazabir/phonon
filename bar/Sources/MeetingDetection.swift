@@ -58,6 +58,49 @@ enum MeetingDetector {
         return true
     }
 
+    /// Conference hosts that are also chat sites with voice notes: like a chat app, a tab on one
+    /// counts only while the browser also plays (the far side).
+    static let chatHosts = ["slack.com", "discord.com", "teams.microsoft.com", "teams.live.com"]
+
+    static func isChatHost(_ url: URL) -> Bool {
+        guard let host = url.host?.lowercased() else { return false }
+        return chatHosts.contains { host == $0 || host.hasSuffix("." + $0) }
+    }
+
+    /// Processes that capture or play audio for an app, by the app they belong to (after Wispr
+    /// Flow 1.6's `meeting-service-names`): Chromium browsers and Electron apps (Slack, Discord)
+    /// capture in a `.helper` process, Safari in WebKit's GPU process, FaceTime in
+    /// avconferenced and Teams 2 in its module host. Without this the detector compared the
+    /// helper with the app and missed every browser call, FaceTime and Slack huddles.
+    static let processOwners = [
+        "com.apple.webkit.gpu": "com.apple.safari",
+        "com.apple.avconferenced": "com.apple.facetime",
+        // a daemon with no bundle id is named by its executable (`MicrophoneHolders`)
+        "avconferenced": "com.apple.facetime",
+        "com.microsoft.teams2.modulehost": "com.microsoft.teams2",
+    ]
+
+    /// The app a capturing or playing process belongs to, lowercased: bundle ids are compared
+    /// without case (Wispr's table is lowercase; Arc's app is company.thebrowser.Browser and its
+    /// helper company.thebrowser.browser.helper).
+    static func owner(of bundleID: String) -> String {
+        let id = bundleID.lowercased()
+        if let owner = processOwners[id] { return owner }
+        // Zoom's other processes (us.zoom.CptHost shares the screen and its sound, ZoomPhone,
+        // the meeting hosts) are Zoom; its helpers are named ZoomCefHelper, not `.helper`
+        if id.hasPrefix("us.zoom.") { return "us.zoom.xos" }
+        if let range = id.range(of: ".helper"), range.lowerBound > id.startIndex,
+            range.upperBound == id.endIndex || id[range.upperBound] == "." || id[range.upperBound] == " "
+        {
+            return String(id[..<range.lowerBound])
+        }
+        return id
+    }
+
+    private static func lookup(_ table: [String: String], _ owner: String) -> (bundleID: String, name: String)? {
+        table.first { $0.key.lowercased() == owner }.map { ($0.key, $0.value) }
+    }
+
     struct Evidence {
         /// Bundle ids of the processes that hold the microphone, Phonon
         /// excluded.
@@ -69,6 +112,10 @@ enum MeetingDetector {
         /// (the user asked for Discord calls), but nothing is read from it:
         /// no tab URL, no window title, no page in the metadata.
         var denylist: [String]
+        /// Bundle ids of the processes playing audio, Phonon excluded. A chat app counts as in
+        /// a call only while it also plays (the far side): recording a voice message only
+        /// captures.
+        var audioOutputs: [String] = []
     }
 
     /// `app` is what the prompt names; `bundleID` is the process that holds
@@ -80,19 +127,29 @@ enum MeetingDetector {
 
     /// Only bundle ids and the tab URL of a non-private browser feed this, so
     /// a private call app can be offered without reading anything from it.
+    /// Whether `app` (or a process of it) is among `processes`.
+    static func holds(_ processes: [String], app: String) -> Bool {
+        let owner = owner(of: app)
+        return processes.contains { Self.owner(of: $0) == owner }
+    }
+
     static func evaluate(_ evidence: Evidence) -> Verdict {
         let holders = evidence.microphoneHolders
         guard !holders.isEmpty else { return .none }
-        if let call = holders.first(where: { callApps[$0] != nil }), let name = callApps[call] {
-            return .meeting(app: name, bundleID: call)
+        let owners = holders.map(owner(of:))
+        // `bundleID` is the app's own id (its pid and name are looked up by it), not its helper's
+        for owner in owners {
+            if let call = lookup(callApps, owner) { return .meeting(app: call.name, bundleID: call.bundleID) }
         }
-        if let front = evidence.frontmostBundleID, holders.contains(front),
-            let chat = chatAppsWithCalls[front]
+        if let front = evidence.frontmostBundleID, owners.contains(owner(of: front)),
+            let chat = lookup(chatAppsWithCalls, owner(of: front)),
+            holds(evidence.audioOutputs, app: front)
         {
-            return .meeting(app: chat, bundleID: front)
+            return .meeting(app: chat.name, bundleID: front)
         }
         if let url = evidence.frontmostURL, isConferenceURL(url),
-            let front = evidence.frontmostBundleID, holders.contains(front)
+            let front = evidence.frontmostBundleID, owners.contains(owner(of: front)),
+            !isChatHost(url) || holds(evidence.audioOutputs, app: front)
         {
             return .meeting(app: ContextPolicy.host(of: url) ?? "browser", bundleID: front)
         }
@@ -105,7 +162,7 @@ enum MeetingDetector {
     static func shouldReadTabURL(
         holders: [String], frontmostBundleID: String?, denylist: [String]
     ) -> Bool {
-        guard let front = frontmostBundleID, holders.contains(front),
+        guard let front = frontmostBundleID, holds(holders, app: front),
             ContextPolicy.isBrowser(front),
             !ContextPolicy.isDenied(bundleID: front, host: nil, denylist: denylist)
         else { return false }
@@ -144,7 +201,7 @@ enum MeetingDetector {
     /// Once recording, the call is still on while the process that held the
     /// microphone still holds it, wherever the user's focus has gone.
     static func stillInCall(recordingBundleID: String, holders: [String]) -> Bool {
-        holders.contains(recordingBundleID)
+        holds(holders, app: recordingBundleID)
     }
 }
 
@@ -178,24 +235,113 @@ enum MeetingWindowInfo {
     }
 }
 
-/// When to ask "Meeting detected: take notes?". Once per call; after "Not
-/// now", not again for the same app for a while.
+/// When to ask "Meeting detected: take notes?". At most once per call, whatever the answer
+/// (record, not now, never, or no answer before the card timed out); after "Not now", not
+/// again for the same app for a while either.
+///
+/// A call is followed by the process holding the microphone, not by the verdict: a chat app
+/// (Discord, Slack) or a browser tab is a meeting only while it is in front and playing, so
+/// the verdict drops to `.none` every time the user looks at another app or the far side goes
+/// quiet. Resetting on that re-asked all through one long call. The call is over only once its
+/// app has not held the microphone for `callEndGap`; mute, a device switch, the mic being
+/// released and taken again, a missed poll and Phonon's own dictation (never a holder) are
+/// all shorter than that.
 struct MeetingPromptPolicy {
     static let quietAfterDecline: TimeInterval = 30 * 60
+    /// 2 minutes: 30 polls (`MeetingController.detectionInterval`, 4 s) and 12 times the
+    /// recording's own end grace (`MeetingEndPolicy.grace`, 10 s), which can be short because
+    /// a recording cut early loses little; asking again mid-call is what the owner reported.
+    static let callEndGap: TimeInterval = 2 * 60
 
     private var declined = [String: TimeInterval]()
-    private var askedForCurrentCall: String?
 
-    /// `meeting` is the current verdict's app, nil when no call is up.
-    mutating func shouldAsk(meeting: String?, now: TimeInterval) -> Bool {
-        guard let meeting else {
-            askedForCurrentCall = nil
-            return false
+    struct Call {
+        var owner: String
+        /// When its app last held the microphone.
+        var lastHeld: TimeInterval
+        /// A recording of this call was started (a rule, Record, Always, Just this once).
+        var accepted = false
+        /// The user stopped or undid this call's recording, or it could not start: not
+        /// started again on its own until the call ends.
+        var heldOff = false
+    }
+
+    /// Calls already asked about (or handled by a rule), by `callKey`.
+    private var calls = [String: Call]()
+
+    /// One call: the app holding the microphone, and what the prompt names (a browser can hold
+    /// it for different sites).
+    static func callKey(meeting: String, bundleID: String) -> String {
+        MeetingDetector.owner(of: bundleID) + "|" + meeting
+    }
+
+    /// Every poll, recording or not: the processes holding the microphone now. A call whose app
+    /// has not held it for `callEndGap` is over, and the next one is asked about again.
+    mutating func observe(holders: [String], now: TimeInterval) {
+        let owners = Set(holders.map(MeetingDetector.owner(of:)))
+        for (key, call) in calls {
+            if owners.contains(call.owner) {
+                calls[key]?.lastHeld = now
+            } else if now - call.lastHeld >= Self.callEndGap {
+                calls[key] = nil
+            }
         }
-        guard askedForCurrentCall != meeting else { return false }
+    }
+
+    /// The current verdict is a meeting in `meeting`, held by `bundleID`: whether to ask (or
+    /// apply the app's rule). Marks the call as asked about.
+    mutating func shouldAsk(meeting: String, bundleID: String, now: TimeInterval) -> Bool {
+        let key = Self.callKey(meeting: meeting, bundleID: bundleID)
+        guard calls[key] == nil else { return false }
+        calls[key] = Call(owner: MeetingDetector.owner(of: bundleID), lastHeld: now)
         if let at = declined[meeting], now - at < Self.quietAfterDecline { return false }
-        askedForCurrentCall = meeting
         return true
+    }
+
+    /// What to do about a call detected while nothing records, given what its rule and the
+    /// mode say (`decision`). The first sight of a call asks (or applies the rule) as
+    /// `shouldAsk` allows. After that it is never asked about again, but it is recorded again
+    /// without a question when its recording stopped on its own (its app off the microphone
+    /// for `MeetingEndPolicy.grace`: mute, a device switch, a back-to-back call) and either the
+    /// rule is "always" or a recording of this call was accepted, unless the user stopped or
+    /// undid it.
+    mutating func action(
+        meeting: String, bundleID: String, decision: MeetingDecision, now: TimeInterval
+    ) -> MeetingDecision {
+        let key = Self.callKey(meeting: meeting, bundleID: bundleID)
+        guard let call = calls[key] else {
+            return shouldAsk(meeting: meeting, bundleID: bundleID, now: now) ? decision : .ignore
+        }
+        guard !call.heldOff, decision == .record || (call.accepted && decision == .ask) else {
+            return .ignore
+        }
+        return .record
+    }
+
+    /// A recording of this call started.
+    mutating func accepted(meeting: String, bundleID: String, now: TimeInterval) {
+        update(meeting: meeting, bundleID: bundleID, now: now) {
+            $0.accepted = true
+            $0.heldOff = false
+        }
+    }
+
+    /// The user stopped or undid this call's recording (or it failed to start): not
+    /// restarted on its own while the call lasts.
+    mutating func holdOff(meeting: String, bundleID: String, now: TimeInterval) {
+        update(meeting: meeting, bundleID: bundleID, now: now) {
+            $0.accepted = false
+            $0.heldOff = true
+        }
+    }
+
+    private mutating func update(
+        meeting: String, bundleID: String, now: TimeInterval, _ change: (inout Call) -> Void
+    ) {
+        let key = Self.callKey(meeting: meeting, bundleID: bundleID)
+        var call = calls[key] ?? Call(owner: MeetingDetector.owner(of: bundleID), lastHeld: now)
+        change(&call)
+        calls[key] = call
     }
 
     mutating func declined(_ meeting: String, now: TimeInterval) {
@@ -208,6 +354,36 @@ struct MeetingPromptPolicy {
 /// is in use" means someone else is using it.
 enum MicrophoneHolders {
     static func bundleIDs(excludingPID ownPID: pid_t = getpid()) -> [String] {
+        snapshot(excludingPID: ownPID).input
+    }
+
+    /// Bundle ids of the processes capturing audio (`input`) and playing it (`output`).
+    static func snapshot(excludingPID ownPID: pid_t = getpid()) -> (input: [String], output: [String]) {
+        var input: [String] = []
+        var output: [String] = []
+        for object in processObjects() {
+            let capturing = isRunning(object, kAudioProcessPropertyIsRunningInput)
+            let playing = isRunning(object, kAudioProcessPropertyIsRunningOutput)
+            guard capturing || playing, let pid = processID(object), pid != ownPID,
+                let id = bundleID(object) ?? NSRunningApplication(processIdentifier: pid)?.bundleIdentifier
+                    ?? executableName(pid)
+            else { continue }
+            if capturing { input.append(id) }
+            if playing { output.append(id) }
+        }
+        return (input, output)
+    }
+
+    /// A daemon (avconferenced for FaceTime) has no bundle id and no NSRunningApplication:
+    /// its executable's name, so it is not dropped.
+    private static func executableName(_ pid: pid_t) -> String? {
+        var buffer = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
+        guard proc_pidpath(pid, &buffer, UInt32(buffer.count)) > 0 else { return nil }
+        let name = URL(fileURLWithPath: String(cString: buffer)).lastPathComponent
+        return name.isEmpty ? nil : name
+    }
+
+    private static func processObjects() -> [AudioObjectID] {
         var address = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyProcessObjectList,
             mScope: kAudioObjectPropertyScopeGlobal,
@@ -224,18 +400,12 @@ enum MicrophoneHolders {
                 AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &objects)
                 == noErr
         else { return [] }
-        return objects.compactMap { object in
-            guard isRunningInput(object), let pid = processID(object), pid != ownPID else {
-                return nil
-            }
-            return bundleID(object) ?? NSRunningApplication(processIdentifier: pid)?
-                .bundleIdentifier
-        }
+        return objects
     }
 
-    private static func isRunningInput(_ object: AudioObjectID) -> Bool {
+    private static func isRunning(_ object: AudioObjectID, _ selector: AudioObjectPropertySelector) -> Bool {
         var address = AudioObjectPropertyAddress(
-            mSelector: kAudioProcessPropertyIsRunningInput,
+            mSelector: selector,
             mScope: kAudioObjectPropertyScopeGlobal,
             mElement: kAudioObjectPropertyElementMain)
         var running: UInt32 = 0

@@ -6,15 +6,6 @@ import llama
 /// intent_v0's gen_llama.py: the refiner system prompt + the writing-mode line, the raw transcript as the user turn,
 /// the chat template with thinking off, greedy, output capped at 1.5 x input tokens + 32, and the length guard.
 final class Refiner: @unchecked Sendable {
-    static let systemPrompt =
-        "Rewrite the raw dictation transcript into the exact text the speaker intended. Fix recognition errors "
-        + "and technical terms, keep the speaker's wording and casing style, do not add or drop content."
-    static let modeLines = [
-        "minimal": "Writing mode: minimal (notes and documents).",
-        "casual": "Writing mode: casual (a chat message).",
-        "formal": "Writing mode: formal (an email or document).",
-        "prompt": "Writing mode: prompt (an instruction to an AI assistant).",
-    ]
 
     struct Output {
         let text: String
@@ -23,15 +14,42 @@ final class Refiner: @unchecked Sendable {
         let prefillMs: Int
         let decodeMs: Int
         let guardFired: Bool
+        /// FNV-1a over the generated token ids: equal hashes = token-identical output across thread configurations
+        let tokenHash: UInt64
+        /// shortlist-head experiment: decode steps where rule R1 fell back to the full head (0 on the full head)
+        var fallbacks: Int = 0
     }
+
+    /// Shortlist output head: on only when the loaded model file carries phonon.sl.k, phonon.sl.order and the
+    /// output.slx tensor (built by ios/shortlist_gguf.py; llama_phonon_sl_k returns 0 otherwise, and today's tied
+    /// refiner.gguf takes the stock sampler path unchanged). Rule R1, frozen offline at the 5% fallback rate: when the
+    /// best in-list logit is below this, compute every other row and take the full argmax.
+    static let slThreshold: Float = 28.152
+    private(set) var shortlist = false
 
     private let model: OpaquePointer
     private let ctx: OpaquePointer
     private let vocab: OpaquePointer
     private let sampler: UnsafeMutablePointer<llama_sampler>
+    /// The persistent worker pool (nil = ggml's per-graph pool, the pre-2026-11-10 path). Without it ggml starts and
+    /// joins threads - 1 pthreads for every graph, i.e. every decoded token. The pool is created on the calling
+    /// thread, and the patched ggml (ios/llama-b12132-phonon.patch) gives its workers that thread's QoS class, so
+    /// create the Refiner on the queue that will call refine(). It is paused (workers asleep on a condition
+    /// variable) after every refine, so it costs nothing between dictations.
+    private let pool: ggml_threadpool_t?
     let threads: Int32
 
-    init?(path: String, threads: Int32 = 4) {
+    /// Stock ggml behaviour for A/B runs (selftest --stock 1): workers at QOS_CLASS_DEFAULT and the stock repack
+    /// chunking. Process-wide; set before the Refiner is created.
+    static func setStock(_ stock: Bool) {
+        ggml_cpu_phonon_set(stock ? 0 : 1, stock ? 0 : 64)
+    }
+
+    /// 5 threads (2 P + 3 E cores on A19 Pro, one E core left for the system): on the iPhone 17 Pro, 2026-11-10,
+    /// 3 runs each, cached 621.5 ms vs 640.5 at 4 and 882.5 at 2; decode per token equal at 4 and 5 (18.6, 18.7).
+    static let defaultThreads: Int32 = 5
+
+    init?(path: String, threads: Int32 = Refiner.defaultThreads, persistentPool: Bool = true) {
         llama_backend_init()
         var mp = llama_model_default_params()
         mp.n_gpu_layers = 0
@@ -46,8 +64,17 @@ final class Refiner: @unchecked Sendable {
             llama_model_free(m)
             return nil
         }
+        shortlist = llama_phonon_sl_k(c) > 0
+        var tp: ggml_threadpool_t? = nil
+        if persistentPool && threads > 1 {
+            var tpp = ggml_threadpool_params_default(threads)
+            tpp.paused = true
+            tp = ggml_threadpool_new(&tpp)
+            if let tp { llama_attach_threadpool(c, tp, tp) }
+        }
         model = m
         ctx = c
+        pool = tp
         vocab = llama_model_get_vocab(m)
         sampler = llama_sampler_init_greedy()
         self.threads = threads
@@ -56,8 +83,11 @@ final class Refiner: @unchecked Sendable {
     deinit {
         llama_sampler_free(sampler)
         llama_free(ctx)
+        if let pool { ggml_threadpool_free(pool) }
         llama_model_free(model)
     }
+
+    var persistentPool: Bool { pool != nil }
 
     private func tokenize(_ s: String) -> [llama_token] {
         let n = Int32(s.utf8.count)
@@ -84,9 +114,15 @@ final class Refiner: @unchecked Sendable {
     private var cachedHead: [llama_token] = []
     private var headState: [UInt8] = []
 
-    func refine(_ raw: String, mode: String) -> Output {
-        let system = Self.systemPrompt + "\n" + (Self.modeLines[mode] ?? Self.modeLines["minimal"]!)
-        let head = tokenize("<|startoftext|><|im_start|>system\n\(system)<|im_end|>\n<|im_start|>user\n")
+    /// `raw` is the refiner's input: the transcript, or with a dictionary its prepared text (UserDictionary.prepare).
+    /// `vocab` is the dictionary's vocabulary line terms: "Vocabulary the speaker may use: ..." goes after the mode
+    /// line (sidecar/polish_server.py refiner_system_prompt; Android refiner_jni.cpp headText), so it is part of the
+    /// cached head, whose key is the head's tokens. Empty: the prompt is byte-identical to the one without a
+    /// dictionary. `spoken` is the transcript as heard (for the opener; default `raw`) and `dictionary` gives the
+    /// output its restored terms and exact replacements; a guard fallback is `raw` unchanged.
+    func refine(_ raw: String, mode: String, vocab terms: [String] = [], spoken: String? = nil,
+                dictionary: UserDictionary? = nil) -> Output {
+        let head = tokenize(RefinerPrompt.headText(mode: mode, vocab: terms))
         var tail = tokenize("\(raw)<|im_end|>\n<|im_start|>assistant\n<think></think>")
         let tokens = head + tail
         let inputTokens = tokenize(raw).count
@@ -126,14 +162,29 @@ final class Refiner: @unchecked Sendable {
         let t1 = Date()
         var out: [UInt8] = []
         var gen = 0
+        var hash: UInt64 = 0xcbf2_9ce4_8422_2325
+        var fallbacks = 0
+        if shortlist {  // the dictation's own token ids join the shortlist for this dictation
+            var ids = tokenize(raw)
+            _ = llama_phonon_sl_set_extras(ctx, &ids, Int32(ids.count))
+        }
         while ok && gen < cap {
-            var tok = llama_sampler_sample(sampler, ctx, -1)
+            var tok: llama_token
+            if shortlist {
+                var fb: Int32 = 0
+                tok = llama_phonon_sl_sample(ctx, Self.slThreshold, 0, &fb, nil, nil)
+                fallbacks += Int(fb)
+            } else {
+                tok = llama_sampler_sample(sampler, ctx, -1)
+            }
             if llama_vocab_is_eog(vocab, tok) { break }
             out += piece(tok)
             gen += 1
+            hash = (hash ^ UInt64(UInt32(bitPattern: tok))) &* 0x100_0000_01b3
             ok = llama_decode(ctx, llama_batch_get_one(&tok, 1)) == 0
         }
         let t2 = Date()
+        if let pool { ggml_threadpool_pause(pool) }  // workers sleep until the next dictation
         var text = String(decoding: out, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
         // the length guard: a runaway or a failed decode falls back to the raw transcript
         let rawWords = raw.split(separator: " ").count
@@ -141,9 +192,17 @@ final class Refiner: @unchecked Sendable {
         // the shared output stage: the opener the refiner dropped back in front (crates/phonon-llm opener), then
         // numbered steps one per line, and in formal mode the greeting and sign-off on their own lines (linebreak);
         // the refiner itself never writes a newline
-        if fired { text = raw } else { text = LineBreaks.apply(Opener.restore(raw: raw, refined: text, mode: mode), mode: mode) }
+        // with a dictionary, first a one-word term the refiner swapped is put back (polish_server restore_terms)
+        // and after the opener the exact replacements run again, as on Android (PhononIME.refinedText)
+        if fired {
+            text = raw
+        } else {
+            let restored = UserDictionary.restoreTerms(spoken: raw, output: text, vocab: terms)
+            let opened = Opener.restore(raw: spoken ?? raw, refined: restored, mode: mode)
+            text = LineBreaks.apply(dictionary?.applyExact(opened) ?? opened, mode: mode)
+        }
         return Output(text: text, promptTokens: tokens.count, genTokens: gen,
                       prefillMs: Int(t1.timeIntervalSince(t0) * 1000), decodeMs: Int(t2.timeIntervalSince(t1) * 1000),
-                      guardFired: fired)
+                      guardFired: fired, tokenHash: hash, fallbacks: fallbacks)
     }
 }

@@ -34,7 +34,11 @@ final class Session: ObservableObject {
     @Published var lastMs: Int?
     @Published var count = 0
 
-    private let engine = AVAudioEngine()
+    private var engine = AVAudioEngine()
+    /// phone calls, Siri and media-services resets take the mic away; while down the session does not claim alive
+    private var interruption = MicInterruption()
+    /// the session is on, not interrupted, and the engine really runs: what the heartbeat and pong report
+    var live: Bool { interruption.alive(running: running, engineRunning: engine.isRunning) }
     private let feed = Feed()
     private let sink = SampleSink()
     private let parakeet = Parakeet()
@@ -66,14 +70,53 @@ final class Session: ObservableObject {
     }()
     @Published var sessionStarted: Date?
 
+    // MARK: dictionary
+
+    /// The personal dictionary (Application Support/dictionary.json, the desktop's schema). Empty: dictation is
+    /// exactly as without one.
+    @Published private(set) var dictionary = UserDictionary()
+
+    static var dictionaryDir: URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+    }
+
+    func addToDictionary(phrase: String, replacement: String?) {
+        var d = dictionary
+        if d.words == nil { d = d.withWords(WordList.bundled()) }
+        saveDictionary(d.with(.init(phrase: phrase, replacement: replacement, source: "phone")))
+    }
+
+    func removeFromDictionary(_ entry: UserDictionary.Entry) { saveDictionary(dictionary.without(entry)) }
+
+    private func saveDictionary(_ d: UserDictionary) {
+        dictionary = d
+        do { try UserDictionary.save(dir: Self.dictionaryDir, d) } catch { print("dictionary save failed", error) }
+    }
+
     init() {
         IPC.observe(IPC.start) { [weak self] in self?.beginUtterance() }
         IPC.observe(IPC.stop) { [weak self] in self?.endUtterance() }
         IPC.observe(IPC.cancel) { [weak self] in self?.cancelUtterance() }
         IPC.observe(IPC.ping) { [weak self] in
-            guard let self, self.running else { return }  // only a live mic session counts as alive
+            guard let self, self.live else { return }  // only a live mic session counts as alive
             self.beat()
             IPC.post(IPC.pong)
+        }
+        let nc = NotificationCenter.default
+        nc.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] n in
+            let info = n.userInfo ?? [:]
+            let type = (info[AVAudioSessionInterruptionTypeKey] as? UInt).flatMap { AVAudioSession.InterruptionType(rawValue: $0) }
+            let options = AVAudioSession.InterruptionOptions(rawValue: info[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0)
+            MainActor.assumeIsolated {
+                switch type {
+                case .began: self?.audioEvent(.began)
+                case .ended: self?.audioEvent(.ended(shouldResume: options.contains(.shouldResume)))
+                default: break
+                }
+            }
+        }
+        nc.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.audioEvent(.mediaServicesReset) }
         }
         sink.onLevel = { level in
             DispatchQueue.main.async {
@@ -82,6 +125,7 @@ final class Session: ObservableObject {
             }
         }
         if let m = IPC.string(IPC.modeKey), WritingMode(rawValue: m) != nil { mode = m }
+        dictionary = UserDictionary.load(dir: Self.dictionaryDir) { WordList.bundled() }
         // a model downloaded earlier: load it right away so the first dictation uses it
         if FileManager.default.fileExists(atPath: Self.parakeetMarker.path) { loadParakeet() }
     }
@@ -107,10 +151,37 @@ final class Session: ObservableObject {
     }
 
     func start() async {
-        guard !running else { return }
+        // a session that is on but down (call, Siri, media reset, engine stopped by iOS) restarts here
+        guard !live else { return }
+        if running {
+            restartEngine()
+            return
+        }
         if let problem = await permissions() {
             status = problem
             return
+        }
+        if let problem = startEngine() {
+            status = problem
+            return
+        }
+        interruption.restarted()
+        running = true
+        sessionStarted = Date()
+        loadParakeet()
+        loadRefiner()
+        setStatus("Ready")
+        beat()
+        heartbeat = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in
+            Task { @MainActor in self.beat() }
+        }
+    }
+
+    /// Activates the audio session and starts the engine with the input tap; returns the problem, or nil.
+    private func startEngine() -> String? {
+        if interruption.needsNewEngine {  // after a media-services reset the old engine is unusable
+            engine.inputNode.removeTap(onBus: 0)
+            engine = AVAudioEngine()
         }
         do {
             let s = AVAudioSession.sharedInstance()
@@ -127,18 +198,35 @@ final class Session: ObservableObject {
             }
             engine.prepare()
             try engine.start()
+            return nil
         } catch {
-            status = "Microphone did not start: \(error.localizedDescription)"
+            return "Microphone did not start: \(error.localizedDescription)"
+        }
+    }
+
+    /// Brings a session that is on but down back up; on failure it stays down (not alive), so the keyboard's next
+    /// tap opens Phonon and start() tries again.
+    private func restartEngine() {
+        if let problem = startEngine() {
+            setStatus(problem)
             return
         }
-        running = true
-        sessionStarted = Date()
-        loadParakeet()
-        loadRefiner()
+        interruption.restarted()
         setStatus("Ready")
         beat()
-        heartbeat = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in
-            Task { @MainActor in self.beat() }
+    }
+
+    private func audioEvent(_ event: MicInterruption.Event) {
+        switch interruption.handle(event, running: running) {
+        case .none:
+            break
+        case .pause:
+            // keep what was heard so far: finish the utterance as if the mic button came up
+            if status == "Listening" { endUtterance() }
+            IPC.set(0, IPC.heartbeat)
+            setStatus("Microphone paused by a call or Siri")
+        case .restart, .rebuildAndRestart:
+            restartEngine()
         }
     }
 
@@ -154,7 +242,10 @@ final class Session: ObservableObject {
         setStatus("Stopped")
     }
 
-    private func beat() { IPC.set(IPC.now(), IPC.heartbeat) }
+    private func beat() {
+        guard live else { return }  // a dead or interrupted mic must not look alive to the keyboard
+        IPC.set(IPC.now(), IPC.heartbeat)
+    }
 
     private func setStatus(_ s: String) {
         status = s
@@ -188,7 +279,12 @@ final class Session: ObservableObject {
         asrStatus = "Speech model: downloading Parakeet…"
         Task {
             do {
-                let ms = try await parakeet.load()
+                let ms = try await parakeet.load { done, total in
+                    Task { @MainActor in
+                        guard !self.useParakeet, done < total else { return }
+                        self.asrStatus = "Speech model: downloading Parakeet \(done >> 20) of \(total >> 20) MB…"
+                    }
+                }
                 // warm-up, as on the Mac: one throwaway decode compiles the CoreML graphs and pages the weights in,
                 // so the first real dictation is not the slow one
                 let w0 = Date()
@@ -204,7 +300,7 @@ final class Session: ObservableObject {
     }
 
     private func beginUtterance() {
-        guard running else { return }
+        guard live else { return }
         utteranceStart = IPC.now()
         sink.begin()  // also drives the keyboard's level meter on the Apple-recognizer fallback
         if useParakeet {
@@ -315,14 +411,26 @@ final class Session: ObservableObject {
             var rows: [[String: Any]] = []
             let t0 = Date()
             let args = ProcessInfo.processInfo.arguments
-            let threads = args.firstIndex(of: "--threads").flatMap { i in
-                i + 1 < args.count ? Int32(args[i + 1]) : nil } ?? 4
-            guard let r = self.refiner ?? Refiner(path: url.path, threads: threads) else {
+            func arg(_ name: String) -> String? {
+                args.firstIndex(of: name).flatMap { i in i + 1 < args.count ? args[i + 1] : nil }
+            }
+            let threads = arg("--threads").flatMap { Int32($0) } ?? Refiner.defaultThreads
+            // A/B flags: --pool 0 = ggml's per-token threads, --stock 1 = stock worker QoS and repack chunking
+            let usePool = arg("--pool") != "0"
+            let stock = arg("--stock") == "1"
+            Refiner.setStock(stock)
+            let before = Self.threadPriorities()
+            // shortlist-head experiment: --model NAME loads Documents/NAME (the product always loads refiner.gguf)
+            let path = arg("--model").map { url.deletingLastPathComponent().appendingPathComponent($0).path } ?? url.path
+            guard let r = self.refiner ?? Refiner(path: path, threads: threads, persistentPool: usePool) else {
                 DispatchQueue.main.async { self.refinerStatus = "Self-test: model failed to load" }
                 return
             }
-            let stamp = args.firstIndex(of: "--stamp").flatMap { i in i + 1 < args.count ? args[i + 1] : nil } ?? ""
-            rows.append(["load_ms": Int(Date().timeIntervalSince(t0) * 1000), "threads": r.threads, "stamp": stamp])
+            let stamp = arg("--stamp") ?? ""
+            rows.append(["load_ms": Int(Date().timeIntervalSince(t0) * 1000), "threads": r.threads, "stamp": stamp,
+                         "model": (path as NSString).lastPathComponent, "shortlist": r.shortlist,
+                         "pool": r.persistentPool, "stock": stock, "caller_qos": Int(qos_class_self().rawValue),
+                         "thermal": ProcessInfo.processInfo.thermalState.rawValue, "threads_by_pri_before": before])
             // each mode twice in a row: rep 0 prefills the fixed head (a mode switch), rep 1 reuses it
             for (mode, raw) in cases {
                 for rep in 0..<2 {
@@ -330,9 +438,13 @@ final class Session: ObservableObject {
                     let o = r.refine(raw, mode: mode)
                     rows.append(["rep": rep, "mode": mode, "total_ms": Int(Date().timeIntervalSince(t) * 1000),
                                  "prefill_ms": o.prefillMs, "decode_ms": o.decodeMs, "prompt_tok": o.promptTokens,
-                                 "gen_tok": o.genTokens, "guard": o.guardFired, "out": o.text])
+                                 "gen_tok": o.genTokens, "guard": o.guardFired, "out": o.text,
+                                 "tok_hash": String(o.tokenHash, radix: 16), "fallback": o.fallbacks])
                 }
             }
+            // live threads by base priority after the run (a persistent pool's workers are still alive, paused)
+            rows[0]["threads_by_pri_after"] = Self.threadPriorities()
+            rows[0]["thermal_after"] = ProcessInfo.processInfo.thermalState.rawValue
             if let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first {
                 let lines = rows.compactMap { try? JSONSerialization.data(withJSONObject: $0) }
                     .map { String(decoding: $0, as: UTF8.self) }.joined(separator: "\n") + "\n"
@@ -345,10 +457,37 @@ final class Session: ObservableObject {
         }
     }
 
+    /// Live threads of this process counted by base scheduling priority (31 = QoS Default, 37 = User Initiated,
+    /// 47 = User Interactive), so the selftest can check what priority the refiner's workers really got.
+    nonisolated static func threadPriorities() -> [String: Int] {
+        var list: thread_act_array_t?
+        var count: mach_msg_type_number_t = 0
+        guard task_threads(mach_task_self_, &list, &count) == KERN_SUCCESS, let list else { return [:] }
+        var hist: [String: Int] = [:]
+        for i in 0..<Int(count) {
+            var info = thread_extended_info()
+            var n = mach_msg_type_number_t(MemoryLayout<thread_extended_info>.size / MemoryLayout<natural_t>.size)
+            let kr = withUnsafeMutablePointer(to: &info) { p in
+                p.withMemoryRebound(to: integer_t.self, capacity: Int(n)) {
+                    thread_info(list[i], thread_flavor_t(THREAD_EXTENDED_INFO), $0, &n)
+                }
+            }
+            if kr == KERN_SUCCESS { hist[String(info.pth_priority), default: 0] += 1 }
+            mach_port_deallocate(mach_task_self_, list[i])
+        }
+        vm_deallocate(mach_task_self_, vm_address_t(bitPattern: list),
+                      vm_size_t(Int(count) * MemoryLayout<thread_t>.size))
+        return hist
+    }
+
     private func refineAndDeliver(_ raw: String) {
         asrDoneAt = IPC.now()
+        // the dictionary, as on the Mac and Android: exact replacements and phonetic pre-corrections before the
+        // refiner, its vocabulary line in the refiner's prompt; an empty dictionary leaves raw and the prompt as they are
+        let dict = dictionary
+        let prepared = raw.isEmpty ? UserDictionary.Prepared(text: raw, vocab: []) : dict.prepare(raw)
         guard useRefiner, let r = refiner, !raw.isEmpty else {
-            deliver(raw, raw: raw, refined: nil)
+            deliver(dict.isEmpty ? raw : dict.applyExact(prepared.text), raw: raw, refined: nil)
             return
         }
         setStatus("Refining")
@@ -356,7 +495,8 @@ final class Session: ObservableObject {
         if let m = IPC.string(IPC.modeKey), WritingMode(rawValue: m) != nil, m != self.mode { self.mode = m }
         let mode = self.mode
         refineQueue.async {
-            let out = r.refine(raw, mode: mode)
+            let out = r.refine(prepared.text, mode: mode, vocab: prepared.vocab, spoken: raw,
+                               dictionary: dict.isEmpty ? nil : dict)
             DispatchQueue.main.async { self.deliver(out.text, raw: raw, refined: out) }
         }
     }

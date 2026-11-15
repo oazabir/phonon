@@ -7,7 +7,8 @@
 // spawns and joins its worker threads on every graph, i.e. every token, unpinned; on Test Lab phones that cost
 // 30-80% of decode speed and sometimes collapsed to seconds per token (DEVLOG 4:10 pm). Auto mode attaches one
 // persistent ggml threadpool pinned (strict, one thread per core) to the K highest-cpu_capacity cores. K comes from a
-// short probe at first load among 2/4/6 (never all cores), cached per device in a small text file: the fastest K for
+// short probe at first load among 2/4/6 plus the big-core count and one fewer (never all cores), cached per device in
+// a small text file: the fastest K for
 // single-token decode, and, if a different K prefills a 32-token batch faster, a second pool for prefill. A K whose
 // probe token runs over 3x the best so far is abandoned; at runtime two decode tokens over 4x the fastest seen move
 // decode to the next K (pinned pools collapsed to seconds per token on some phones). The pools are paused after every
@@ -117,17 +118,18 @@ struct Pool {
     std::vector<int> cpus;
 };
 
-Pool makePool(const std::vector<Core> &cores, int k, int poll) {
+// pin false (bench spec pin=0 only): the same persistent pool, threads left to the scheduler (no cpumask, not strict).
+Pool makePool(const std::vector<Core> &cores, int k, int poll, bool pin = true) {
     Pool p;
     if (!g_tpNew || k <= 0 || k > (int)cores.size()) return p;
     ggml_threadpool_params tpp = ggml_threadpool_params_default(k);
     tpp.poll = (uint32_t)poll;
-    tpp.strict_cpu = true;
+    tpp.strict_cpu = pin;
     tpp.paused = true;  // the first graph resumes it; creating it unpaused would pin the calling thread right away
     for (int i = 0; i < k; i++) {
         int c = cores[i].cpu;
-        if (c >= 0 && c < GGML_MAX_N_THREADS) tpp.cpumask[c] = true;
-        p.cpus.push_back(c);
+        if (pin && c >= 0 && c < GGML_MAX_N_THREADS) tpp.cpumask[c] = true;
+        p.cpus.push_back(pin ? c : -1);
     }
     std::sort(p.cpus.begin(), p.cpus.end());
     p.tp = g_tpNew(&tpp);
@@ -182,7 +184,7 @@ long long cpuMsNow() {
 
 // "key=value,key=value" overrides for the bench (the keyboard passes ""). Keys: k (force K, no probe, no guard), kb
 // (prefill pool size), poll (ggml poll level, default 50), probe (0 = ignore the cache file), pprobe (0 = no prefill
-// probe), passes (probe passes, default 1), guard (0 = no runtime collapse guard).
+// probe), passes (probe passes, default 1), guard (0 = no runtime collapse guard), pin (0 = pools not pinned).
 int specInt(const std::string &spec, const char *key, int dflt) {
     std::string k = std::string(key) + "=";
     size_t pos = 0;
@@ -195,13 +197,29 @@ int specInt(const std::string &spec, const char *key, int dflt) {
     return dflt;
 }
 
+// One cached prompt head: its tokens and sequence 0's KV + conv state right after them.
+struct Head {
+    std::vector<llama_token> tokens;
+    std::vector<uint8_t> state;
+    uint64_t used = 0;
+};
+
+// Rule R1 of the shortlist head, the iPhone's value (ios/App/Refiner.swift slThreshold): when the best in-list logit
+// is below this, every other row is computed and the full argmax taken.
+constexpr float kSlThreshold = 28.152f;
+
+// Heads kept at once: one per writing mode (4) plus two with a dictionary vocabulary line. About 1 MB each.
+constexpr size_t kMaxHeads = 6;
+
 struct Refiner {
     llama_model *model = nullptr;
     llama_context *ctx = nullptr;
     const llama_vocab *vocab = nullptr;
     llama_sampler *sampler = nullptr;
-    std::vector<llama_token> cachedHead;
-    std::vector<uint8_t> headState;  // sequence 0's KV + conv state right after the head
+    // Cached prompt heads, one per writing mode (and per vocabulary line), least recently used dropped first. Before
+    // 2026-11-12 only the last head was kept, so every dictation after a mode switch re-prefilled its head.
+    std::vector<Head> heads;
+    uint64_t tick = 0;
     Pool pool, poolBatch;           // auto mode only; poolBatch.tp == nullptr -> prefill shares `pool`
     // runtime collapse guard (auto mode): reference ms/token (probe result, then the fastest token seen with this K)
     std::vector<Core> cores;
@@ -213,7 +231,42 @@ struct Refiner {
     // Pools no longer attached. ggml's CPU backend keeps a pointer to the last pool it ran and pauses it when the next
     // graph brings a different one, so a pool may only be freed after a graph has run with its successor.
     std::vector<Pool> retired;
+    bool pin = true;
+    // Shortlist output head (ios/llama-b12132-shortlist.patch): on only when the model file carries phonon.sl.k,
+    // phonon.sl.order and output.slx (ios/shortlist_gguf.py); llama_phonon_sl_k is 0 for today's tied refiner.gguf,
+    // which keeps the stock greedy sampler and the stock output matmul.
+    bool shortlist = false;
+    int slDbg = 0;  // bench spec sldbg=N: log the top-5 logits (id space) of the first N decode steps
 };
+
+// Top-5 (id:logit, logits in id space) of the last output: the full head's logits, or for a shortlist model every row
+// recomputed by llama_phonon_sl_full_logits; plus, for a shortlist model, what rule R1 alone and the full argmax pick.
+void logTop5(Refiner *r, const std::string &mode, int step) {
+    const int nv = llama_vocab_n_tokens(r->vocab);
+    std::vector<float> lg(nv);
+    if (r->shortlist) {
+        if (llama_phonon_sl_full_logits(r->ctx, lg.data()) != 0) return;
+    } else {
+        const float *p = llama_get_logits_ith(r->ctx, -1);
+        if (!p) return;
+        std::copy(p, p + nv, lg.begin());
+    }
+    std::vector<int> idx(nv);
+    for (int i = 0; i < nv; i++) idx[i] = i;
+    std::partial_sort(idx.begin(), idx.begin() + 5, idx.end(), [&](int a, int b) { return lg[a] != lg[b] ? lg[a] > lg[b] : a < b; });
+    std::string s;
+    char b[48];
+    for (int i = 0; i < 5; i++) {
+        snprintf(b, sizeof b, "%s%d:%.6f", i ? "," : "", idx[i], lg[idx[i]]);
+        s += b;
+    }
+    int32_t fb = 0;
+    float best = 0;
+    llama_token slTok = -1, fullTok = -1;
+    if (r->shortlist) fullTok = llama_phonon_sl_sample(r->ctx, kSlThreshold, 1, &fb, &best, &slTok);
+    LOGP("SLDBG mode=%s step=%d sl=%d top=%s r1_fallback=%d r1_best=%.6f r1_tok=%d full_tok=%d", mode.c_str(), step,
+         r->shortlist ? 1 : 0, s.c_str(), fb, best, slTok, fullTok);
+}
 
 // Decode tokens went pathological on the pinned pool (2 in a row > 4x the reference and +150 ms): move decode to the
 // next K in 4, 2, 6 not yet tried (always < the core count), remember it in the tune file, keep generating. Thread
@@ -231,7 +284,7 @@ bool switchDecodePool(Refiner *r, double slowMs) {
         LOGP("TUNE collapse k=%d slow_ms=%.0f, no other K left", r->pool.k, slowMs);
         return false;
     }
-    Pool np = makePool(r->cores, next, r->poll);
+    Pool np = makePool(r->cores, next, r->poll, r->pin);
     if (!np.tp) return false;
     int oldK = r->pool.k;
     llama_detach_threadpool(r->ctx);
@@ -351,6 +404,67 @@ double probePrefillMs(Refiner *r, Pool &p, std::vector<llama_token> toks, size_t
     return ok ? d : 1e9;
 }
 
+// The prompt head of a writing mode: the system prompt, the mode line and, when the dictionary has terms for this
+// dictation, the vocabulary line the refiner was trained with (sidecar/polish_server.py refiner_system_prompt), then
+// the user header. Empty `vocab` gives exactly the head used before the vocabulary line existed.
+std::string headText(const std::string &mode, const std::string &vocab) {
+    std::string system = std::string(kSystemPrompt) + "\n" + modeLine(mode);
+    if (!vocab.empty()) system += "\nVocabulary the speaker may use: " + vocab;
+    return "<|startoftext|><|im_start|>system\n" + system + "<|im_end|>\n<|im_start|>user\n";
+}
+
+// Restores the cached state of `head` into sequence 0, or prefills it from a cleared memory and caches the state
+// (dropping the least recently used head when full). Sets `cached` when the state came from the cache.
+bool loadHead(Refiner *r, const std::vector<llama_token> &head, bool &cached) {
+    llama_memory_t mem = llama_get_memory(r->ctx);
+    cached = false;
+    for (auto &h : r->heads) {
+        if (h.tokens != head) continue;
+        llama_memory_clear(mem, true);
+        if (llama_state_seq_set_data(r->ctx, h.state.data(), h.state.size(), 0) > 0) {
+            h.used = ++r->tick;
+            cached = true;
+            return true;
+        }
+        break;  // a state that does not restore: prefill below and overwrite it
+    }
+    llama_memory_clear(mem, true);
+    std::vector<llama_token> toks = head;
+    if (llama_decode(r->ctx, llama_batch_get_one(toks.data(), (int32_t)toks.size())) != 0) return false;
+    Head fresh;
+    fresh.tokens = head;
+    fresh.state.resize(llama_state_seq_get_size(r->ctx, 0));
+    size_t got = llama_state_seq_get_data(r->ctx, fresh.state.data(), fresh.state.size(), 0);
+    if (got == 0) return true;  // decoded fine, just not cacheable
+    fresh.state.resize(got);
+    fresh.used = ++r->tick;
+    auto same = std::find_if(r->heads.begin(), r->heads.end(), [&](const Head &h) { return h.tokens == head; });
+    if (same != r->heads.end()) {
+        *same = std::move(fresh);
+    } else if (r->heads.size() < kMaxHeads) {
+        r->heads.push_back(std::move(fresh));
+    } else {
+        auto lru = std::min_element(r->heads.begin(), r->heads.end(),
+                                    [](const Head &a, const Head &b) { return a.used < b.used; });
+        *lru = std::move(fresh);
+    }
+    return true;
+}
+
+size_t headBytes(const Refiner *r) {
+    size_t n = 0;
+    for (auto &h : r->heads) n += h.state.size();
+    return n;
+}
+
+std::string jstr(JNIEnv *env, jstring s) {
+    if (!s) return std::string();
+    const char *c = env->GetStringUTFChars(s, nullptr);
+    std::string out(c);
+    env->ReleaseStringUTFChars(s, c);
+    return out;
+}
+
 std::string readFile(const std::string &path) {
     std::string s;
     FILE *f = fopen(path.c_str(), "r");
@@ -409,11 +523,19 @@ Java_ai_phonon_keyboard_Refiner_nativeLoad(JNIEnv *env, jclass, jstring jpath, j
         backends_loaded = true;
     }
     llama_backend_init();
+    // llama.cpp's warnings and its per-buffer weight sizes (which weights went to the repacked heap copy) to logcat
+    llama_log_set(
+        [](ggml_log_level level, const char *text, void *) {
+            if (level == GGML_LOG_LEVEL_WARN || level == GGML_LOG_LEVEL_ERROR || std::strstr(text, "buffer size"))
+                __android_log_print(ANDROID_LOG_INFO, "PhononLlama", "%s", text);
+        },
+        nullptr);
     AffinityGuard guard;
     bool useRepack = repack;
     std::vector<Core> cores;
     std::vector<int> cands;
     int poll = 50, kb = 0, forced = 0, cachedK = 0, cachedKb = 0, pprobe = 0;
+    bool pin = true;
     long memT = -1, memA = -1;
     std::string tuneKey;
     if (autoTune) {
@@ -429,13 +551,24 @@ Java_ai_phonon_keyboard_Refiner_nativeLoad(JNIEnv *env, jclass, jstring jpath, j
         poll = specInt(spec, "poll", 50);
         kb = specInt(spec, "kb", 0);
         forced = specInt(spec, "k", 0);
+        pin = specInt(spec, "pin", 1) != 0;
         // prefill gets its own pool when another K prefills faster (A56: K=2 decode, 4-6 prefill, -9% per dictation)
         pprobe = specInt(spec, "pprobe", 1);
         // never all cores on big phones (Pixel 11 pinned to all 7 ran 937 ms/token, Galaxy S9 all 8 5.6 s/token):
         // K < cores. On 4 or fewer allowed cores K = all is still a probe candidate (x86 emulator: K=2 1692 ms vs
         // 4 threads 1062 ms); the probe's 3x bail drops it if it collapses.
+        // Also probed: every big core (capacity >= half the top one, i.e. all clusters but the efficiency cores) and one
+        // fewer, when that is 3 or more. Test Lab, same process, token-identical, ms/token over 8 dictations x 4 runs
+        // (2026-11-12): Xiaomi 14 K=5 22.7 vs K=4 24.7 and K=6 24.4 (big = 6: prime + 5 A720); Galaxy A56 K=3 57.7
+        // vs K=2 62.4 (big = the 3 A720 the process may use); Galaxy A16 K=3 80.3 vs K=2 79.6 (big = 2, nothing added).
         if (!useRepack) cands = {2};
-        else cands = {4, 6, 2};
+        else {
+            cands = {4, 6, 2};
+            long maxCap = cores.empty() ? 0 : cores.front().cap;
+            int nBig = (int)std::count_if(cores.begin(), cores.end(), [&](const Core &c) { return c.cap * 2 >= maxCap; });
+            for (int k : {nBig - 1, nBig})
+                if (k >= 3 && std::find(cands.begin(), cands.end(), k) == cands.end()) cands.push_back(k);
+        }
         const int nCores = (int)cores.size();
         cands.erase(std::remove_if(cands.begin(), cands.end(),
                                    [&](int k) { return k > nCores || (k == nCores && nCores > 4); }),
@@ -444,7 +577,8 @@ Java_ai_phonon_keyboard_Refiner_nativeLoad(JNIEnv *env, jclass, jstring jpath, j
         if (forced > 0) cands = {std::min(forced, std::max(1, (int)cores.size()))};
         struct stat st{};
         long long modelBytes = stat(path, &st) == 0 ? (long long)st.st_size : -1;
-        tuneKey = "v2 pp=" + std::to_string(pprobe) + " ps=" + std::to_string(specInt(spec, "passes", 1)) + " repack=" + std::to_string(useRepack ? 1 : 0) +
+        // v3: the big-core candidates were added (a v2 file would keep a phone on its old K without probing them)
+        tuneKey = "v3 pp=" + std::to_string(pprobe) + " ps=" + std::to_string(specInt(spec, "passes", 1)) + " repack=" + std::to_string(useRepack ? 1 : 0) +
                   " model=" + std::to_string(modelBytes) + " cores=";
         for (auto &c : cores) tuneKey += std::to_string(c.cpu) + ":" + std::to_string(c.cap) + ";";
         if (cands.size() > 1 && !tunePath.empty() && specInt(spec, "probe", 1) != 0) {
@@ -482,6 +616,8 @@ Java_ai_phonon_keyboard_Refiner_nativeLoad(JNIEnv *env, jclass, jstring jpath, j
     r->ctx = c;
     r->vocab = llama_model_get_vocab(m);
     r->sampler = llama_sampler_init_greedy();
+    r->shortlist = llama_phonon_sl_k(c) > 0;
+    LOGP("SHORTLIST k=%d", llama_phonon_sl_k(c));
     if (autoTune && g_tpNew) {
         auto t0 = std::chrono::steady_clock::now();
         std::string probeLog;
@@ -500,7 +636,7 @@ Java_ai_phonon_keyboard_Refiner_nativeLoad(JNIEnv *env, jclass, jstring jpath, j
                     size_t idx = pass % 2 ? cands.size() - 1 - ci : ci;
                     int k = cands[idx];
                     if (pass > 0 && decMs[idx] >= 1e9) continue;  // bailed once: never again
-                    Pool p = makePool(cores, k, poll);
+                    Pool p = makePool(cores, k, poll, pin);
                     if (!p.tp) continue;
                     // any token slower than 3x the best K so far ends this K's probe (2 s before there is a best)
                     double limit = bestSoFar < 1e17 ? 3 * bestSoFar : 2000;
@@ -536,8 +672,8 @@ Java_ai_phonon_keyboard_Refiner_nativeLoad(JNIEnv *env, jclass, jstring jpath, j
             }
         }
         if (kb <= 0) kb = bestKb;  // spec kb overrides the probed one
-        if (best) r->pool = makePool(cores, best, poll);
-        if (r->pool.tp && kb > 0 && kb != best) r->poolBatch = makePool(cores, kb, poll);
+        if (best) r->pool = makePool(cores, best, poll, pin);
+        if (r->pool.tp && kb > 0 && kb != best) r->poolBatch = makePool(cores, kb, poll, pin);
         if (r->pool.tp) {
             llama_attach_threadpool(r->ctx, r->pool.tp, r->poolBatch.tp ? r->poolBatch.tp : r->pool.tp);
             llama_set_n_threads(r->ctx, r->pool.k, r->poolBatch.tp ? r->poolBatch.k : r->pool.k);
@@ -547,13 +683,16 @@ Java_ai_phonon_keyboard_Refiner_nativeLoad(JNIEnv *env, jclass, jstring jpath, j
         guard.pause = {r->pool.tp, r->poolBatch.tp};
         r->cores = cores;
         r->poll = poll;
+        r->pin = pin;
+        r->slDbg = specInt(spec, "sldbg", 0);
         r->tunePath = tunePath;
         r->tuneKey = tuneKey;
         r->guardOn = forced <= 0 && specInt(spec, "guard", 1) != 0;
         LOGP("TUNE gate=run memtotal_mb=%ld memavail_mb=%ld repack=%d k=%d cpus=%s kb=%d poll=%d cached=%d probe=%s "
-             "tune_ms=%lld pause=%d",
+             "tune_ms=%lld pause=%d key=%s",
              memT, memA, useRepack ? 1 : 0, r->pool.k, join(r->pool.cpus).c_str(), r->poolBatch.k, poll,
-             cachedK ? 1 : 0, probeLog.empty() ? "-" : probeLog.c_str(), (long long)msSince(t0), g_tpPause != nullptr);
+             cachedK ? 1 : 0, probeLog.empty() ? "-" : probeLog.c_str(), (long long)msSince(t0), g_tpPause != nullptr,
+             tuneKey.c_str());
     } else if (autoTune) {
         LOGP("TUNE gate=run no-threadpool-api repack=%d threads=%d", useRepack ? 1 : 0, k0);
     }
@@ -579,22 +718,16 @@ extern "C" JNIEXPORT jlong JNICALL Java_ai_phonon_keyboard_Refiner_nativeCpuMs(J
 }
 
 extern "C" JNIEXPORT jbyteArray JNICALL
-Java_ai_phonon_keyboard_Refiner_nativeRefine(JNIEnv *env, jclass, jlong h, jstring jraw, jstring jmode) {
+Java_ai_phonon_keyboard_Refiner_nativeRefine(JNIEnv *env, jclass, jlong h, jstring jraw, jstring jmode,
+                                             jstring jvocab) {
     auto *r = (Refiner *)h;
-    const char *rawc = env->GetStringUTFChars(jraw, nullptr);
-    const char *modec = env->GetStringUTFChars(jmode, nullptr);
-    std::string raw(rawc), mode(modec);
-    env->ReleaseStringUTFChars(jraw, rawc);
-    env->ReleaseStringUTFChars(jmode, modec);
+    std::string raw = jstr(env, jraw), mode = jstr(env, jmode), vocabLine = jstr(env, jvocab);
 
-    std::string system = std::string(kSystemPrompt) + "\n" + modeLine(mode);
-    std::vector<llama_token> head =
-        tokenize(r->vocab, "<|startoftext|><|im_start|>system\n" + system + "<|im_end|>\n<|im_start|>user\n");
+    std::vector<llama_token> head = tokenize(r->vocab, headText(mode, vocabLine));
     std::vector<llama_token> tail = tokenize(r->vocab, raw + "<|im_end|>\n<|im_start|>assistant\n<think></think>");
     int promptTokens = (int)(head.size() + tail.size());
     int inputTokens = (int)tokenize(r->vocab, raw).size();
     int cap = (int)(1.5 * inputTokens) + 32;
-    llama_memory_t mem = llama_get_memory(r->ctx);
     llama_sampler_reset(r->sampler);
 
     AffinityGuard guard;  // pauses the pools and restores this thread's affinity on return
@@ -604,25 +737,12 @@ Java_ai_phonon_keyboard_Refiner_nativeRefine(JNIEnv *env, jclass, jlong h, jstri
     retiredBefore.swap(r->retired);
     uint64_t tokHash = 1469598103934665603ULL;  // FNV-1a over the generated token ids
     auto t0 = std::chrono::steady_clock::now();
-    bool ok = true;
-    bool headCached = head == r->cachedHead;
     // Deviation from Refiner.swift: LFM is a hybrid (conv + attention) model, and llama.cpp's recurrent memory
     // refuses a partial llama_memory_seq_rm once generation has moved past the last ubatch (it returns false and
     // leaves the cache untouched), so the Swift code's seq_rm silently keeps the previous dictation in context.
-    // Here the state right after the head is snapshotted and restored instead.
-    if (headCached) {
-        llama_memory_clear(mem, true);
-        headCached = llama_state_seq_set_data(r->ctx, r->headState.data(), r->headState.size(), 0) > 0;
-    }
-    if (!headCached) {
-        llama_memory_clear(mem, true);
-        ok = llama_decode(r->ctx, llama_batch_get_one(head.data(), (int32_t)head.size())) == 0;
-        r->cachedHead.clear();
-        if (ok) {
-            r->headState.resize(llama_state_seq_get_size(r->ctx, 0));
-            if (llama_state_seq_get_data(r->ctx, r->headState.data(), r->headState.size(), 0) > 0) r->cachedHead = head;
-        }
-    }
+    // Here the state right after the head is snapshotted and restored instead (one per mode, see Refiner::heads).
+    bool headCached = false;
+    bool ok = loadHead(r, head, headCached);
     if (ok) ok = llama_decode(r->ctx, llama_batch_get_one(tail.data(), (int32_t)tail.size())) == 0;
     long long prefillMs = msSince(t0);
     // a graph has now run with the current pools, so the backend no longer points at pools retired before this call
@@ -633,10 +753,22 @@ Java_ai_phonon_keyboard_Refiner_nativeRefine(JNIEnv *env, jclass, jlong h, jstri
 
     auto t1 = std::chrono::steady_clock::now();
     std::string out;
-    int gen = 0, slowRun = 0;
+    int gen = 0, slowRun = 0, fallbacks = 0;
     bool switched = false;
+    if (r->shortlist) {  // the dictation's own token ids join the shortlist for this dictation (as on the iPhone)
+        std::vector<llama_token> ids = tokenize(r->vocab, raw);
+        llama_phonon_sl_set_extras(r->ctx, ids.data(), (int32_t)ids.size());
+    }
     while (ok && gen < cap) {
-        llama_token tok = llama_sampler_sample(r->sampler, r->ctx, -1);
+        llama_token tok;
+        if (gen < r->slDbg) logTop5(r, mode, gen);
+        if (r->shortlist) {
+            int32_t fb = 0;
+            tok = llama_phonon_sl_sample(r->ctx, kSlThreshold, 0, &fb, nullptr, nullptr);
+            fallbacks += fb;
+        } else {
+            tok = llama_sampler_sample(r->sampler, r->ctx, -1);
+        }
         if (llama_vocab_is_eog(r->vocab, tok)) break;
         out += piece(r->vocab, tok);
         tokHash = (tokHash ^ (uint32_t)tok) * 1099511628211ULL;
@@ -665,17 +797,45 @@ Java_ai_phonon_keyboard_Refiner_nativeRefine(JNIEnv *env, jclass, jlong h, jstri
     bool fired = !ok || text.empty() || (double)wordCount(text) > 1.2 * rawWords + 20;
     if (fired) text = raw;
 
-    char nums[384];
+    char nums[512];
     snprintf(nums, sizeof nums,
              "\"prompt_tokens\":%d,\"prefill_tokens\":%d,\"gen_tokens\":%d,\"prefill_ms\":%lld,\"decode_ms\":%lld,"
-             "\"head_cached\":%s,\"guard\":%s,\"k\":%d,\"kb\":%d,\"switched\":%s,\"cpu_ms\":%lld,\"tok_hash\":\"%016llx\"",
+             "\"head_cached\":%s,\"guard\":%s,\"k\":%d,\"kb\":%d,\"switched\":%s,\"cpu_ms\":%lld,\"tok_hash\":\"%016llx\","
+             "\"heads\":%d,\"head_bytes\":%zu,\"vocab\":%s,\"shortlist\":%s,\"fallbacks\":%d",
              promptTokens, (int)(headCached ? tail.size() : head.size() + tail.size()), gen, prefillMs, decodeMs,
              headCached ? "true" : "false", fired ? "true" : "false", r->pool.k, r->poolBatch.k,
-             switched ? "true" : "false", cpuMs, (unsigned long long)tokHash);
+             switched ? "true" : "false", cpuMs, (unsigned long long)tokHash, (int)r->heads.size(), headBytes(r),
+             vocabLine.empty() ? "false" : "true", r->shortlist ? "true" : "false", fallbacks);
     std::string json = "{\"text\":\"" + jsonEscape(text) + "\",\"raw\":\"" + jsonEscape(raw) + "\",\"mode\":\"" +
                        jsonEscape(mode) + "\"," + nums + "}";
     // bytes, not NewStringUTF: JNI modified UTF-8 mangles 4-byte characters
     jbyteArray arr = env->NewByteArray((jsize)json.size());
     env->SetByteArrayRegion(arr, 0, (jsize)json.size(), (const jbyte *)json.data());
     return arr;
+}
+
+// Prefills and caches the prompt head of `mode` (with `vocab`, usually empty) without generating anything, so the
+// first dictation in that mode starts from the cached head. Called by Refiner.warmUp for every writing mode after
+// the keyboard loads the model. Returns the ms it took (0 when the head was already cached, -1 on failure).
+extern "C" JNIEXPORT jlong JNICALL
+Java_ai_phonon_keyboard_Refiner_nativePrime(JNIEnv *env, jclass, jlong h, jstring jmode, jstring jvocab) {
+    auto *r = (Refiner *)h;
+    std::string mode = jstr(env, jmode), vocabLine = jstr(env, jvocab);
+    std::vector<llama_token> head = tokenize(r->vocab, headText(mode, vocabLine));
+    AffinityGuard guard;
+    guard.pause = {r->pool.tp, r->poolBatch.tp};
+    std::vector<Pool> retiredBefore;
+    retiredBefore.swap(r->retired);
+    auto t0 = std::chrono::steady_clock::now();
+    bool cached = false;
+    bool ok = loadHead(r, head, cached);
+    long long ms = msSince(t0);
+    for (auto &p : retiredBefore) {
+        if (ok && !cached) freePool(p);  // a graph ran with the current pools
+        else r->retired.push_back(p);
+    }
+    llama_memory_clear(llama_get_memory(r->ctx), true);
+    LOGP("PRIME mode=%s tokens=%d cached=%d ok=%d ms=%lld heads=%d head_bytes=%zu", mode.c_str(), (int)head.size(),
+         cached ? 1 : 0, ok ? 1 : 0, ms, (int)r->heads.size(), headBytes(r));
+    return ok ? (cached ? 0 : (jlong)std::max(1LL, ms)) : -1;
 }

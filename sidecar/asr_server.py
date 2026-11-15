@@ -1,4 +1,11 @@
 #!/usr/bin/env python3
+# The engine runs this with `uv run --frozen --script`: these dependencies resolve only from
+# asr_server.py.lock next to this file, every wheel sha256-checked (`uv lock --script` to
+# update; tests/test_sidecar_locks.py checks the lock matches this block and the engine's pin).
+# /// script
+# requires-python = "==3.12.*"
+# dependencies = ["parakeet-mlx==0.5.2", "onnx==1.23.2"]
+# ///
 """JSONL ASR sidecar: load Parakeet MLX, transcribe wav paths.
 
 Segment streaming ({"cmd":"stream_start","id":..,"segments":true}): stream_chunk audio goes
@@ -71,8 +78,8 @@ def read_wav(path: str, sample_rate: int):
 
 def resample_linear(samples, rate: int, sample_rate: int):
     """Linear resample of mono float samples. Dictation records at the model's rate, so this
-    runs for imported audio and for meeting tracks (48 kHz), where exactness matters less than
-    working at all."""
+    runs for imported audio and for meeting tracks recorded before 2026-11-10 (48 kHz; newer ones
+    are 16 kHz and pass through), where exactness matters less than working at all."""
     import numpy as np
 
     if rate == sample_rate or not samples.size:
@@ -145,9 +152,34 @@ def read_span(chunks: list, start_sample: int, end_sample: int):
     return out, rate
 
 
+def words_of(sentence) -> list:
+    """A sentence's words as [{"start","end","text"}]: its tokens grouped at each token that
+    starts with a space (a word start in Parakeet's vocabulary). Empty when it has no tokens."""
+    words = []
+    for token in getattr(sentence, "tokens", None) or []:
+        text = getattr(token, "text", "") or ""
+        start = float(getattr(token, "start", 0.0))
+        end = float(getattr(token, "end", start))
+        if not words or text.startswith(" "):
+            words.append({"start": start, "end": end, "text": text})
+        else:
+            words[-1]["end"] = end
+            words[-1]["text"] += text
+    out = []
+    for word in words:
+        text = word["text"].strip()
+        if text:
+            start = round(word["start"], 3)
+            out.append(
+                {"start": start, "end": max(start, round(word["end"], 3)), "text": text}
+            )
+    return out
+
+
 def sentences_of(result) -> list:
-    """The sentences of an AlignedResult as [{"start","end","text"}] in seconds from the
-    start of the audio it was given; empty sentences are dropped."""
+    """The sentences of an AlignedResult as [{"start","end","text","words"}] in seconds from
+    the start of the audio it was given; empty sentences are dropped. `words` lets the bar take
+    a dictation made during a meeting out of the "me" track."""
     out = []
     for sentence in getattr(result, "sentences", None) or []:
         text = (getattr(sentence, "text", "") or "").strip()
@@ -155,9 +187,11 @@ def sentences_of(result) -> list:
             continue
         start = float(getattr(sentence, "start", 0.0))
         end = float(getattr(sentence, "end", start))
-        out.append(
-            {"start": round(start, 3), "end": round(max(start, end), 3), "text": text}
-        )
+        row = {"start": round(start, 3), "end": round(max(start, end), 3), "text": text}
+        words = words_of(sentence)
+        if words:
+            row["words"] = words
+        out.append(row)
     return out
 
 
@@ -289,22 +323,55 @@ def stream_transcriber(model, req: dict):
     return StreamTranscriber(transcribe_words, **settings)
 
 
-def model_source(model_id: str, revision: str | None, need_folder: bool) -> str:
+def model_source(model_id: str, revision: str | None) -> str:
     """Where the Parakeet weights load from. An existing directory (the engine's PHONON_ASR_MODEL_DIR: a folder in
     the pinned snapshot's layout, config.json + model.safetensors + tokenizer files) is used as it is, revision
-    ignored, for both MLX and pa (pa_client reads <source>/model.safetensors). Otherwise a hub id: parakeet_mlx has
-    no revision argument, so a revision (or pa, which needs the files on disk) resolves the exact snapshot first."""
+    ignored, for both MLX and pa (pa_client reads <source>/model.safetensors). Otherwise a hub id at a revision
+    listed in model_pins.json (never a branch): the snapshot is downloaded and sha256-checked first, and
+    parakeet_mlx, which has no revision argument, loads that folder.
+
+    A pin with "mlx_layout" (the published fine-tuned int8 ONNX model, the one Windows and Linux run) fetches only
+    its listed files plus the MLX repository's config and tokenizer files, both sha256-checked, and loads the
+    folder asr_convert builds from them once, itself checked against the pinned sha256 of the result."""
     if os.path.isdir(model_id):
         return model_id
-    if revision or need_folder:
-        from huggingface_hub import snapshot_download
+    try:
+        import model_pins
+    except ImportError:
+        from sidecar import model_pins
+    from huggingface_hub import snapshot_download
 
-        return snapshot_download(model_id, revision=revision)
-    return model_id
+    entry = model_pins.load_pins().get(model_id) or {}
+    layout = entry.get("mlx_layout")
+    if not layout:
+        return model_pins.verified_snapshot(
+            model_id, revision, lambda: snapshot_download(model_id, revision=revision), label="speech model"
+        )
+    files = sorted(entry["files"])
+    onnx_dir = model_pins.verified_snapshot(
+        model_id,
+        revision,
+        lambda: snapshot_download(model_id, revision=revision, allow_patterns=files),
+        label="speech model",
+    )
+    layout_repo = layout["repo"]
+    layout_revision = model_pins.pinned_revision(layout_repo)
+    layout_dir = model_pins.verified_snapshot(
+        layout_repo,
+        layout_revision,
+        lambda: snapshot_download(layout_repo, revision=layout_revision, allow_patterns=layout["files"]),
+        label="speech model layout",
+        only=layout["files"],
+    )
+    try:
+        from asr_convert import converted_model
+    except ImportError:
+        from sidecar.asr_convert import converted_model
+    return converted_model(model_id, revision, onnx_dir, layout_dir, entry)
 
 
 def main() -> None:
-    model_id = "mlx-community/parakeet-tdt-0.6b-v3"
+    model_id = "Infatoshi/phonon-asr-parakeet-tdt-0.6b-v2-onnx"
     revision = None
     args = sys.argv[1:]
     for i, a in enumerate(args):
@@ -312,6 +379,12 @@ def main() -> None:
             model_id = args[i + 1]
         elif a == "--revision" and i + 1 < len(args):
             revision = args[i + 1]
+    if revision is None and not os.path.isdir(model_id):
+        try:
+            from model_pins import pinned_revision
+        except ImportError:
+            from sidecar.model_pins import pinned_revision
+        revision = pinned_revision(model_id)
 
     emit(
         {
@@ -339,8 +412,8 @@ def main() -> None:
     metal_cfg = metal_asr_config()
     metal = False
     try:
-        source = model_source(model_id, revision, bool(metal_cfg))
-        if revision and not os.path.isdir(model_id):
+        source = model_source(model_id, revision)
+        if not os.path.isdir(model_id):
             # The pinned version is on disk: note it as Phonon's, and drop older versions of
             # this model that Phonon fetched (cache_gc's manifest) from the cache.
             try:
@@ -631,13 +704,12 @@ def main() -> None:
                     audio = decode_pcm16(
                         base64.b64encode(wav.readframes(wav.getnframes())).decode()
                     )
-                # the segment scheme live dictation runs (stream_start "segments"), on the same model
-                # object (Metal when it passed its self-test); parakeet-mlx's own chunked streaming is not
-                # what dictation uses, and v3 spells "fluid" "float" through it
-                demo_stream = stream_transcriber(model, {})
-                for offset in range(0, len(audio), 6_400):
-                    demo_stream.feed(audio[offset : offset + 6_400], work=True)
-                text = (demo_stream.finish(None) or "").strip()
+                with model.transcribe_stream(context_size=(128, 64)) as demo_stream:
+                    for offset in range(0, len(audio), 6_400):
+                        demo_stream.add_audio(
+                            mx.array(audio[offset : offset + 6_400], dtype=mx.bfloat16)
+                        )
+                    text = (getattr(demo_stream.result, "text", "") or "").strip()
                 emit(
                     {
                         "type": "result",

@@ -14,9 +14,11 @@ use std::sync::mpsc::{channel, RecvTimeoutError};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use phonon_hotkey::autostop::{self, Decision};
 use phonon_hotkey::Action;
 
 use crate::fetch;
+use crate::history;
 use crate::manifest;
 use crate::paths;
 use crate::pipeline::Engine;
@@ -109,6 +111,7 @@ fn app() -> Result<()> {
     let (events, inbox) = channel::<Event>();
     let (menu_tx, menu_rx) = channel::<tray::Command>();
     tray::create(menu_tx);
+    refresh_history();
     {
         let events = events.clone();
         std::thread::spawn(move || {
@@ -165,29 +168,100 @@ fn app() -> Result<()> {
     std::fs::write(&wav, crate::STARTUP_WAV).context("write the startup fixture")?;
     let check = crate::startup_check_with_fallback(&mut engine, &wav, false)?;
     eprintln!("phonon: startup check passed: {}", check.polished);
+    crate::settings::record_engine(engine.device());
 
-    let idle = format!("ready. Hold {name} to dictate");
+    let mut idle = format!("ready. Hold {name} to dictate");
     tray::set_status(&idle);
     tray::notify(
         "Phonon is ready",
-        &format!("Hold {name} to dictate, or tap it to start and tap again to stop."),
+        // one line in a GNOME notification (about 45 characters): the longer
+        // "or tap it to start and tap again to stop" was cut off mid-word
+        &format!("Hold {name} to dictate, or tap to toggle."),
         false,
     );
+    crate::update::start(|found| {
+        tray::notify(
+            &format!("Phonon {} is out", found.title),
+            "Download it from the tray menu.",
+            false,
+        );
+        tray::refresh();
+    });
 
     let mut recording: Option<capture::Recording> = None;
+    let mut settings_watch = crate::settings::Watch::of(crate::settings::FILE);
+    let _ = settings_watch.changed_in(&paths::data_root());
+    // the settings window can clear the history; the tray's recent list follows
+    let mut history_watch = crate::settings::Watch::of(history::LOG_FILE);
+    let _ = history_watch.changed_in(&paths::data_root());
+    // The last key, menu or recording activity: a long dictation's recogniser memory is given
+    // back only after `asr::SHRINK_AFTER_IDLE` without any (`Engine::shrink_speech_model`).
+    let mut last_active = std::time::Instant::now();
     loop {
         let event = match inbox.recv_timeout(Duration::from_millis(500)) {
-            Ok(e) => e,
+            Ok(e) => {
+                last_active = std::time::Instant::now();
+                e
+            }
             Err(RecvTimeoutError::Timeout) => {
-                if let Some(r) = &recording {
-                    tray::set_status(&format!("recording {:.1} s", r.seconds()));
+                if recording.is_none() && last_active.elapsed() >= crate::asr::SHRINK_AFTER_IDLE {
+                    engine.shrink_speech_model();
+                }
+                // The settings window writes settings.json; a new key applies here,
+                // between dictations. Mode, history and the clipboard rule are read
+                // at each dictation.
+                if recording.is_none() {
+                    let root = paths::data_root();
+                    let settings_changed = settings_watch.changed_in(&root);
+                    if settings_changed {
+                        if let Some(label) = hook::follow_settings() {
+                            idle = format!("ready. Hold {label} to dictate");
+                            tray::set_status(&idle);
+                        }
+                        tray::set_mode(crate::mode::current());
+                    }
+                    if history_watch.changed_in(&root) || settings_changed {
+                        refresh_history();
+                    }
+                }
+                if let Some(r) = &mut recording {
+                    last_active = std::time::Instant::now();
+                    match r.auto_stop(hook::latched()) {
+                        Decision::KeepRecording => {
+                            tray::set_status(&format!("recording {:.1} s", r.seconds()))
+                        }
+                        // The key is up (it latched), so the next press must start, not
+                        // stop; then the same stop the next tap would make.
+                        Decision::Commit => {
+                            eprintln!(
+                                "phonon: latched dictation silent for {} s after speech; stopping",
+                                autostop::SILENCE_AFTER_SPEECH_SECONDS
+                            );
+                            hook::reset_latch();
+                            finish(&engine, recording.take(), &idle);
+                        }
+                        Decision::Discard => {
+                            eprintln!(
+                                "phonon: latched dictation heard no speech in {} s; discarding",
+                                autostop::NO_SPEECH_SECONDS
+                            );
+                            hook::reset_latch();
+                            if let Some(r) = recording.take() {
+                                r.discard();
+                            }
+                            tray::set_status(&idle);
+                        }
+                    }
                 }
                 continue;
             }
             Err(RecvTimeoutError::Disconnected) => break,
         };
         match event {
-            Event::Menu(tray::Command::Quit) => break,
+            Event::Menu(tray::Command::Quit) => {
+                tray::set_last(None);
+                break;
+            }
             Event::Menu(tray::Command::OpenFolder) => {
                 let _ = std::process::Command::new("xdg-open")
                     .arg(paths::data_root())
@@ -204,6 +278,12 @@ fn app() -> Result<()> {
             Event::Key(Action::Start) if recording.is_none() => recording = begin(),
             Event::Key(Action::Stop) => finish(&engine, recording.take(), &idle),
             Event::Key(_) => {}
+            Event::Menu(tray::Command::ToggleHistory) => toggle_history(),
+            // The recorder is still writing the active recording's file; leave it.
+            Event::Menu(tray::Command::ClearHistory) => {
+                clear_history(recording.as_ref().map(|r| r.path()))
+            }
+            Event::Menu(tray::Command::CopyRecent(text)) => copy_recent(text),
         }
     }
     Ok(())
@@ -257,27 +337,38 @@ fn begin() -> Option<capture::Recording> {
 fn finish(engine: &Engine, recording: Option<capture::Recording>, idle: &str) {
     let Some(recording) = recording else { return };
     let key_up = std::time::Instant::now();
+    let seconds = recording.seconds();
+    // The recorder writes this file as it records, so a long dictation survives
+    // a crash; with local history off it is deleted once the text is in.
+    let wav = recording.path().to_path_buf();
     tray::set_status("transcribing");
-    match recording.finish().and_then(|wav| engine.dictate(&wav)) {
+    let outcome = recording.finish().and_then(|wav| engine.dictate(&wav));
+    match &outcome {
         Ok(result) => {
             eprintln!("phonon: {}", result.summary());
             if result.polished.trim().is_empty() {
                 tray::set_status("nothing was said");
-            } else if session_locked() {
-                eprintln!("phonon: screen locked while recording; text not inserted");
             } else {
-                let text = format!("{} ", result.polished.trim());
-                match inject::insert(&text) {
-                    Ok(path) => eprintln!(
-                        "phonon: {path} {} chars, key-up to insert {} ms",
-                        text.len(),
-                        key_up.elapsed().as_millis()
-                    ),
-                    Err(error) => tray::notify(
-                        "Phonon could not insert the text",
-                        &format!("{error:#}"),
-                        true,
-                    ),
+                // Before the paste, so the tray has it whatever happens next,
+                // including a screen that locked while recording.
+                tray::set_last(Some(result.polished.trim().to_string()));
+                if session_locked() {
+                    eprintln!("phonon: screen locked while recording; text not inserted");
+                } else {
+                    let text = format!("{} ", result.polished.trim());
+                    let after = crate::settings::Settings::load().clipboard_after_paste();
+                    match inject::insert(&text, after) {
+                        Ok(path) => eprintln!(
+                            "phonon: {path} {} chars, key-up to insert {} ms",
+                            text.len(),
+                            key_up.elapsed().as_millis()
+                        ),
+                        Err(error) => {
+                            // the error names the step that failed, never the text
+                            eprintln!("phonon: could not insert the text: {error:#}");
+                            keep_unpasted(result.polished.trim());
+                        }
+                    }
                 }
             }
         }
@@ -287,5 +378,86 @@ fn finish(engine: &Engine, recording: Option<capture::Recording>, idle: &str) {
             true,
         ),
     }
+    if history::enabled() {
+        let (raw, final_text) = match &outcome {
+            Ok(result) => (result.raw.as_str(), result.polished.trim()),
+            Err(_) => ("", ""),
+        };
+        let entry = history::Entry::new(history::now_ms(), seconds, raw, final_text, &wav);
+        if let Err(error) = history::append(&entry) {
+            eprintln!("phonon: could not save the dictation to history: {error:#}");
+        }
+        refresh_history();
+    } else if !history::keep_wav(false, outcome.is_ok(), seconds) {
+        history::remove_if_present(&wav);
+    }
     tray::set_status(idle);
+}
+
+/// Show the history switch and the recent list as they are on disk.
+fn refresh_history() {
+    tray::set_history(history::enabled(), history::recent_now());
+}
+
+fn toggle_history() {
+    let on = !history::enabled();
+    match history::set_enabled_in(&paths::data_root(), on) {
+        Ok(()) => {
+            eprintln!("phonon: local history {}", if on { "on" } else { "off" });
+            refresh_history();
+        }
+        Err(error) => tray::notify(
+            "Phonon could not change Keep history",
+            &format!("{error:#}"),
+            true,
+        ),
+    }
+}
+
+/// No confirmation dialog: a tray menu has nowhere to put one, and the item
+/// says what it does. `active` is a recording in progress, which stays.
+fn clear_history(active: Option<&std::path::Path>) {
+    match history::clear(active) {
+        Ok(removed) => {
+            eprintln!("phonon: history cleared ({removed} recordings removed)");
+            refresh_history();
+            tray::notify(
+                "History cleared",
+                &format!(
+                    "Removed the dictation history and {removed} recording{}.",
+                    if removed == 1 { "" } else { "s" }
+                ),
+                false,
+            );
+        }
+        Err(error) => tray::notify(
+            "Phonon could not clear history",
+            &format!("{error:#}"),
+            true,
+        ),
+    }
+}
+
+/// A dictation that could not be pasted stays on the clipboard and in the
+/// tray's "Copy last dictation", and the notification says where it is.
+fn keep_unpasted(text: &str) {
+    match inject::copy(text) {
+        Ok(()) => tray::notify_private(
+            crate::pipeline::NOT_PASTED_TITLE,
+            crate::pipeline::NOT_PASTED_BODY,
+            false,
+        ),
+        Err(error) => tray::notify(
+            "Phonon could not insert the text",
+            &format!("{error:#}. It is in the tray: Copy last dictation."),
+            true,
+        ),
+    }
+}
+
+fn copy_recent(text: String) {
+    match inject::copy(&text) {
+        Ok(()) => tray::notify("Copied to the clipboard", "Paste it with Ctrl+V.", false),
+        Err(error) => tray::notify("Phonon could not copy that", &format!("{error:#}"), true),
+    }
 }

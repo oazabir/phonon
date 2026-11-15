@@ -53,15 +53,25 @@ impl Default for DictionaryFile {
 
 impl DictionaryFile {
     pub fn load() -> Result<Self> {
-        let path = dictionary_path()?;
+        Self::load_from(&dictionary_path()?)
+    }
+
+    /// `load` from a file of the caller's choosing (Windows and Linux keep
+    /// `dictionary.json` in their own data root); no file is an empty dictionary.
+    pub fn load_from(path: &Path) -> Result<Self> {
         if !path.is_file() {
             return Ok(Self::default());
         }
-        let bytes = fs::read(&path).with_context(|| format!("read {}", path.display()))?;
+        let bytes = fs::read(path).with_context(|| format!("read {}", path.display()))?;
         serde_json::from_slice(&bytes).with_context(|| format!("parse {}", path.display()))
     }
 
     pub fn save(&mut self) -> Result<()> {
+        self.save_to(&dictionary_path()?)
+    }
+
+    /// `save` to a file of the caller's choosing: sorted, stamped, written atomically.
+    pub fn save_to(&mut self, path: &Path) -> Result<()> {
         self.schema_version = DATA_SCHEMA_VERSION;
         self.updated_at_unix_ms = now_unix_ms();
         self.entries.sort_by(|a, b| {
@@ -70,7 +80,7 @@ impl DictionaryFile {
                 .cmp(&b.phrase.to_lowercase())
                 .then_with(|| a.replacement.cmp(&b.replacement))
         });
-        write_json_atomic(&dictionary_path()?, self)
+        write_json_atomic(path, self)
     }
 
     pub fn merge(&mut self, incoming: impl IntoIterator<Item = DictionaryEntry>) -> usize {
@@ -279,6 +289,8 @@ impl DictionaryFile {
 
         let normalized = normalize(transcript);
         let words = normalized.split_whitespace().collect::<Vec<_>>();
+        // The same words as written, for the casing `normalize` drops.
+        let written = written_words(transcript);
         let mut occupied = vec![false; words.len()];
         let mut matches = Vec::new();
         for window_len in (1..=MAX_PHONETIC_WINDOW.min(words.len())).rev() {
@@ -316,6 +328,15 @@ impl DictionaryFile {
                     continue;
                 }
                 if is_ordinary_english(&spoken) {
+                    continue;
+                }
+                // A word the recognizer capitalised inside (`iPhone`, `macOS`)
+                // is a name it spelled on purpose, not a mishearing; the word
+                // list is too old to know it. `iPhone` keys like `Phonon`.
+                if written
+                    .get(start..start + window_len)
+                    .is_some_and(|window| window.iter().any(|word| capitalised_inside(word)))
+                {
                     continue;
                 }
                 // A window longer than the taught form is either the recognizer
@@ -523,6 +544,12 @@ pub struct SettingsFile {
     /// the bar reads it; the engine keeps it on a rewrite.
     #[serde(default = "default_live_text_style")]
     pub live_text_style: String,
+    /// Number pass (`phonon_llm::numpass`): after the refiner, spoken phone numbers, money
+    /// amounts and word dates are written as digits. Off by default until the do-no-harm
+    /// audit passes its frozen bar on the final rule; then the default flips to on.
+    /// Read again when the file changes, so a change applies to the next dictation.
+    #[serde(default)]
+    pub number_pass: bool,
     /// Style preferences the user approved, by app category
     /// (`{"chat": ["lowercase_start"]}`).
     #[serde(default)]
@@ -550,6 +577,7 @@ impl Default for SettingsFile {
             stream_refine: None,
             live_text: default_live_text(),
             live_text_style: default_live_text_style(),
+            number_pass: false,
             style_preferences: BTreeMap::new(),
             extra: BTreeMap::new(),
         }
@@ -938,6 +966,22 @@ pub(crate) fn normalize(value: &str) -> String {
         .join(" ")
 }
 
+/// `normalize`'s words with their case kept, one for one.
+fn written_words(value: &str) -> Vec<String> {
+    value
+        .split(|character: char| !character.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// A lowercase letter followed later by a capital: `iPhone`, `GitHub`.
+fn capitalised_inside(word: &str) -> bool {
+    word.chars()
+        .skip_while(|character| !character.is_lowercase())
+        .any(char::is_uppercase)
+}
+
 fn contains_phrase(text: &str, phrase: &str) -> bool {
     format!(" {text} ").contains(&format!(" {phrase} "))
 }
@@ -958,20 +1002,36 @@ fn plausibly_same_word(left: &str, right: &str) -> bool {
 /// Loaded once; an install missing the file falls back to no phonetic guessing,
 /// which is the safe direction — a missed term repair beats a corrupted word.
 fn english_words() -> &'static std::collections::HashSet<String> {
-    static WORDS: std::sync::OnceLock<std::collections::HashSet<String>> =
-        std::sync::OnceLock::new();
-    WORDS.get_or_init(|| {
+    ENGLISH_WORDS.get_or_init(|| {
         let path = crate::paths::project_root().join("assets/english_words.txt");
         fs::read_to_string(path)
-            .map(|text| {
-                text.lines()
-                    .map(str::trim)
-                    .filter(|line| !line.is_empty())
-                    .map(str::to_string)
-                    .collect()
-            })
+            .map(|text| word_set(&text))
             .unwrap_or_default()
     })
+}
+
+static ENGLISH_WORDS: std::sync::OnceLock<std::collections::HashSet<String>> =
+    std::sync::OnceLock::new();
+
+fn word_set(text: &str) -> std::collections::HashSet<String> {
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Supply the word list (`assets/english_words.txt`'s text) from somewhere other than
+/// the project root: the Windows and Linux app carries it inside its executable. Only
+/// the first supply, before any lookup, counts; false when the list was already set.
+/// The macOS app never calls this and reads the file as before.
+pub fn supply_english_words(text: &str) -> bool {
+    let mut supplied = false;
+    ENGLISH_WORDS.get_or_init(|| {
+        supplied = true;
+        word_set(text)
+    });
+    supplied
 }
 
 /// First names from the system's word lists (`/usr/share/dict/propernames`
@@ -1282,6 +1342,60 @@ mod tests {
         }
     }
 
+    /// The phones' dictionary ports (Android Dictionary.kt, iPhone Dictionary.swift) are checked
+    /// against `dictionary_cases.json`; this keeps its Rust-made fields equal to what this file
+    /// does. PHONON_WRITE_DICTIONARY_CASES=1 rewrites them instead of comparing.
+    #[test]
+    fn dictionary_cases_match() {
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/dictionary_cases.json");
+        let mut cases: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let write = std::env::var("PHONON_WRITE_DICTIONARY_CASES").as_deref() == Ok("1");
+        let dictionary_of = |case: &serde_json::Value| DictionaryFile {
+            entries: serde_json::from_value(case["entries"].clone()).unwrap(),
+            ..Default::default()
+        };
+        let mut checked = 0;
+        for case in cases["envelope"].as_array_mut().unwrap() {
+            let dictionary = dictionary_of(case);
+            let envelope = dictionary.prepare_polish_input(case["transcript"].as_str().unwrap());
+            if write {
+                case["envelope"] = serde_json::Value::String(envelope);
+            } else {
+                assert_eq!(
+                    case["envelope"].as_str(),
+                    Some(envelope.as_str()),
+                    "{}",
+                    case["id"]
+                );
+            }
+            checked += 1;
+        }
+        for case in cases["exact"].as_array_mut().unwrap() {
+            let dictionary = dictionary_of(case);
+            let text = dictionary
+                .apply_exact_replacements(case["text"].as_str().unwrap())
+                .text;
+            if write {
+                case["expected"] = serde_json::Value::String(text);
+            } else {
+                assert_eq!(
+                    case["expected"].as_str(),
+                    Some(text.as_str()),
+                    "{}",
+                    case["id"]
+                );
+            }
+            checked += 1;
+        }
+        assert!(checked >= 20, "only {checked} cases");
+        if write {
+            let text = serde_json::to_string_pretty(&cases).unwrap() + "\n";
+            std::fs::write(&path, text).unwrap();
+        }
+    }
+
     #[test]
     fn exact_replacements_are_case_insensitive_and_word_bounded() {
         let dictionary = DictionaryFile {
@@ -1305,6 +1419,26 @@ mod tests {
             "multi-word term was not reachable: {prepared}"
         );
         assert!(prepared.contains("ask Claude Code to look at it"));
+    }
+
+    #[test]
+    fn phonetic_matching_leaves_a_word_capitalised_inside_alone() {
+        // `iphone` and `Phonon` share the key `phn`, and the 1934 word list has
+        // no `iPhone`: the owner's iPhone became Phonon in 13 dictations.
+        let mut phonon = entry("Phonon", None);
+        phonon.spoken_forms = vec!["phone on".into()];
+        let dictionary = DictionaryFile {
+            entries: vec![phonon],
+            ..Default::default()
+        };
+        let prepared = dictionary.prepare_polish_input("I left my iPhone on the desk");
+        assert!(
+            prepared.contains("I left my iPhone on the desk") && !prepared.contains("=> Phonon"),
+            "iPhone was rewritten: {prepared}"
+        );
+        // The recognizer's lowercase mishearing of the term is still repaired.
+        let prepared = dictionary.prepare_polish_input("open the phonnon settings");
+        assert!(prepared.contains("open the Phonon settings"), "{prepared}");
     }
 
     #[test]
@@ -1499,6 +1633,11 @@ mod tests {
         )
         .unwrap();
         assert!(settings.edit_learning);
+        assert!(!settings.number_pass); // absent: off until the audit passes
+        let on: SettingsFile =
+            serde_json::from_str(r#"{"schema_version":2,"number_pass":true}"#).unwrap();
+        assert!(on.number_pass);
+        assert!(on.extra.is_empty(), "a typed field, not an unknown key");
         assert_eq!(settings.stream_refine, None); // absent: the engine decides by memory
         let json = serde_json::to_string(&settings).unwrap();
         assert!(!json.contains("stream_refine")); // and a rewrite does not pin it

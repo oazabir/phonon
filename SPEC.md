@@ -302,6 +302,33 @@ which carry no buttons. The prompt needs, in order:
 
 ## Meeting notes (macOS)
 
+Rules (bar/Sources/MeetingRules.swift, since 2026-11-11): Settings › Notes › "When a call starts" is settings.json
+`meeting_mode`, three options named for a non-technical reader: "Remember per app" (`rules`, the default since
+2026-11-11), "Ask every time" (`every_call`: Record / Not now on every call, rules ignored), or "Don't detect
+calls" (`off`). Under "Remember per app" a call in an app or site with a rule in `meeting_rules`
+(`{key: "always" | "never"}`) records (with the usual red light) or is ignored without a prompt; one without a rule,
+which is every app on a new install, asks "Record this and future <App> calls automatically?" (Always / Just this
+once / Not now / Never), so the question comes the first time a call is seen in an app with no trip to Settings.
+Always and Never store the rule and show Undo on the same card for 6 s; Undo restores the previous rule, deletes the
+seconds an Always started, and asks again. Rules are listed, changed and removed in Settings › Notes. A key is the
+app's bundle id, lowercased, or for a browser tab the conferencing host it matches (`MeetingDetector.conferenceHosts`:
+meet.google.com, zoom.us for us02web.zoom.us), never a display name. Migration: without `meeting_mode`, the two old
+booleans (after the schema 3 rule below) map to it: detection off is `off`, the default-on prompt is `rules` with
+no rules (every app asks), and auto-start is `rules` with every known app and site set to always (still records
+without a click). A stored `ask` (the default of the 225b30d build, where it meant Record / Not now on every call)
+reads as `rules`: with no rule that still asks, and only rules the user set act alone. An unknown value reads as
+`every_call`. Every save still writes `meeting_capture` (mode not off) and `meeting_auto_start: false`, so a build
+from before `meeting_mode` asks before recording; the 225b30d build reads `rules` the same way and `every_call` as
+unknown, which it treats as its ask-every-call mode.
+Manual start: the note taker records with nothing detected from the Notes page ("Start note taker"), Settings ›
+Notes, the ϕ menu ("Start Note Taker"), and the play button that hovering the idle capsule shows (a global
+mouse-moved watch arms only while the idle capsule is drawn; the panel takes the mouse only while hovered or
+recording). It runs, whatever the mode, until stopped by hand; the red light, menu-bar dot and Stop item show as
+for a call. The meeting questions (`meeting_questions_asked`) are on the first-run sheet; an install from before
+gets them once on the non-activating card above the capsule (12 s after launch, never mid-dictation); Skip or no
+answer within 30 s keeps the current mode ("Remember per app" unless changed). Both offer the three options with
+"Remember per app" first and preselected. A "record everything" mode is not built (see the pull request for what it needs).
+
 Recording (bar/Sources/MeetingRecording.swift, MeetingController.swift): with Settings › Notes on, a detected call
 asks "take notes?" (or starts by itself with auto-start). Detection (`meeting_capture`) is on by default since
 2026-11-09 (owner's decision; settings schema 3); auto-start (`meeting_auto_start`) stays off, so nothing records
@@ -310,10 +337,46 @@ default and cannot be told from a choice: those files read as on once, and the n
 which a `false` is the owner's and stays off. When the migration is what turns detection on (a schema 1 or 2 file
 without `meeting_capture: true`), `meeting_auto_start` is set to false with it, so someone who once enabled
 auto-start and then switched detection off is asked before any recording; they can turn auto-start back on. A file
-that already had detection on keeps its auto-start choice. Meetings/<id>/ holds metadata.json plus 5 s 48 kHz mono
+that already had detection on keeps its auto-start choice. Meetings/<id>/ holds metadata.json plus 5 s 16 kHz mono
 16-bit WAV chunks of two tracks on one host clock: mic/ (the user) and system/ (the call, ScreenCaptureKit). Each
 track's `<track>_start_offset_samples` places its sample 0 on the shared timeline; Notes shifts both so the
 earlier track starts at 0.
+- Rate (since 2026-11-10; `sample_rate` in metadata.json, older meetings are 48 kHz and read as before): 16 kHz is
+  what Parakeet consumes and what the call-echo gate of pull request #51 analyses (16 kHz frames, 220 Hz to 4 kHz,
+  delay to 2 ms), so nothing downstream loses anything. Two tracks are 230.5 MB per hour (720 chunks of 160,044
+  bytes each) plus metadata.json, against 691 MB at 48 kHz (two real meetings measured 690.3 and 690.6 MB per hour by
+  file sizes). The microphone's converter (AVAudioConverter, anti-aliased) goes straight to 16 kHz; ScreenCaptureKit
+  is asked for 16 kHz, and a buffer that says another rate is converted rather than misplaced. The 48 kHz path's
+  resampler was plain decimation (every third sample). On 18 synthetic fixtures (3 texts, 3 voices, clean and with
+  -40 dBFS white noise; 1,428 words) the normalised words were identical in both, and so was the WER: 0.0651 in
+  each (stock parakeet-tdt-0.6b-v2 on MLX). `MeetingFormatLiveCheck` (opt in) records a WAV through this path.
+
+Detection (bar/Sources/MeetingDetection.swift), every 4 s, from CoreAudio's process list (who captures, who
+plays; Phonon left out), the frontmost app and, for a browser that is not private and itself captures, its tab:
+- A capturing process counts as the app it belongs to, compared without case (Wispr Flow 1.6's table): a
+  `.helper` process is its app (Chrome, Edge, Brave, Arc, Slack, Discord), com.apple.WebKit.GPU is Safari,
+  com.apple.avconferenced is FaceTime, Teams 2's module host is Teams, and any us.zoom.* process (CptHost,
+  ZoomPhone, the meeting hosts, ZoomCefHelper) is Zoom. A process with no bundle id (a daemon such as
+  avconferenced) is named by its executable. The verdict names the app itself, and a recording follows any process
+  of it. On the owner's Mac (2026-11-10, each helper's Info.plist) the helpers exist as named: Chrome
+  com.google.Chrome.helper(.renderer), Brave com.brave.Browser.helper, Slack com.tinyspeck.slackmacgap.helper,
+  Discord com.hnc.Discord.helper(.GPU/.Renderer), Zoom us.zoom.CptHost and us.zoom.ZoomCefHelper, WebKit's
+  com.apple.WebKit.GPU, /usr/libexec/avconferenced. Arc, Edge, Teams, Webex and Telegram are not installed there.
+  Which of these processes captures during a call has not been observed on any Mac.
+- A call app (Zoom, Teams, Webex, FaceTime, RingCentral, Around) capturing is a call. A browser in front capturing
+  on a conference page is a call. A chat app (Slack, Discord, WhatsApp, Telegram) is a call only while it is in
+  front, captures, and also plays audio (the far side): a voice message or clip only captures. The same holds for
+  a browser on a chat site's call page (slack.com, discord.com, teams.microsoft.com, teams.live.com): it also has
+  to play; a site only for calls (Meet, Zoom web) does not.
+- `MeetingDetectionHarnessTests` scripts 30 calls (Zoom, Meet in Chrome, Safari and Arc, Zoom web, Teams app and
+  web, FaceTime, Slack huddles in the app and three browsers) and an 8.2-hour day of 134 ordinary uses
+  (dictation in Phonon, Wispr Flow and Apple Dictation, voice messages, clips, Voice Memos, video, ChatGPT voice,
+  voice search, Loom). Logic level, 2026-11-10: 30 of 30 calls asked within 10 s at every poll phase (3 s at
+  most), all recorded to the end, 0 false prompts; before this, 7 of 30 and 18 false prompts (voice messages).
+- Known limits (asserted in `testKnownLimits`): a browser call whose tab leaves the front within 2 s of the mic
+  coming on, with no lobby, is missed at 2 of 4 poll phases (a browser is read only while its tab is in front);
+  and a call app's own microphone test (Zoom's settings) is offered like a call. Which process captures for each
+  app comes from Wispr's table: a live call per app remains the owner's check.
 
 Transcripts (bar/Sources/MeetingTranscript.swift, MeetingTranscriber.swift; engine `meeting.rs`; sidecar
 `transcribe_span`), all on the Mac:
@@ -342,8 +405,8 @@ Transcripts (bar/Sources/MeetingTranscript.swift, MeetingTranscriber.swift; engi
   pressed while a span is in the sidecar waits for that span only (0.67 s at most for the 20-minute two-track
   check meeting on MLX; Metal is faster), while the user is still speaking.
 - The sidecar reads only the chunks a span needs (a 2-hour meeting is never in memory), fills a missing stretch
-  with silence, resamples 48 kHz to 16 kHz with the same linear resampler as imported dictation audio
-  (`resample_linear`), and skips the model when no 20 ms frame rises above -50 dBFS RMS (`quiet`: no sentences).
+  with silence, resamples a 48 kHz meeting (before 2026-11-10) to 16 kHz with the same linear resampler as imported
+  dictation audio (`resample_linear`; a 16 kHz one goes in as recorded), and skips the model when no 20 ms frame rises above -50 dBFS RMS (`quiet`: no sentences).
 - Progress: after every span, transcript.partial.json (per track: the track sample transcribed up to, done, and
   the kept sentences in track seconds; `error` after a failure). A quit or crash resumes from it at the next
   launch; a quit while recording leaves an empty one so that meeting is transcribed at the next launch. A failed
@@ -351,8 +414,19 @@ Transcripts (bar/Sources/MeetingTranscript.swift, MeetingTranscriber.swift; engi
 - Output: transcript.json `{"schema_version":1,"model","created_at","turns":[{"start_seconds","end_seconds",
   "speaker":"me"|"call","text"}]}`. Sentences of both tracks go onto the shared timeline by their offsets, in time
   order; consecutive sentences of one speaker make one turn. Raw Parakeet text (the dictionary's in-decode boosting
-  applies on Metal), no correction model (the cleaned copy is a separate file, below). Everyone on the call is "call": no diarization yet. Words the user
-  dictated to Phonon during the call are not taken out yet, and on speakers the call can leak into "me".
+  applies on Metal), no correction model (the cleaned copy is a separate file, below). Everyone on the call is "call": no diarization yet. On speakers
+  the call can leak into "me".
+- Dictations during the call (GOAL N9) are left out of "me": the bar records each dictation's capture, from the mic
+  starting to the capture ending (committed, discarded or cut by the meeting's stop), as host times in
+  metadata.json `dictations: [{"start_host_ns","end_host_ns"}]` (times only). The sidecar sends each sentence's
+  words with their times (`words: [{"start","end","text"}]`, tokens grouped at word starts), and the transcriber
+  drops a mic word whose middle falls within a dictation widened by 0.1 s each side (a sentence without word times
+  goes by its middle); the rest of a sentence stays. Host times map to the mic track through the last anchor before
+  them (a chunk's first sample or a clock re-anchor, including one inside a chunk). The call track is never
+  filtered. Logic check: a 5-minute call with 20 dictations of 3 s, a word every 0.5 s right up to each edge,
+  sentences across the edges: 20 of 20 left out and none of the user's own words, with exact word times and with
+  times off by up to 80 ms. A 0.25 s margin lost the user's first word after each key release (20); judging by word
+  start instead of middle lost 12 to 20 of them at every margin tried.
 - Notes: under the player, the transcript as a list (time, You / Call, text), each turn's text selectable, its
   time a button that seeks the player there; the header's copy button copies the whole transcript as
   "m:ss You: text" paragraphs. While it runs, "Transcribing… N%" (by track samples done) or "waiting for the speech
@@ -365,12 +439,17 @@ Transcripts (bar/Sources/MeetingTranscript.swift, MeetingTranscriber.swift; engi
 Cleanup (bar/Sources/MeetingCleanup.swift, MeetingCleaner.swift, MeetingCleanupRuntime.swift; engine `meeting.rs`
 `QuietWatch`), all on the Mac:
 
-- What: the meetings_v2 MB s1 adapter (GGUF LoRA, q8_0, 26,231,840 bytes, sha256 eb04d7f0cd25…) on the shipped
+- What: the meetings_v2 MB s1 adapter (GGUF LoRA, q8_0, 26,231,616 bytes, sha256 3401c8b51232…, published in
+  Infatoshi/phonon-refiner-1.7b at commit 33da4bc; same tensors as the training export) on the shipped
   correction model (Q4_K_S-e4, sha256 0439996bda58…, the pinned refiner revision) removes fillers, stutters and
   false starts and fixes misrecognitions, keeping every speaker line in order. Blind judging preferred it to the
   uncorrected path 66-68% of the time (DEVLOG 2026-11-10 1:15 am). Its TL;DR line failed the attribution bar, so
   it is always dropped and never shown.
-- When: after transcript.json is written, in the background; Notes has a Clean up button for a transcript without
+- When: after transcript.json is written, in the background, with no click (MeetingPipeline.swift joins the two
+  queues). The transcriber hands the meeting to the cleaner (which writes its own progress file) before it drops
+  transcript.partial.json, so a quit between the two is handed off at the next launch: a partial file beside a
+  finished transcript.json means exactly that. Notes shows the raw transcript as soon as it is written, with
+  "Cleaning up… N%" above it. Notes has a Clean up button for a transcript without
   a cleanup (one from before cleanup existed, or one whose last try stopped). Only when the adapter is installed or
   downloadable; until it is published, only a verified copy under models/meeting-cleanup/ enables it. One meeting
   at a time.
@@ -380,14 +459,21 @@ Cleanup (bar/Sources/MeetingCleanup.swift, MeetingCleaner.swift, MeetingCleanupR
   it over 220. Training dropped a run that could not reach 120 words; the app keeps it as a short chunk, so no line
   is left out. The prompt is the training one: the meeting system prompt plus the mode line, the chunk as
   "Speaker N: words" lines, greedy, at most 2.8 x words + 96 tokens.
-- Checks on every answer (reference: meetings_v1 obj_meet.py; Swift and Python agree on all 380 MB s1/s2 answers
-  to the 190 public eval2 chunks): TL;DR lines removed; every other line "Speaker N: words"; the labels in the input
-  order, a line dropped only when it held nothing but fillers (a kept label with nothing after it counts as
-  dropped); content-word recall against the raw chunk at least 0.85; a line of 12+ content words keeps at least
-  half of them; at most 10 new words per 100; at most 2.2x the input's words. Thresholds from the data: on eval2
-  the lowest recall of a structurally valid answer was 0.867 (s1) / 0.844 (s2), all from removed false starts,
-  the lowest long-line recall 0.58, the most new words 5.7 per 100. A chunk that fails keeps its raw lines: 6/190
-  (s1) and 8/190 (s2), mostly a short line with one content word dropped ("Okay, great.").
+- Checks on every answer (reference: tests/meeting_cleanup_check.py, meetings_v1 obj_meet.py thresholds; Swift and
+  Python agree on all 380 MB s1/s2 answers to the 190 public eval2 chunks): TL;DR lines removed; every other line
+  "Speaker N: words"; the labels in the input order, a line dropped only when it held nothing but fillers (a kept
+  label with nothing after it counts as dropped); content-word recall against the raw chunk at least 0.85; a line
+  of 12+ content words keeps at least half of them; at most 10 new words per 100; at most 2.2x the input's words.
+  Answer lines are matched to input lines by dynamic programming: in order, same label, every input line left out
+  filler-only, a non-empty filler-only answer line never standing for a line with content, and of those the
+  matching that shares the most words. (Until 2026-11-10 a greedy walk matched each answer line to the first input
+  line of its label, so a kept line could land on an earlier filler line of the same speaker and a correct answer
+  was rejected: 3 of the 6 (s1) and 4 of the 8 (s2) fallbacks.) Thresholds from the data: on eval2 the lowest
+  recall of a structurally valid answer was 0.867 (s1) / 0.844 (s2), all from removed false starts, the lowest
+  long-line recall 0.58, the most new words 5.7 per 100. A rejected answer is asked again as two chunks, the lines
+  cut at the boundary nearest half the words, each checked the same way; a half that still fails keeps its raw
+  lines (`raw` and `retried` in the progress file), and a chunk with any raw line counts as kept raw. First pass
+  only, on eval2: 3/190 (s1) and 4/190 (s2) kept raw; the second pass has not been scored yet.
 - Output: transcript.cleaned.json `{"schema_version":1,"source":{"turns","sha256"},"runtime","adapter_sha256",
   "created_at","chunks","raw_chunks","turns":[{"text"|null,"source":"cleaned"|"raw"|"mixed"|"dropped"}]}`, one
   entry per raw turn by index; a long turn's parts are joined. transcript.json is never rewritten. `source` is a
@@ -414,8 +500,8 @@ Cleanup (bar/Sources/MeetingCleanup.swift, MeetingCleaner.swift, MeetingCleanupR
   downloads/<name>.part, resumed with HTTP Range after an interruption or a quit, moved into place only once the
   hash matches, archives unpacked into a staging folder renamed at the end. The runtime: the GitHub release asset
   llama-b12132-bin-macos-arm64.tar.gz (16,671,755 bytes, sha256 0f7b107b860d…) into runtime/llama-b12132-macos-arm64.
-  The adapter: `phonon-meeting-lora-q8_0.gguf` in Infatoshi/phonon-refiner-1.7b once uploaded (RELEASE: set its URL
-  at that commit in `MeetingCleanupManifest`) into models/meeting-cleanup. The base model is the one dictation
+  The adapter: `phonon-meeting-lora-q8_0.gguf` from Infatoshi/phonon-refiner-1.7b, pinned to commit 33da4bc in
+  `MeetingCleanupManifest`, into models/meeting-cleanup. The base model is the one dictation
   already uses (models/refiner's target, else the pinned Hugging Face snapshot), verified by hash; with any other,
   no cleanup.
 - Notes: the cleaned text by default with a Cleaned / Raw switch (filler-only turns left out of Cleaned), "Cleaned
@@ -783,6 +869,41 @@ polish would resolve); Windows/Linux run it in `correct_at` (always minimal ther
 (port in `ios/App/Opener.swift`, checked against the same `opener_cases.json`); Android does not have it yet.
 Measured offline on those 608 dictations: WER against the owner's references 9.74% -> about 8.6%, more than a full
 retrain gained.
+
+Number pass (shared output stage, `phonon_llm::numpass::apply(input, output)`, last, on the final text after the line
+breaks; settings.json `number_pass`, default OFF; Windows/Linux: `number_pass.txt` in the data folder, "on" turns it
+on. v4.3.2 is the final revision of this after-model pass. default OFF; turning it on by default is the owner's
+decision, after it has run switched on on the owner's own machine with its changes logged. Further number work goes
+to a pre-pass on the model input and to training rows): deterministic, driven by what was said. It converts spoken number WORDS the correction model left as words,
+and never rewrites, regroups or strips anything already written in digits or symbols (a leading "+", grouped digits,
+a "$" amount, a formatted date, a version, a time). Invariant, enforced per replacement and on the whole result (the
+model's text comes back unchanged on any failure): INV-1, the output's digits in order are a subsequence of the digits
+after; INV-2, no `+ $ € £ % : . / ( )` beside a digit is lost; INV-3, existing digits are regrouped only when the
+spoken words give exactly the same digits, and never a run with a leading "+"; INV-4, a transcript with no spoken
+number word leaves the output unchanged; INV-5, whitespace outside a replaced span is byte-identical (the output is
+split on any whitespace and every run kept; a value never spans a line break, so a number ending a list item or a
+paragraph is replaced whole); INV-6, no word outside the number vocabulary is removed and no number word vanishes
+without becoming digits ("$2,500 a night" keeps "a"; "a" goes only before a scale word, "a thousand"; "and" only
+inside a spoken amount, after a scale word, "two hundred and five", or before number words that reach "cents" or
+"point", "twelve dollars and fifty cents", so "$88.18 and two heads" keeps "and two"; a value stops at a sentence end,
+so "...dollars. One step closer" keeps "One"). So a wrong or missing digit the model wrote stays: that is the model's
+training to fix. Conversions: a digit-by-digit run in the transcript (zero/oh/one..nine or digits, "double"/"triple"
+before a digit word, hesitations like "um" inside it; at least 4 digit words and 7 digits; not starting with "oh";
+stopping at a complete length, 7, 10 or 11 starting with 1, when the next digit word starts other words: "... four
+two one more time") becomes `AAA-BBB-CCCC`, `1-AAA-BBB-CCCC` or `BBB-CCCC`; a spoken amount ("forty five dollars",
+"euros", "and N cents", "two point five million dollars") becomes `$45`, `$1,200`, `$12.50`, `$2.5 million` or `€N`.
+Spoken ordinal dates ("the sixteenth of January"), "bucks" and "pounds" are left as the model wrote them (style
+rewrites reviewers did not prefer). A hyphenated number word ("forty-five") belongs to the value. Phone and money
+replace the output span after the two transcript words before the value (they must occur exactly once in the output),
+else before the two words after it; no unique anchor, no change. A literal port of the research numpass v4.3.2, the
+final revision of this after-model pass (`fixtures/numpass_cases.json`: its outputs on 1,693 public T14/T14b pairs,
+523 public guard rows, 500 derived pairs and its 78 test cases). Worst-mode correct with the shipped model (a
+regression check: these sets were read while the rule was written): T14 0.823 -> 0.870, T14b 0.807 -> 0.837; most
+remaining failures are digits the model wrote wrong, which the invariant leaves alone, and the dates and slang
+currency it no longer rewrites. On public T13/T15/T16 outputs it changes nothing. Do-no-harm audit (protocol frozen
+before the rule existed): 2,076 changed rows over the public, development and laid-out sets, all number-bearing; two
+blind reviewers rated 0 of them worse (bar 2% per reviewer); no ordinary row changed; a 520-item held-out synthetic set
+was unchanged; INV-1..6 had 0 violations. Live text drafts get it too. iPhone and Android do not have it yet.
 
 Your own model endpoint (issue #24; settings.json `byok_enabled`, `byok_base_url`, `byok_model`; the API key in the
 login Keychain, service `com.infatoshi.phonon.byok`): off by default, no default endpoint, no Phonon-hosted service.
