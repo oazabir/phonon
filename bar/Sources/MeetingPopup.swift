@@ -259,6 +259,10 @@ final class MeetingPopupModel: ObservableObject {
     var onUndo: () -> Void = {}
     /// The questions card: a mode, or nil for Skip.
     var onAnswer: (MeetingMode?) -> Void = { _ in }
+    /// The language chip on the question cards: the remembered language, and a pick.
+    @Published var language = MeetingLanguages.defaultCode
+    var physicalMemory = ProcessInfo.processInfo.physicalMemory
+    var onLanguage: (String) -> Void = { _ in }
 }
 
 struct MeetingPopupView: View {
@@ -284,6 +288,19 @@ struct MeetingPopupView: View {
             .overlay(
                 RoundedRectangle(cornerRadius: 16, style: .continuous)
                     .strokeBorder(MeetingPopupStyle.border, lineWidth: 1))
+    }
+
+    /// The language chip on a question card. A plain menu, not the searchable list: this panel
+    /// never takes the keyboard, so a search field could not be typed in.
+    private var languageChip: some View {
+        MeetingLanguagePicker(
+            selection: Binding(
+                get: { model.language },
+                set: { code in
+                    model.language = code
+                    model.onLanguage(code)
+                }),
+            physicalMemory: model.physicalMemory, style: .menu, look: .panel)
     }
 
     private func appIcon(_ icon: NSImage) -> some View {
@@ -322,6 +339,8 @@ struct MeetingPopupView: View {
                             .buttonStyle(MeetingGhostButtonStyle())
                         Button("Never") { model.onChoose(.never) }
                             .buttonStyle(MeetingGhostButtonStyle())
+                        Spacer(minLength: 4)
+                        languageChip
                     }
                 }
                 .padding(EdgeInsets(top: 10, leading: 10, bottom: 8, trailing: 8)))
@@ -368,6 +387,7 @@ struct MeetingPopupView: View {
                     .aspectRatio(contentMode: .fit)
                     .frame(width: 28, height: 28)
                     .accessibilityLabel("Meeting app")
+                languageChip
                 Button("Not now", action: model.onNotNow)
                     .buttonStyle(MeetingGhostButtonStyle())
                 Button(action: model.onRecord) {
@@ -447,7 +467,7 @@ private struct MeetingRecordButtonStyle: ButtonStyle {
 /// "Not now" leaves the user's app in front with its focus. The transparent
 /// margin is room for the card's shadow and slide.
 final class MeetingPopupPanel: NSPanel {
-    static let size = NSSize(width: 320, height: 96)
+    static let size = NSSize(width: 420, height: 96)
     /// The per-app question, Undo and the meeting questions: two rows, four buttons.
     static let wideSize = NSSize(width: 480, height: 140)
 
@@ -502,6 +522,8 @@ final class MeetingPopupController {
 
     private var panel: MeetingPopupPanel?
     let model = MeetingPopupModel()
+    /// Tests: no panel is ever put on screen.
+    var headless = false
     private var expiry: DispatchWorkItem?
     private var generation = 0
 
@@ -569,6 +591,7 @@ final class MeetingPopupController {
 
     private func show(for seconds: TimeInterval, onExpire: @escaping () -> Void) {
         generation += 1
+        guard !headless else { return }
         let panel = self.panel ?? makePanel()
         self.panel = panel
         let size = MeetingPopupPanel.size(wide: model.content.wide)
@@ -665,19 +688,28 @@ struct PillPanelContent: View {
     @ObservedObject var state: PillState
     var onStop: () -> Void = {}
     var onStart: () -> Void = {}
+    var onLanguage: (String) -> Void = { _ in }
 
     var body: some View {
-        PillView(state: state, onStop: onStop, onStart: onStart)
+        PillView(state: state, onStop: onStop, onStart: onStart, onLanguage: onLanguage)
             .padding(PillPanelLayout.insets)
     }
 }
 
 enum PillPanelLayout {
     static let capsule = NSSize(width: 80, height: 16)
-    static let insets = EdgeInsets(top: 12, leading: 8, bottom: 12, trailing: 8)
+    /// Room each side of the capsule for the start button's language chip. Clicks pass through
+    /// it, and the pointer only counts as over the capsule here while the start button shows.
+    static let wing: CGFloat = 100
+    static let insets = EdgeInsets(top: 12, leading: 8 + wing, bottom: 12, trailing: 8 + wing)
     static let size = NSSize(
         width: capsule.width + insets.leading + insets.trailing,
         height: capsule.height + insets.top + insets.bottom)
+
+    /// The part of the panel frame around the capsule itself, without the wings.
+    static func core(of frame: NSRect) -> NSRect {
+        frame.insetBy(dx: wing, dy: 0)
+    }
 
     /// The panel frame that keeps the capsule at its resting spot.
     static func frame(screen: NSRect) -> NSRect {
@@ -741,14 +773,19 @@ final class CapsuleHoverWatch {
 final class PillHostingView<Content: View>: NSHostingView<Content> {
     var onHover: (Bool) -> Void = { _ in }
     private var area: NSTrackingArea?
+    /// The wings count as the capsule only while the start button (and its chip) shows.
+    var includesWings = false {
+        didSet { if includesWings != oldValue { updateTrackingAreas() } }
+    }
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
         if let area { removeTrackingArea(area) }
+        let rect = includesWings ? bounds : bounds.insetBy(dx: PillPanelLayout.wing, dy: 0)
         let area = NSTrackingArea(
-            rect: .zero, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            rect: rect, options: [.mouseEnteredAndExited, .activeAlways],
             owner: self, userInfo: nil)
         addTrackingArea(area)
         self.area = area

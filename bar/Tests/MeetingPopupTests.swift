@@ -206,7 +206,7 @@ final class MeetingPopupTests: XCTestCase {
 
     /// The popup and capsule as on screen: both panels share the bottom edge.
     private func desk(
-        pill: PillState, popup: MeetingPopupModel?, at seconds: TimeInterval, width: CGFloat = 360,
+        pill: PillState, popup: MeetingPopupModel?, at seconds: TimeInterval, width: CGFloat = 440,
         height: CGFloat = 140
     ) -> some View {
         ZStack(alignment: .bottom) {
@@ -253,13 +253,81 @@ final class MeetingPopupTests: XCTestCase {
         pill.apply(flow)
         XCTAssertTrue(pill.startButtonShown)
         XCTAssertTrue(pill.offersStartButton)
-        try write(desk(pill: pill, popup: nil, at: 0), name: "capsule_idle_hover_start", size: CGSize(width: 360, height: 140))
+        try write(desk(pill: pill, popup: nil, at: 0), name: "capsule_idle_hover_start", size: CGSize(width: 440, height: 140))
         // Hidden between dictations: nothing to hover, no start button.
         pill.showWhenIdle = false
         XCTAssertFalse(pill.offersStartButton)
         pill.showWhenIdle = true
         pill.mode = .listening
         XCTAssertFalse(pill.offersStartButton, "never while dictating")
+    }
+
+    /// The language chip is a control on the cards, not a state: the same questions, answers
+    /// and recordings walk the same path whatever language is picked in between.
+    func testPopupStateMachineIsUnchangedByTheLanguageChip() {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(
+            "phonon-chip-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = NativeAppStore(supportDirectory: directory)
+        let controller = MeetingController(store: store)
+        controller.popup.headless = true
+        controller.physicalMemory = 16 * 1024 * 1024 * 1024
+        var starts = 0
+        controller.startHook = { _, _ in starts += 1 }
+
+        controller.ask(meeting: "Zoom", bundleID: "us.zoom.xos", remember: false)
+        XCTAssertEqual(controller.flow.popup, .asking(app: "Zoom", bundleID: "us.zoom.xos"))
+        controller.popup.model.onLanguage("bn")
+        XCTAssertEqual(controller.flow.popup, .asking(app: "Zoom", bundleID: "us.zoom.xos"), "a pick leaves the card up")
+        XCTAssertEqual(starts, 0, "and starts nothing")
+        XCTAssertEqual(store.settings.meetingLanguage, "bn")
+        XCTAssertEqual(controller.popup.model.language, "bn")
+        controller.notNow()
+        XCTAssertEqual(controller.flow.popup, .hidden)
+
+        controller.ask(meeting: "Zoom", bundleID: "us.zoom.xos", remember: true)
+        XCTAssertEqual(controller.popup.model.language, "bn", "the next card shows the remembered one")
+        controller.popup.model.onLanguage("es")
+        XCTAssertEqual(controller.flow.popup, .askingRule(app: "Zoom", bundleID: "us.zoom.xos"))
+        controller.choose(.once)
+        XCTAssertEqual(starts, 1)
+        XCTAssertTrue(store.settings.meetingRules.rules.isEmpty, "Just this once stores no rule")
+        XCTAssertEqual(store.settings.meetingLanguage, "es")
+
+        // the capsule's chip does not touch the flow either
+        let before = controller.flow
+        controller.hover(true)
+        controller.setLanguage("fr")
+        controller.hover(false)
+        XCTAssertEqual(controller.flow, before)
+    }
+
+    func testLanguageChipRenders() throws {
+        let size = CGSize(width: 520, height: 180)
+        let ask = MeetingPopupModel()
+        ask.content = .ask(MeetingAppIcon.image(app: "Zoom", bundleID: "us.zoom.xos"))
+        ask.language = "bn"
+        ask.visible = true
+        let pill = PillState()
+        pill.mode = .idle
+        try write(desk(pill: pill, popup: ask, at: 0, width: 520, height: 180), name: "popup_record_with_language", size: size)
+
+        let rule = MeetingPopupModel()
+        rule.content = .askRule(MeetingAppIcon.image(app: "Zoom", bundleID: "us.zoom.xos"), "Zoom")
+        rule.language = "auto"
+        rule.visible = true
+        try write(desk(pill: pill, popup: rule, at: 0, width: 520, height: 180), name: "popup_rule_with_language", size: size)
+
+        let hover = PillState()
+        hover.mode = .idle
+        hover.meetingLanguage = "bn"
+        var flow = MeetingFlow()
+        flow.hover(true)
+        hover.apply(flow)
+        try write(desk(pill: hover, popup: nil, at: 0, width: 520, height: 180), name: "capsule_hover_start_with_language", size: size)
+
+        let picker = MeetingLanguagePicker(selection: .constant("hi"), physicalMemory: 16 * 1024 * 1024 * 1024)
+        try write(picker.padding(20), name: "language_chip", size: CGSize(width: 200, height: 70))
     }
 
     func testPopupRendersForThreeApps() throws {
@@ -276,7 +344,7 @@ final class MeetingPopupTests: XCTestCase {
             model.visible = true
             let pill = PillState()
             pill.mode = .idle
-            try write(desk(pill: pill, popup: model, at: 0), name: name, size: CGSize(width: 360, height: 140))
+            try write(desk(pill: pill, popup: model, at: 0), name: name, size: CGSize(width: 440, height: 140))
         }
         // Mid-slide: hidden state is 8 pt lower and transparent.
         let hidden = MeetingPopupModel()
@@ -284,7 +352,7 @@ final class MeetingPopupTests: XCTestCase {
         hidden.visible = false
         let pill = PillState()
         pill.mode = .idle
-        try write(desk(pill: pill, popup: hidden, at: 0), name: "popup_before_slide_in", size: CGSize(width: 360, height: 140))
+        try write(desk(pill: pill, popup: hidden, at: 0), name: "popup_before_slide_in", size: CGSize(width: 440, height: 140))
     }
 
     func testRecordingCapsuleRenders() throws {
@@ -304,12 +372,12 @@ final class MeetingPopupTests: XCTestCase {
             flow.started(app: "Zoom")
             flow.hover(hover)
             pill.apply(flow)
-            try write(desk(pill: pill, popup: nil, at: at), name: name, size: CGSize(width: 360, height: 140))
+            try write(desk(pill: pill, popup: nil, at: at), name: name, size: CGSize(width: 440, height: 140))
         }
         // Not recording: today's idle capsule, unchanged.
         let idle = PillState()
         idle.mode = .idle
-        try write(desk(pill: idle, popup: nil, at: 0), name: "capsule_idle_not_recording", size: CGSize(width: 360, height: 140))
+        try write(desk(pill: idle, popup: nil, at: 0), name: "capsule_idle_not_recording", size: CGSize(width: 440, height: 140))
     }
 
     func testSavedConfirmationRenders() throws {
@@ -318,7 +386,7 @@ final class MeetingPopupTests: XCTestCase {
         model.visible = true
         let pill = PillState()
         pill.mode = .idle
-        try write(desk(pill: pill, popup: model, at: 0), name: "saved_to_notes", size: CGSize(width: 360, height: 140))
+        try write(desk(pill: pill, popup: model, at: 0), name: "saved_to_notes", size: CGSize(width: 440, height: 140))
     }
 }
 

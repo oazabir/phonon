@@ -20,7 +20,11 @@ final class MeetingController {
     /// The process whose microphone use defines the call being recorded.
     private var recordingBundleID: String?
     /// The logo-only popup just above the capsule, and "Saved to Notes".
-    private let popup = MeetingPopupController()
+    let popup = MeetingPopupController()
+    /// This Mac's memory, which decides whether a Gemma language can be picked (tests set it).
+    var physicalMemory = ProcessInfo.processInfo.physicalMemory
+    /// Tests: stands in for the real recording, so no audio is touched.
+    var startHook: ((_ meeting: String, _ bundleID: String?) -> Void)?
     private var checking = false
     /// What the popup and the capsule show (MeetingPopup.swift).
     private(set) var flow = MeetingFlow() {
@@ -129,7 +133,7 @@ final class MeetingController {
         }
     }
 
-    private func handle(_ verdict: MeetingDetector.Verdict, evidence: MeetingDetector.Evidence) {
+    func handle(_ verdict: MeetingDetector.Verdict, evidence: MeetingDetector.Evidence) {
         let now = Self.now()
         // A call asked about stays asked about until its app lets go of the mic for good.
         prompts.observe(holders: evidence.microphoneHolders, now: now)
@@ -170,11 +174,12 @@ final class MeetingController {
 
     /// The question above the capsule: the per-app question under "Remember per app" (the
     /// default), or Record / Not now under "Ask every time".
-    private func ask(meeting: String, bundleID: String, remember: Bool) {
+    func ask(meeting: String, bundleID: String, remember: Bool) {
         // The one-time questions give way to a real call.
         if flow.answeredQuestions() { popup.dismiss() }
         flow.ask(app: meeting, bundleID: bundleID, remember: remember)
         let icon = MeetingAppIcon.image(app: meeting, bundleID: bundleID)
+        showLanguageOnCards()
         if remember {
             popup.askRule(
                 icon: icon, name: MeetingRules.displayName(app: meeting, bundleID: bundleID),
@@ -187,6 +192,50 @@ final class MeetingController {
                 onRecord: { [weak self] in self?.record() },
                 onExpire: { [weak self] in self?.flow.expire() })
         }
+    }
+
+    // MARK: Language
+
+    /// The cards' chip shows the remembered language and picks a new one for the next recording.
+    private func showLanguageOnCards() {
+        popup.model.language = store.settings.meetingLanguage
+        popup.model.physicalMemory = physicalMemory
+        popup.model.onLanguage = { [weak self] code in self?.setLanguage(code) }
+    }
+
+    /// Whether `code` can be used for a meeting on this Mac: in the list, and (for a Gemma
+    /// language) enough memory.
+    func canUseLanguage(_ code: String) -> Bool {
+        guard let language = MeetingLanguages.language(code) else { return false }
+        return MeetingLanguages.isAvailable(language, physicalMemory: physicalMemory)
+    }
+
+    /// Remember `code` as the meeting language (every start point, the rule path included,
+    /// uses the remembered one). A code that is not in the list, or that this Mac cannot do,
+    /// is ignored.
+    @discardableResult
+    func setLanguage(_ code: String) -> Bool {
+        guard canUseLanguage(code) else { return false }
+        if store.settings.meetingLanguage != code { store.setMeetingLanguage(code) }
+        popup.model.language = code
+        return true
+    }
+
+    /// The metadata a new recording starts with: the remembered language at this moment.
+    func makeMetadata(id: String, bundleID: String?, appName: String, micDevice: String?)
+        -> MeetingMetadata
+    {
+        var metadata = MeetingMetadata(
+            id: id,
+            startedAt: ISO8601DateFormatter().string(from: Date()),
+            startedHostNs: DispatchTime.now().uptimeNanoseconds,
+            appBundleID: bundleID,
+            appName: appName,
+            windowTitle: nil,
+            conferenceURL: nil,
+            micDevice: micDevice)
+        metadata.language = store.settings.meetingLanguage
+        return metadata
     }
 
     /// "Not now": not again for this app for a while (MeetingPromptPolicy).
@@ -228,6 +277,7 @@ final class MeetingController {
         store.undoMeetingRule(undone.change)
         // Not recorded again on its own in this call unless the question is answered again.
         holdOff(meeting: undone.app, bundleID: undone.bundleID)
+        showLanguageOnCards()
         if undone.recorded, recorder != nil, !recordingManual {
             stop(reason: "undone", discard: true)
             // `stop` hid the popup; the question comes back for the same call.
@@ -268,13 +318,14 @@ final class MeetingController {
     /// Start the note taker with nothing detected (the capsule's start button, the Notes
     /// page, the ϕ menu). It records the mic and this Mac's audio until stopped by hand,
     /// whatever the detection setting.
-    func startManually() {
+    func startManually(language: String? = nil) {
         // A meeting paused off the mic ends here; the start by hand is its own.
         if recordingPaused { stop(reason: "call_ended") }
         guard recorder == nil else { return }
         if case .asking = flow.popup { popup.dismiss() }
         if case .askingRule = flow.popup { popup.dismiss() }
         if flow.answeredQuestions() { popup.dismiss() }
+        if let language { setLanguage(language) }
         start(meeting: Self.manualName, bundleID: nil)
     }
 
@@ -290,9 +341,10 @@ final class MeetingController {
     }
 
     /// "Record" on the popup.
-    func record() {
+    func record(language: String? = nil) {
         guard let call = flow.record() else { return }
         popup.dismiss()
+        if let language { setLanguage(language) }
         start(meeting: call.app, bundleID: call.bundleID)
     }
 
@@ -321,6 +373,10 @@ final class MeetingController {
     /// it runs until stopped (no call to end it).
     private func start(meeting: String, bundleID: String?) {
         guard recorder == nil, bundleID == nil || store.settings.meetingCapture else { return }
+        if let startHook {
+            startHook(meeting, bundleID)
+            return
+        }
         let app = bundleID.flatMap {
             NSRunningApplication.runningApplications(withBundleIdentifier: $0).first
         }
@@ -333,16 +389,7 @@ final class MeetingController {
         let directory = PhononDataPaths.supportDirectory()
             .appendingPathComponent("Meetings", isDirectory: true)
             .appendingPathComponent(id, isDirectory: true)
-        var metadata = MeetingMetadata(
-            id: id,
-            startedAt: ISO8601DateFormatter().string(from: Date()),
-            startedHostNs: DispatchTime.now().uptimeNanoseconds,
-            appBundleID: bundleID,
-            appName: appName,
-            windowTitle: nil,
-            conferenceURL: nil,
-            micDevice: micDevice)
-        metadata.language = store.settings.meetingLanguage
+        let metadata = makeMetadata(id: id, bundleID: bundleID, appName: appName, micDevice: micDevice)
         if let bundleID { prompts.accepted(meeting: meeting, bundleID: bundleID, now: Self.now()) }
         begin(meeting: meeting, bundleID: bundleID, directory: directory, metadata: metadata)
         guard let recorder, let bundleID else { return }

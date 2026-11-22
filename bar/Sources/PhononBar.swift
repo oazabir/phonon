@@ -76,6 +76,9 @@ final class PillState: ObservableObject {
     @Published var stopButtonShown = false
     /// The pointer is over the idle capsule: the note taker's start button shows.
     @Published var startButtonShown = false
+    /// The remembered meeting language, on the start button's chip.
+    @Published var meetingLanguage = MeetingLanguages.defaultCode
+    var physicalMemory = ProcessInfo.processInfo.physicalMemory
     /// Settings `show_idle_capsule`: off hides the capsule between dictations.
     @Published var showWhenIdle = true
 
@@ -1019,6 +1022,8 @@ struct PillView: View {
     var onStop: () -> Void = {}
     /// The start button's action on the idle capsule (the note taker, by hand).
     var onStart: () -> Void = {}
+    /// A language picked on the start button's chip.
+    var onLanguage: (String) -> Void = { _ in }
     /// Renders one instant (offscreen tests); nil follows the clock.
     var fixedTime: Date?
 
@@ -1101,13 +1106,25 @@ struct PillView: View {
     /// On hover over the idle capsule, the start button scales in over its center.
     private var startMark: some View {
         let shown = state.startButtonShown
-        return Button(action: onStart) { CapsuleStartButton() }
-            .buttonStyle(.plain)
-            .scaleEffect(shown ? 1 : 0.5)
-            .opacity(shown ? 1 : 0)
-            .allowsHitTesting(shown)
-            .animation(.spring(response: 0.16, dampingFraction: 0.62), value: shown)
-            .frame(width: RecordLight.diameter, height: RecordLight.diameter)
+        return HStack(spacing: 6) {
+            // The chip sits left of the play button; the button keeps the capsule's center.
+            MeetingLanguagePicker(
+                selection: Binding(
+                    get: { state.meetingLanguage },
+                    set: { code in
+                        state.meetingLanguage = code
+                        onLanguage(code)
+                    }),
+                physicalMemory: state.physicalMemory, style: .menu, look: .panel)
+            Button(action: onStart) { CapsuleStartButton() }
+                .buttonStyle(.plain)
+        }
+        .alignmentGuide(HorizontalAlignment.center) { d in d.width - RecordLight.stopDiameter / 2 }
+        .scaleEffect(shown ? 1 : 0.5)
+        .opacity(shown ? 1 : 0)
+        .allowsHitTesting(shown)
+        .animation(.spring(response: 0.16, dampingFraction: 0.62), value: shown)
+        .frame(width: RecordLight.diameter, height: RecordLight.diameter)
     }
 
     private func glow(_ energy: Double) -> Double {
@@ -2412,6 +2429,8 @@ final class AppController: NSObject, NSApplicationDelegate {
     private var meetingMenuItem: NSMenuItem?
     private let capsuleHover = CapsuleHoverWatch()
     private var capsuleHoverArming: AnyCancellable?
+    private var languageSync: AnyCancellable?
+    private var pillHost: PillHostingView<PillPanelContent>?
     private lazy var updates = UpdateController(store: appStore)
     private var updateMenuItem: NSMenuItem?
 
@@ -2588,14 +2607,23 @@ final class AppController: NSObject, NSApplicationDelegate {
         let host = PillHostingView(
             rootView: PillPanelContent(
                 state: state, onStop: { [weak self] in self?.meetings.stopFromUser() },
-                onStart: { [weak self] in self?.meetings.startManually() }))
+                onStart: { [weak self] in self?.meetings.startManually() },
+                onLanguage: { [weak self] code in self?.meetings.setLanguage(code) }))
         host.frame = NSRect(origin: .zero, size: PillPanelLayout.size)
         host.onHover = { [weak self] inside in self?.meetings.hover(inside) }
+        pillHost = host
         panel.contentView = host
+        state.physicalMemory = meetings.physicalMemory
+        languageSync = appStore.$settings.map(\.meetingLanguage).removeDuplicates()
+            .sink { [weak self] code in self?.state.meetingLanguage = code }
         self.panel = panel
         // Hovering the idle capsule shows the note taker's start button. The panel ignores
         // the mouse until the pointer is over it, so a global mouse-moved watch notices.
-        capsuleHover.area = { [weak self] in self?.panel?.frame ?? .zero }
+        // The wings (room for the start button's chip) count only once the start button shows.
+        capsuleHover.area = { [weak self] in
+            guard let self, let frame = self.panel?.frame else { return .zero }
+            return self.capsuleHover.inside ? frame : PillPanelLayout.core(of: frame)
+        }
         capsuleHover.onChange = { [weak self] inside in self?.meetings.hover(inside) }
         capsuleHoverArming = state.$mode.combineLatest(state.$meetingRecording, state.$showWhenIdle)
             .receive(on: DispatchQueue.main)
@@ -2892,6 +2920,7 @@ final class AppController: NSObject, NSApplicationDelegate {
     /// button on hover, and the pointer only while recording.
     private func meetingFlowChanged(_ flow: MeetingFlow) {
         state.apply(flow)
+        pillHost?.includesWings = flow.showsStartButton
         panel?.ignoresMouseEvents = !flow.capsuleAcceptsMouse
     }
 

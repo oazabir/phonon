@@ -327,6 +327,7 @@ struct NotesView: View {
                         cleanup: store.cleanupState(note),
                         cleanupAvailable: store.meetingCleanupAvailable,
                         onTranscribe: { store.transcribeMeeting(note) },
+                        onTranscribeIn: { store.transcribeMeeting(note, language: $0) },
                         onCleanUp: { store.cleanMeeting(note) }
                     )
                     .id(note.id)
@@ -344,6 +345,8 @@ struct NotesView: View {
 /// same recorder as a detected call: your mic and this Mac's audio), or stop it.
 struct NoteTakerButton: View {
     @ObservedObject var store: NativeAppStore
+    /// The language chip beside Start (Settings has its own row for it).
+    var showsLanguage = true
 
     var body: some View {
         if store.noteTakerRecording {
@@ -355,15 +358,18 @@ struct NoteTakerButton: View {
             .buttonStyle(PillButtonStyle())
             .help("Stop recording and save these notes.")
         } else {
-            Button {
-                store.onStartNoteTaker?()
-            } label: {
-                Label("Start note taker", systemImage: "record.circle")
+            HStack(spacing: 8) {
+                if showsLanguage { MeetingLanguageSettingPicker(store: store) }
+                Button {
+                    store.onStartNoteTaker?()
+                } label: {
+                    Label("Start note taker", systemImage: "record.circle")
+                }
+                .buttonStyle(PillButtonStyle(primary: true))
+                .help(
+                    "Record your mic and this Mac's audio now, as notes, until you stop. "
+                        + "The bar at the bottom of the screen shows a red light while it records.")
             }
-            .buttonStyle(PillButtonStyle(primary: true))
-            .help(
-                "Record your mic and this Mac's audio now, as notes, until you stop. "
-                    + "The bar at the bottom of the screen shows a red light while it records.")
         }
     }
 }
@@ -403,6 +409,8 @@ struct NoteDetail: View {
     var cleanup: NoteCleanupState = .none
     var cleanupAvailable = false
     var onTranscribe: () -> Void = {}
+    /// "Transcribe in...": a language code for this meeting.
+    var onTranscribeIn: (String) -> Void = { _ in }
     var onCleanUp: () -> Void = {}
     @StateObject private var player = MeetingPlayer()
     @State private var peaks: [Float] = []
@@ -546,6 +554,7 @@ struct NoteDetail: View {
                     Button("Transcribe", action: onTranscribe)
                         .buttonStyle(PillButtonStyle(primary: true))
                         .help("Transcribe this meeting on this Mac")
+                    MeetingLanguageMenu(title: "Transcribe in…", onPick: onTranscribeIn)
                     Text("No transcript yet.").foregroundStyle(EmberTheme.mute)
                 }
                 if case .failed(let message) = transcript {

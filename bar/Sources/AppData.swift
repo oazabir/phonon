@@ -902,6 +902,41 @@ final class NativeAppStore: ObservableObject {
         onTranscribeMeeting?(note.directory)
     }
 
+    /// "Transcribe in...": the Notes menu for a meeting that has no transcript yet. The language
+    /// is written into that meeting's metadata.json (its other keys, known or not, are kept; the
+    /// file is replaced atomically) and the meeting is queued as the Transcribe button does. A
+    /// language that is not in the list or that this Mac cannot do is ignored, and so is a
+    /// meeting that already has a transcript: re-transcribing one (new transcript written
+    /// beside the old, swapped in when complete) is not built yet, so the old one is never at
+    /// risk. The remembered meeting language is not changed: this is one meeting's choice.
+    func transcribeMeeting(
+        _ note: MeetingNote, language: String,
+        physicalMemory: UInt64 = ProcessInfo.processInfo.physicalMemory
+    ) {
+        guard recordingMeetingID != note.id, note.transcript == nil,
+            !fileManager.fileExists(
+                atPath: note.directory.appendingPathComponent(MeetingTranscript.fileName).path),
+            let chosen = MeetingLanguages.language(language),
+            MeetingLanguages.isAvailable(chosen, physicalMemory: physicalMemory)
+        else { return }
+        let url = note.directory.appendingPathComponent("metadata.json")
+        do {
+            let data = try Data(contentsOf: url)
+            guard var object = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                lastError = "This meeting's metadata.json could not be read."
+                return
+            }
+            object["language"] = language
+            try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
+                .write(to: url, options: .atomic)
+        } catch {
+            lastError = "Could not set the meeting's language: \(error.localizedDescription)"
+            return
+        }
+        loadMeetings()
+        onTranscribeMeeting?(note.directory)
+    }
+
     /// A recording has fully stopped (chunks closed, metadata.json final): it is no longer the
     /// one recording (unless a newer one already is), it is queued for transcription, and the
     /// Notes list picks it up, so an open Notes page shows it transcribing.

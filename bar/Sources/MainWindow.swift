@@ -1120,7 +1120,15 @@ struct SettingsView: View {
                             + "until you stop it, here, from the ϕ menu or from the bar's stop "
                             + "button. Hovering the bar at the bottom of the screen also shows a "
                             + "start button."
-                    ) { NoteTakerButton(store: store) }
+                    ) { NoteTakerButton(store: store, showsLanguage: false) }
+                    SettingRow(
+                        "Meeting language",
+                        help: "The language your notes are transcribed in. Phonon remembers the "
+                            + "last one you picked, here or when you start the note taker, and "
+                            + "uses it for calls that start by themselves. English uses the "
+                            + "built-in speech model; other languages need a Mac with 16 GB of "
+                            + "memory."
+                    ) { MeetingLanguageSettingPicker(store: store) }
                     MeetingRulesEditor(store: store, onChanged: onSettingsChanged)
                 }
 
