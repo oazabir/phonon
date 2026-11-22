@@ -20,8 +20,11 @@
 //!   which stays the fallback; without base_url/model it is off. Memory only.
 //!   {"cmd":"edit_observed","id":"...","pasted":"...","edited":"...","end_reason":"...","record":false}
 //!   {"cmd":"edit_decision","id":"...","index":0,"decision":"approved|rejected|undone"}
-//!   {"cmd":"meeting_span","id":"...","chunks":[{"path":"...","start_sample":0}],"start_sample":0,"end_sample":0}
-//!   — one span of a recorded meeting's track, run when no dictation is under way (meeting.rs)
+//!   {"cmd":"meeting_span","id":"...","chunks":[{"path":"...","start_sample":0}],"start_sample":0,"end_sample":0,
+//!    "engine":"parakeet|gemma","language":"bn","mute":[{"start_sample":0,"end_sample":0}]}
+//!   — one span of a recorded meeting's track, run when no dictation is under way (meeting.rs).
+//!   `engine` defaults to parakeet; gemma needs a non-empty `language` and waits for the Gemma
+//!   host too; `mute` ranges (the track's own sample rate) are silenced before gemma hears them
 //!   {"cmd":"dictation_end","id":"..."}  — a dictation ended with no WAV or stream to finish
 //!   (discarded, too short, the mic failed): releases the hold `prewarm` / `stream_start` took
 //!   {"cmd":"shutdown"}
@@ -887,7 +890,7 @@ impl Engine {
         self.dictation
             .mirror("polish", !self.polish_requests.is_empty(), now);
         let idle = self.stacks_ready() && self.dictation.quiet(now);
-        let Some(request) = self.meeting_spans.next(idle) else {
+        let Some(request) = self.meeting_spans.next(idle, false) else {
             return Vec::new();
         };
         match self.asr.transcribe_span(

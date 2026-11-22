@@ -118,17 +118,29 @@ impl QuietWatch {
     }
 }
 
-/// One span as the bar sent it.
+/// Which engine transcribes a span: the resident Parakeet sidecar, or the Gemma host for the
+/// languages Parakeet cannot do.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SpanEngine {
+    Parakeet,
+    Gemma { language: String },
+}
+
+/// One span as the bar sent it. `mute` ranges are in the track's own sample rate (16 kHz for
+/// new meetings, 48 kHz for old ones); the Gemma path converts them.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SpanRequest {
     pub id: String,
     pub chunks: serde_json::Value,
     pub start_sample: i64,
     pub end_sample: i64,
+    pub engine: SpanEngine,
+    pub mute: Vec<std::ops::Range<i64>>,
 }
 
 impl SpanRequest {
     /// `{"cmd":"meeting_span","id":..,"chunks":[{"path","start_sample"}],"start_sample":..,"end_sample":..}`
+    /// plus, optionally, `"engine":"gemma","language":"bn"` and `"mute":[{"start_sample","end_sample"}]`.
     pub fn from_command(v: &serde_json::Value) -> Result<Self, String> {
         let id = v
             .get("id")
@@ -144,11 +156,47 @@ impl SpanRequest {
         if end <= start {
             return Err("meeting_span is empty".into());
         }
+        let engine = match v.get("engine") {
+            None | Some(serde_json::Value::Null) => SpanEngine::Parakeet,
+            Some(engine) => match engine.as_str() {
+                Some("parakeet") => SpanEngine::Parakeet,
+                Some("gemma") => {
+                    let language = v
+                        .get("language")
+                        .and_then(|x| x.as_str())
+                        .filter(|language| !language.is_empty())
+                        .ok_or("meeting_span needs a language for gemma")?;
+                    SpanEngine::Gemma {
+                        language: language.to_string(),
+                    }
+                }
+                _ => {
+                    let name = engine
+                        .as_str()
+                        .map_or_else(|| engine.to_string(), str::to_string);
+                    return Err(format!("meeting_span has an unknown engine: {name}"));
+                }
+            },
+        };
+        // ranges whose end is not after their start (or that miss a bound) mute nothing
+        let mute = v
+            .get("mute")
+            .and_then(|m| m.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|range| {
+                let from = range.get("start_sample")?.as_i64()?;
+                let to = range.get("end_sample")?.as_i64()?;
+                (to > from).then_some(from..to)
+            })
+            .collect();
         Ok(Self {
             id: id.to_string(),
             chunks: chunks.clone(),
             start_sample: start,
             end_sample: end,
+            engine,
+            mute,
         })
     }
 }
@@ -170,12 +218,18 @@ impl MeetingSpans {
         self.queue.push_back(request);
     }
 
-    /// The next span to send, when nothing is in the sidecar and `idle` says the model is free.
-    pub fn next(&mut self, idle: bool) -> Option<SpanRequest> {
-        if self.in_flight.is_some() || !idle {
+    /// The next span to send, when nothing is in flight: the first queued span whose engine is
+    /// idle (`parakeet_idle` for Parakeet, `gemma_idle` for Gemma), so a span waiting on one
+    /// engine never holds back one for the other.
+    pub fn next(&mut self, parakeet_idle: bool, gemma_idle: bool) -> Option<SpanRequest> {
+        if self.in_flight.is_some() {
             return None;
         }
-        let request = self.queue.pop_front()?;
+        let at = self.queue.iter().position(|queued| match queued.engine {
+            SpanEngine::Parakeet => parakeet_idle,
+            SpanEngine::Gemma { .. } => gemma_idle,
+        })?;
+        let request = self.queue.remove(at)?;
         self.in_flight = Some(request.id.clone());
         Some(request)
     }
@@ -209,6 +263,17 @@ mod tests {
             chunks: json!([{"path": "/m/mic/0000.wav", "start_sample": 0}]),
             start_sample: 0,
             end_sample: 48_000,
+            engine: SpanEngine::Parakeet,
+            mute: Vec::new(),
+        }
+    }
+
+    fn gemma_span(id: &str) -> SpanRequest {
+        SpanRequest {
+            engine: SpanEngine::Gemma {
+                language: "bn".into(),
+            },
+            ..span(id)
         }
     }
 
@@ -349,15 +414,15 @@ mod tests {
         let mut spans = MeetingSpans::default();
         spans.push(span("a"));
         spans.push(span("b"));
-        assert_eq!(spans.next(false), None);
-        assert_eq!(spans.next(true).map(|s| s.id), Some("a".into()));
-        assert_eq!(spans.next(true), None, "a is still in the sidecar");
+        assert_eq!(spans.next(false, false), None);
+        assert_eq!(spans.next(true, false).map(|s| s.id), Some("a".into()));
+        assert_eq!(spans.next(true, false), None, "a is still in the sidecar");
         assert!(!spans.finish(Some("b")));
         assert!(!spans.finish(None));
         assert!(spans.finish(Some("a")));
-        assert_eq!(spans.next(true).map(|s| s.id), Some("b".into()));
+        assert_eq!(spans.next(true, false).map(|s| s.id), Some("b".into()));
         assert!(spans.finish(Some("b")));
-        assert_eq!(spans.next(true), None);
+        assert_eq!(spans.next(true, false), None);
     }
 
     #[test]
@@ -366,7 +431,7 @@ mod tests {
         spans.push(span("a"));
         spans.push(span("a"));
         assert_eq!(spans.queued(), 1);
-        let _ = spans.next(true);
+        let _ = spans.next(true, false);
         spans.push(span("a"));
         assert_eq!(spans.queued(), 0);
         assert_eq!(spans.in_flight(), Some("a"));
@@ -385,5 +450,130 @@ mod tests {
         ] {
             assert!(SpanRequest::from_command(&bad).is_err(), "{bad}");
         }
+    }
+
+    fn gemma_command() -> serde_json::Value {
+        json!({"cmd":"meeting_span","id":"m1:mic:0","chunks":[{"path":"/x.wav","start_sample":0}],
+               "start_sample":10,"end_sample":20,"engine":"gemma","language":"bn",
+               "mute":[{"start_sample":12,"end_sample":15},{"start_sample":16,"end_sample":18}]})
+    }
+
+    #[test]
+    fn command_without_engine_is_parakeet() {
+        let ok = json!({"cmd":"meeting_span","id":"a","chunks":[{"path":"/x.wav","start_sample":0}],
+                        "start_sample":0,"end_sample":5});
+        let request = SpanRequest::from_command(&ok).unwrap();
+        assert_eq!(request.engine, SpanEngine::Parakeet);
+        assert!(request.mute.is_empty());
+        let explicit = json!({"id":"a","chunks":[{"path":"/x.wav"}],"start_sample":0,"end_sample":5,
+                              "engine":"parakeet"});
+        assert_eq!(
+            SpanRequest::from_command(&explicit).unwrap().engine,
+            SpanEngine::Parakeet
+        );
+    }
+
+    #[test]
+    fn command_with_gemma_reads_language_and_mute() {
+        let request = SpanRequest::from_command(&gemma_command()).unwrap();
+        assert_eq!(
+            request.engine,
+            SpanEngine::Gemma {
+                language: "bn".into()
+            }
+        );
+        assert_eq!(request.mute, vec![12..15, 16..18]);
+        assert_eq!((request.start_sample, request.end_sample), (10, 20));
+    }
+
+    #[test]
+    fn gemma_without_language_is_rejected() {
+        for language in [None, Some(json!("")), Some(json!(7))] {
+            let mut v = gemma_command();
+            v.as_object_mut().unwrap().remove("language");
+            if let Some(language) = language {
+                v["language"] = language;
+            }
+            assert_eq!(
+                SpanRequest::from_command(&v).unwrap_err(),
+                "meeting_span needs a language for gemma"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unknown_engine_is_rejected() {
+        let mut v = gemma_command();
+        v["engine"] = json!("whisper");
+        assert_eq!(
+            SpanRequest::from_command(&v).unwrap_err(),
+            "meeting_span has an unknown engine: whisper"
+        );
+        v["engine"] = json!(3);
+        assert!(SpanRequest::from_command(&v).is_err());
+    }
+
+    #[test]
+    fn mute_ranges_with_end_before_start_are_dropped() {
+        let mut v = gemma_command();
+        v["mute"] = json!([
+            {"start_sample":5,"end_sample":5},
+            {"start_sample":9,"end_sample":4},
+            {"start_sample":1,"end_sample":3},
+            {"start_sample":2}
+        ]);
+        let request = SpanRequest::from_command(&v).unwrap();
+        assert_eq!(request.mute, vec![1..3]);
+    }
+
+    #[test]
+    fn a_gemma_span_waits_for_gemma_idle() {
+        let mut spans = MeetingSpans::default();
+        spans.push(gemma_span("g"));
+        assert_eq!(spans.next(true, false), None, "the Gemma host is busy");
+        assert_eq!(spans.next(false, false), None);
+        assert_eq!(spans.next(false, true).map(|s| s.id), Some("g".into()));
+        assert_eq!(spans.in_flight(), Some("g"));
+    }
+
+    #[test]
+    fn a_parakeet_span_ignores_gemma_idle() {
+        let mut spans = MeetingSpans::default();
+        spans.push(span("p"));
+        assert_eq!(spans.next(false, true), None);
+        assert_eq!(spans.next(true, false).map(|s| s.id), Some("p".into()));
+    }
+
+    #[test]
+    fn a_waiting_gemma_span_does_not_block_a_parakeet_span() {
+        let mut spans = MeetingSpans::default();
+        spans.push(gemma_span("g"));
+        spans.push(span("p"));
+        assert_eq!(spans.next(true, false).map(|s| s.id), Some("p".into()));
+        assert_eq!(spans.next(true, true), None, "p is still in flight");
+        assert!(spans.finish(Some("p")));
+        assert_eq!(spans.next(true, true).map(|s| s.id), Some("g".into()));
+        // and the reverse: a waiting Parakeet span never blocks a Gemma one behind it
+        assert!(spans.finish(Some("g")));
+        spans.push(span("p2"));
+        spans.push(gemma_span("g2"));
+        assert_eq!(spans.next(false, true).map(|s| s.id), Some("g2".into()));
+    }
+
+    #[test]
+    fn a_resent_gemma_span_is_not_run_twice() {
+        let mut spans = MeetingSpans::default();
+        spans.push(gemma_span("g"));
+        assert_eq!(spans.next(false, true).map(|s| s.id), Some("g".into()));
+        spans.push(gemma_span("g"));
+        assert_eq!(spans.queued(), 0, "the one in flight is not queued again");
+        // a queued one is replaced by the re-send, not duplicated
+        spans.push(gemma_span("h"));
+        let mut resent = gemma_span("h");
+        resent.end_sample = 99_000;
+        spans.push(resent);
+        assert_eq!(spans.queued(), 1);
+        assert!(spans.finish(Some("g")));
+        assert_eq!(spans.next(false, true).map(|s| s.end_sample), Some(99_000));
     }
 }
