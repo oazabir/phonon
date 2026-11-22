@@ -14,7 +14,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -133,7 +133,17 @@ pub struct HostConfig {
     pub idle_stop: Duration,
     /// Where the host's own log lines go (ids, counts and timings only).
     pub log: Arc<dyn Fn(&str) + Send + Sync>,
+    /// Downloads one component (`phonon_fetch::fetch_component`; a stand-in in tests).
+    pub fetch: FetchFn,
 }
+
+/// The shape of `phonon_fetch::fetch_component`.
+pub type FetchFn = fn(
+    &phonon_fetch::Component,
+    &Path,
+    &ureq::Agent,
+    &mut dyn FnMut(&phonon_fetch::Progress),
+) -> Result<PathBuf>;
 
 impl HostConfig {
     /// This Mac: its memory, the real clock, stderr (the engine log).
@@ -149,6 +159,7 @@ impl HostConfig {
             request_timeout: Duration::from_secs(180),
             idle_stop: IDLE_STOP,
             log: Arc::new(|line: &str| eprintln!("phonon engine: gemma: {line}")),
+            fetch: phonon_fetch::fetch_component,
         }
     }
 }
@@ -200,6 +211,33 @@ impl Shared {
     }
 }
 
+/// A lock that survives a job that panicked while holding it.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A job the worker owes an answer for.
+#[derive(Debug, Clone, PartialEq)]
+enum Pending {
+    Span(String),
+    Complete(String),
+    Fetch,
+}
+
+impl Pending {
+    fn of(job: &Job) -> Option<Pending> {
+        match job {
+            Job::Span(request) => Some(Pending::Span(request.id.clone())),
+            Job::Complete { id, .. } => Some(Pending::Complete(id.clone())),
+            Job::Fetch => Some(Pending::Fetch),
+            Job::Release => None,
+        }
+    }
+}
+
+/// The answer for a job that could not run to its end (the worker panicked or is gone).
+const WORKER_FAILED: &str = "the meeting model stopped unexpectedly; tap Retry";
+
 pub struct GemmaHost {
     root: PathBuf,
     too_small: bool,
@@ -207,9 +245,10 @@ pub struct GemmaHost {
     events: mpsc::Receiver<WorkerEvent>,
     worker: Option<JoinHandle<()>>,
     shared: Arc<Shared>,
-    /// Jobs sent to the worker and not yet answered.
-    outstanding: usize,
-    fetching: bool,
+    /// Jobs sent to the worker and not yet answered, by id: each gets an answer, even when the
+    /// worker dies.
+    outstanding: Vec<Pending>,
+    log: Arc<dyn Fn(&str) + Send + Sync>,
     /// The state the worker last reported; None: from the files on disk.
     state: Option<GemmaState>,
     msg: String,
@@ -237,6 +276,7 @@ impl GemmaHost {
         });
         let (jobs_tx, jobs_rx) = mpsc::channel();
         let (events_tx, events_rx) = mpsc::channel();
+        let log = Arc::clone(&config.log);
         let worker = Worker {
             root: data_root.clone(),
             config,
@@ -257,8 +297,8 @@ impl GemmaHost {
             events: events_rx,
             worker: handle,
             shared,
-            outstanding: 0,
-            fetching: false,
+            outstanding: Vec::new(),
+            log,
             state: None,
             msg: String::new(),
             ready: Vec::new(),
@@ -267,12 +307,12 @@ impl GemmaHost {
 
     /// Have the worker nudge `sender` (an empty line) whenever it has an event for `poll`.
     pub fn set_waker(&self, sender: mpsc::Sender<String>) {
-        *self.shared.waker.lock().unwrap() = Some(sender);
+        *lock(&self.shared.waker) = Some(sender);
     }
 
     /// A job (span, completion or download) is with the worker.
     pub fn busy(&self) -> bool {
-        self.outstanding > 0
+        !self.outstanding.is_empty()
     }
 
     /// Transcribe one meeting span on the worker: read its chunks, blank `mute`, plan clips,
@@ -353,13 +393,11 @@ impl GemmaHost {
     /// Download whatever of the runtime and model is missing (after the user agreed), reporting
     /// progress as `gemma` events. Never on a Mac too small for Gemma.
     pub fn fetch(&mut self) {
-        if self.too_small || self.fetching {
+        if self.too_small || self.outstanding.contains(&Pending::Fetch) {
             self.ready.push(GemmaEvent::Status(self.status_json()));
             return;
         }
-        if self.send(Job::Fetch) {
-            self.fetching = true;
-        }
+        self.send(Job::Fetch);
     }
 
     /// The bar is done with Gemma for now: stop the server (after any job already queued).
@@ -372,7 +410,7 @@ impl GemmaHost {
     /// While a dictation is under way: no new request goes to the server, and it is paused
     /// (SIGSTOP) once a request already in it has finished.
     pub fn set_paused(&mut self, paused: bool) {
-        let mut flag = self.shared.paused.lock().unwrap();
+        let mut flag = lock(&self.shared.paused);
         if *flag != paused {
             *flag = paused;
             self.shared.unpaused.notify_all();
@@ -389,7 +427,20 @@ impl GemmaHost {
 
     pub fn poll(&mut self) -> Vec<GemmaEvent> {
         let mut out = std::mem::take(&mut self.ready);
-        while let Ok(event) = self.events.try_recv() {
+        loop {
+            let event = match self.events.try_recv() {
+                Ok(event) => event,
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    if self.jobs.take().is_some() {
+                        (self.log)("worker thread ended; failing the jobs it owed");
+                    }
+                    for pending in std::mem::take(&mut self.outstanding) {
+                        out.extend(failed(pending));
+                    }
+                    break;
+                }
+            };
             match event {
                 WorkerEvent::State { state, msg } => {
                     self.state = state;
@@ -397,58 +448,88 @@ impl GemmaHost {
                     out.push(GemmaEvent::Status(self.status_json()));
                 }
                 WorkerEvent::Span { id, body } => {
-                    self.outstanding = self.outstanding.saturating_sub(1);
+                    self.answered(&Pending::Span(id.clone()));
                     out.push(GemmaEvent::Span { id, body });
                 }
                 WorkerEvent::Complete { id, result } => {
-                    self.outstanding = self.outstanding.saturating_sub(1);
+                    self.answered(&Pending::Complete(id.clone()));
                     out.push(GemmaEvent::LlmComplete { id, result });
                 }
-                WorkerEvent::FetchDone => {
-                    self.outstanding = self.outstanding.saturating_sub(1);
-                    self.fetching = false;
-                }
+                WorkerEvent::FetchDone => self.answered(&Pending::Fetch),
             }
         }
         out
     }
 
-    /// Stop the worker and the server. A request in flight gets a few seconds to finish; then
-    /// the server is killed, which ends it. Also run on drop.
+    fn answered(&mut self, pending: &Pending) {
+        if let Some(at) = self.outstanding.iter().position(|p| p == pending) {
+            self.outstanding.remove(at);
+        }
+    }
+
+    /// Stop the worker and the server, returning within about 6 s whatever the worker is
+    /// doing. A server start or a memory wait gives up at once; a request in flight gets 5 s,
+    /// then the server is killed, which ends it; a download still running then is left to the
+    /// process exit (its staged file is safe to abandon). Also run on drop.
     pub fn shutdown(&mut self) {
         let Some(worker) = self.worker.take() else {
             return;
         };
         self.shared.stop.store(true, Ordering::SeqCst);
         {
-            let _paused = self.shared.paused.lock().unwrap();
+            let _paused = lock(&self.shared.paused);
             self.shared.unpaused.notify_all();
         }
         self.jobs = None; // the worker's channel closes
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !self.shared.done.load(Ordering::SeqCst) && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        let finished = |worker: &JoinHandle<()>, within: Duration| {
+            let deadline = Instant::now() + within;
+            while !worker.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            worker.is_finished()
+        };
+        let mut done = finished(&worker, Duration::from_secs(5));
         #[cfg(unix)]
-        if !self.shared.done.load(Ordering::SeqCst) {
+        if !done {
             if let Some(pid) = self.server_pid() {
                 // Our own child, still owned by the worker: it reaps it once the request fails.
                 signal(pid, libc::SIGCONT);
                 signal(pid, libc::SIGKILL);
             }
+            done = finished(&worker, Duration::from_secs(1));
         }
-        let _ = worker.join();
+        if done {
+            let _ = worker.join();
+        } else {
+            (self.log)("worker still busy at shutdown (a download): not waiting for it");
+        }
     }
 
     fn send(&mut self, job: Job) -> bool {
+        let pending = Pending::of(&job);
         let sent = self
             .jobs
             .as_ref()
             .is_some_and(|jobs| jobs.send(job).is_ok());
         if sent {
-            self.outstanding += 1;
+            self.outstanding.extend(pending);
         }
         sent
+    }
+}
+
+/// The error answer for a job the worker could not finish.
+fn failed(pending: Pending) -> Option<GemmaEvent> {
+    match pending {
+        Pending::Span(id) => Some(GemmaEvent::Span {
+            id,
+            body: json!({ "error": WORKER_FAILED }),
+        }),
+        Pending::Complete(id) => Some(GemmaEvent::LlmComplete {
+            id,
+            result: Err(WORKER_FAILED.into()),
+        }),
+        Pending::Fetch => None,
     }
 }
 
@@ -472,10 +553,21 @@ struct Worker {
 
 impl Worker {
     fn run(mut self, jobs: mpsc::Receiver<Job>) {
+        // A server an earlier engine left running (it crashed, or was killed) holds 3.5 GB:
+        // stop it now, not at the next Gemma job.
+        self.kill_stale();
         while !self.shared.stopping() {
             match jobs.recv_timeout(Duration::from_millis(200)) {
                 Ok(job) => {
-                    self.handle(job);
+                    #[cfg(test)]
+                    test_hooks::check(&job, test_hooks::Point::Worker);
+                    let pending = Pending::of(&job);
+                    let outcome =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.handle(job)));
+                    if outcome.is_err() {
+                        self.log("a job panicked; answering it with an error");
+                        self.after_panic(pending);
+                    }
                     self.last_job = Instant::now();
                 }
                 Err(RecvTimeoutError::Timeout) => self.idle_tick(),
@@ -490,9 +582,43 @@ impl Worker {
         (self.config.log)(line);
     }
 
+    /// After a job panicked: answer it, and keep the server only if it still runs unpaused.
+    fn after_panic(&mut self, pending: Option<Pending>) {
+        match pending {
+            Some(Pending::Span(id)) => self.send(WorkerEvent::Span {
+                id,
+                body: json!({ "error": WORKER_FAILED }),
+            }),
+            Some(Pending::Complete(id)) => self.send(WorkerEvent::Complete {
+                id,
+                result: Err(WORKER_FAILED.into()),
+            }),
+            Some(Pending::Fetch) => {
+                self.send_state(Some(GemmaState::Error(WORKER_FAILED.into())), "");
+                self.send(WorkerEvent::FetchDone);
+            }
+            None => {}
+        }
+        if self.server_paused {
+            self.stop_server("after a failed job");
+        }
+    }
+
+    fn kill_stale(&self) {
+        kill_stale_server(
+            &self.pidfile(),
+            &server_binary(&self.root),
+            &*self.config.log,
+        );
+    }
+
+    fn paused(&self) -> bool {
+        *lock(&self.shared.paused)
+    }
+
     fn send(&self, event: WorkerEvent) {
         let _ = self.events.send(event);
-        if let Some(waker) = self.shared.waker.lock().unwrap().as_ref() {
+        if let Some(waker) = lock(&self.shared.waker).as_ref() {
             let _ = waker.send(String::new());
         }
     }
@@ -505,6 +631,8 @@ impl Worker {
     }
 
     fn handle(&mut self, job: Job) {
+        #[cfg(test)]
+        test_hooks::check(&job, test_hooks::Point::Handle);
         match job {
             Job::Span(request) => {
                 let id = request.id.clone();
@@ -553,7 +681,7 @@ impl Worker {
 
     /// Between jobs: follow the dictation pause, and stop an idle server.
     fn idle_tick(&mut self) {
-        let paused = *self.shared.paused.lock().unwrap();
+        let paused = *lock(&self.shared.paused);
         if let Some(server) = &self.server {
             if paused != self.server_paused {
                 server.set_paused(paused);
@@ -568,7 +696,7 @@ impl Worker {
     /// Wait while a dictation runs (the server paused meanwhile); resume the server after.
     fn wait_unpaused(&mut self) -> Result<()> {
         let shared = Arc::clone(&self.shared);
-        let mut paused = shared.paused.lock().unwrap();
+        let mut paused = lock(&shared.paused);
         while *paused && !shared.stopping() {
             if let Some(server) = &self.server {
                 if !self.server_paused {
@@ -579,7 +707,7 @@ impl Worker {
             paused = shared
                 .unpaused
                 .wait_timeout(paused, Duration::from_millis(100))
-                .unwrap()
+                .unwrap_or_else(PoisonError::into_inner)
                 .0;
         }
         drop(paused);
@@ -597,8 +725,15 @@ impl Worker {
 
     /// One request to the server: after any dictation, with the server started if need be.
     fn ask(&mut self, request: impl FnOnce(&str, Duration) -> Result<String>) -> Result<String> {
-        self.wait_unpaused()?;
-        let base = self.ensure_server()?;
+        // A dictation can start while the server starts or waits for memory: look again after,
+        // so no request (and no model load) runs beside it.
+        let base = loop {
+            self.wait_unpaused()?;
+            match self.ensure_server()? {
+                Some(base) if !self.paused() => break base,
+                _ => continue,
+            }
+        };
         match request(&base, self.config.request_timeout) {
             Ok(text) => Ok(text),
             Err(error) => {
@@ -619,10 +754,11 @@ impl Worker {
 
     /// The server's base URL, starting it when none runs: memory gate, a stale server from a
     /// crashed run killed first, `/health`, then a check that our child is the one answering.
-    fn ensure_server(&mut self) -> Result<String> {
+    /// None when a dictation started during the memory wait: nothing was spawned.
+    fn ensure_server(&mut self) -> Result<Option<String>> {
         if let Some(server) = self.server.as_mut() {
             if server.is_running() {
-                return Ok(server.base_url());
+                return Ok(Some(server.base_url()));
             }
             self.log("llama-server had exited; starting it again");
             self.forget_server();
@@ -630,17 +766,33 @@ impl Worker {
         let paths = assets::installed_paths(&self.root)
             .ok_or_else(|| anyhow!("The meeting model is not installed"))?;
         self.memory_gate()?;
-        kill_stale_server(&self.pidfile(), &*self.config.log);
+        if self.paused() {
+            return Ok(None);
+        }
+        self.kill_stale();
         self.send_state(Some(GemmaState::Loading), "Starting the meeting model");
         let started = Instant::now();
         let port = match self.config.port {
             Some(port) => port,
             None => server::free_port()?,
         };
-        let result =
-            GemmaServer::start(&paths, port, self.config.ready_timeout).and_then(|mut server| {
+        let mut server = match GemmaServer::spawn(&paths, port) {
+            Ok(server) => server,
+            Err(error) => return Err(self.start_failed(error, started)),
+        };
+        // Recorded before the model loads, so a crash or a shutdown during the load can find it.
+        let pid = server.pid().unwrap_or(0);
+        self.shared.server_pid.store(pid, Ordering::SeqCst);
+        if let Some(dir) = self.pidfile().parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(self.pidfile(), format!("{pid} {port}\n"));
+        let shared = Arc::clone(&self.shared);
+        let ready = server
+            .wait_healthy(self.config.ready_timeout, &|| shared.stopping())
+            .and_then(|()| {
                 if server.is_running() {
-                    Ok(server)
+                    Ok(())
                 } else {
                     bail!(
                         "llama-server exited right after it answered; see {}",
@@ -648,34 +800,29 @@ impl Worker {
                     )
                 }
             });
-        match result {
-            Ok(server) => {
-                let pid = server.pid().unwrap_or(0);
-                self.shared.server_pid.store(pid, Ordering::SeqCst);
-                if let Some(dir) = self.pidfile().parent() {
-                    let _ = std::fs::create_dir_all(dir);
-                }
-                let _ = std::fs::write(self.pidfile(), pid.to_string());
-                self.log(&format!(
-                    "server ready (pid {pid}) in {} ms",
-                    started.elapsed().as_millis()
-                ));
-                let base = server.base_url();
-                self.server = Some(server);
-                self.server_paused = false;
-                self.send_state(None, "");
-                Ok(base)
-            }
-            Err(error) => {
-                self.log(&format!(
-                    "server did not start after {} ms",
-                    started.elapsed().as_millis()
-                ));
-                let msg = format!("{error:#}");
-                self.send_state(Some(GemmaState::Error(msg)), "");
-                Err(error)
-            }
+        if let Err(error) = ready {
+            drop(server); // stops the child
+            self.forget_server();
+            return Err(self.start_failed(error, started));
         }
+        self.log(&format!(
+            "server ready (pid {pid}) in {} ms",
+            started.elapsed().as_millis()
+        ));
+        let base = server.base_url();
+        self.server = Some(server);
+        self.server_paused = false;
+        self.send_state(None, "");
+        Ok(Some(base))
+    }
+
+    fn start_failed(&self, error: anyhow::Error, started: Instant) -> anyhow::Error {
+        self.log(&format!(
+            "server did not start after {} ms",
+            started.elapsed().as_millis()
+        ));
+        self.send_state(Some(GemmaState::Error(format!("{error:#}"))), "");
+        error
     }
 
     /// Wait until about `MIN_AVAILABLE_MEMORY` is free, for at most `MEMORY_WAIT`.
@@ -844,14 +991,12 @@ impl Worker {
                         state: Some(GemmaState::Downloading(fraction as f32)),
                         msg: p.line(),
                     });
-                    if let Some(waker) = shared.waker.lock().unwrap().as_ref() {
+                    if let Some(waker) = lock(&shared.waker).as_ref() {
                         let _ = waker.send(String::new());
                     }
                 }
             };
-            if let Err(error) =
-                phonon_fetch::fetch_component(component, &self.root, &agent, &mut progress)
-            {
+            if let Err(error) = (self.config.fetch)(component, &self.root, &agent, &mut progress) {
                 self.log(&format!(
                     "download failed after {} s",
                     started.elapsed().as_secs()
@@ -1140,20 +1285,31 @@ fn download_agent(log: &dyn Fn(&str)) -> ureq::Agent {
     builder.build()
 }
 
-/// Kill a `llama-server` an earlier, crashed engine left running (its pid in `pidfile`), so
-/// two copies of the model never sit in memory. Only a process whose command line names
-/// `llama-server` is signalled; a pid since reused by anything else is left alone.
-fn kill_stale_server(pidfile: &Path, log: &dyn Fn(&str)) {
+/// The `llama-server` this host runs: the shared runtime's binary under the data root.
+fn server_binary(root: &Path) -> PathBuf {
+    root.join(assets::LLAMA_RUNTIME_MAC_ARM64.dir)
+        .join(assets::LLAMA_RUNTIME_MAC_ARM64.sentinel)
+}
+
+/// Kill the `llama-server` an earlier, crashed engine left running (`pidfile`: "pid port"), so
+/// two copies of the model never sit in memory. Only a process whose command line runs our
+/// binary (`server`, the full path) with our `--port` is signalled: the bar's cleanup runtime
+/// uses the same binary on another port, a user's own llama.cpp another path, and a pid since
+/// reused by anything else matches neither.
+fn kill_stale_server(pidfile: &Path, server: &Path, log: &dyn Fn(&str)) {
     let Ok(text) = std::fs::read_to_string(pidfile) else {
         return;
     };
     let _ = std::fs::remove_file(pidfile);
     #[cfg(unix)]
     {
-        let Ok(pid) = text.trim().parse::<u32>() else {
+        let mut fields = text.split_whitespace();
+        let pid = fields.next().and_then(|f| f.parse::<u32>().ok());
+        let port = fields.next().and_then(|f| f.parse::<u16>().ok());
+        let (Some(pid), Some(port)) = (pid, port) else {
             return;
         };
-        if pid <= 1 || pid as i32 == std::process::id() as i32 || !process_exists(pid) {
+        if pid <= 1 || pid == std::process::id() || !process_exists(pid) {
             return;
         }
         let command = std::process::Command::new("/bin/ps")
@@ -1161,9 +1317,9 @@ fn kill_stale_server(pidfile: &Path, log: &dyn Fn(&str)) {
             .output()
             .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
             .unwrap_or_default();
-        if !command.contains("llama-server") {
+        if !runs_our_server(&command, server, port) {
             log(&format!(
-                "pidfile names pid {pid}, not a llama-server: left alone"
+                "pidfile names pid {pid}, not our llama-server: left alone"
             ));
             return;
         }
@@ -1181,7 +1337,23 @@ fn kill_stale_server(pidfile: &Path, log: &dyn Fn(&str)) {
         }
     }
     #[cfg(not(unix))]
-    let _ = (text, log);
+    let _ = (text, server, log);
+}
+
+/// `command` (a `ps -o command=` line) names `server` as a whole path and carries `--port <port>`.
+fn runs_our_server(command: &str, server: &Path, port: u16) -> bool {
+    let path = server.to_string_lossy();
+    let names_path = !path.is_empty()
+        && command.match_indices(path.as_ref()).any(|(at, _)| {
+            command[at + path.len()..]
+                .chars()
+                .next()
+                .is_none_or(char::is_whitespace)
+        });
+    let port = port.to_string();
+    let words: Vec<&str> = command.split_whitespace().collect();
+    let on_port = words.windows(2).any(|w| w[0] == "--port" && w[1] == port);
+    names_path && on_port
 }
 
 #[cfg(unix)]
@@ -1225,6 +1397,33 @@ fn parse_vm_stat(out: &str) -> Option<u64> {
         + count("Pages speculative:")?
         + count("Pages purgeable:").unwrap_or(0);
     Some(pages * page)
+}
+
+/// Lets a test make a job panic inside `handle` (caught) or in the worker loop (kills it).
+#[cfg(test)]
+mod test_hooks {
+    use super::{lock, Job};
+    use std::sync::Mutex;
+
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub enum Point {
+        Handle,
+        Worker,
+    }
+
+    pub static PANICS: Mutex<Vec<(String, Point)>> = Mutex::new(Vec::new());
+
+    pub fn check(job: &Job, point: Point) {
+        let id = match job {
+            Job::Span(request) => request.id.as_str(),
+            Job::Complete { id, .. } => id.as_str(),
+            _ => return,
+        };
+        let hit = lock(&PANICS).iter().any(|(i, p)| i == id && *p == point);
+        if hit {
+            panic!("test hook: job panics at {point:?}");
+        }
+    }
 }
 
 #[cfg(test)]

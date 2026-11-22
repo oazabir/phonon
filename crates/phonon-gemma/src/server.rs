@@ -21,6 +21,7 @@ pub struct ServerPaths {
 pub struct GemmaServer {
     child: Option<Child>,
     port: u16,
+    log: PathBuf,
 }
 
 impl GemmaServer {
@@ -28,6 +29,14 @@ impl GemmaServer {
     /// `{"status":"ok"}`. Fails at once if the child exits, and after `ready_timeout` otherwise;
     /// on any failure the child is gone. The server's stderr and stdout go to `paths.log`.
     pub fn start(paths: &ServerPaths, port: u16, ready_timeout: Duration) -> Result<GemmaServer> {
+        let mut server = GemmaServer::spawn(paths, port)?;
+        server.wait_healthy(ready_timeout, &|| false)?;
+        Ok(server)
+    }
+
+    /// Spawns `llama-server` without waiting for it, so a caller can record its pid before the
+    /// model loads. Follow with `wait_healthy`.
+    pub fn spawn(paths: &ServerPaths, port: u16) -> Result<GemmaServer> {
         if let Some(dir) = paths.log.parent() {
             std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
         }
@@ -48,35 +57,48 @@ impl GemmaServer {
             .stderr(log_err)
             .spawn()
             .with_context(|| format!("start {}", paths.server.display()))?;
-        // From here the handle owns the child: any early return drops it, which stops it.
-        let mut server = GemmaServer {
+        // From here the handle owns the child: dropping it stops it.
+        Ok(GemmaServer {
             child: Some(child),
             port,
-        };
+            log: paths.log.clone(),
+        })
+    }
 
+    /// Waits until `/health` answers `{"status":"ok"}`. Fails at once if the child exits or
+    /// `abort()` turns true, and after `ready_timeout` otherwise; on failure the caller drops
+    /// the handle, which stops the child.
+    pub fn wait_healthy(
+        &mut self,
+        ready_timeout: Duration,
+        abort: &dyn Fn() -> bool,
+    ) -> Result<()> {
         let agent = ureq::AgentBuilder::new()
             .timeout(Duration::from_secs(2))
             .build();
-        let health = format!("{}/health", server.base_url());
+        let health = format!("{}/health", self.base_url());
         let deadline = Instant::now() + ready_timeout;
         loop {
-            if let Some(child) = server.child.as_mut() {
+            if let Some(child) = self.child.as_mut() {
                 if let Some(status) = child.try_wait().context("check llama-server")? {
-                    server.child = None;
+                    self.child = None;
                     bail!(
                         "llama-server exited before it was ready ({status}); see {}",
-                        paths.log.display()
+                        self.log.display()
                     );
                 }
             }
+            if abort() {
+                bail!("llama-server start abandoned");
+            }
             if health_ok(&agent, &health) {
-                return Ok(server);
+                return Ok(());
             }
             if Instant::now() >= deadline {
                 bail!(
                     "llama-server was not ready within {} s; see {}",
                     ready_timeout.as_secs(),
-                    paths.log.display()
+                    self.log.display()
                 );
             }
             std::thread::sleep(Duration::from_millis(100));
@@ -281,6 +303,29 @@ mod tests {
         assert!(alive(pid));
         drop(server);
         assert!(!alive(pid), "llama-server must not outlive its handle");
+    }
+
+    #[test]
+    fn spawn_gives_the_pid_at_once_and_wait_healthy_honours_abort() {
+        let dir = scratch("abort");
+        let fake = FakeHttp::with_content("x");
+        fake.set_ready(false);
+        let p = paths(fake_llama_server_script(&dir), &dir);
+        let mut server = GemmaServer::spawn(&p, fake.port()).unwrap();
+        let pid = server.pid().expect("pid before the model is ready");
+        assert!(alive(pid));
+        let started = Instant::now();
+        let aborted = std::sync::atomic::AtomicBool::new(false);
+        let err = server
+            .wait_healthy(Duration::from_secs(30), &|| {
+                started.elapsed() > Duration::from_millis(300)
+                    || aborted.load(std::sync::atomic::Ordering::SeqCst)
+            })
+            .unwrap_err();
+        assert!(err.to_string().contains("abandoned"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        drop(server);
+        assert!(!alive(pid));
     }
 
     #[test]

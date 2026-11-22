@@ -3,7 +3,7 @@
 use super::*;
 use base64::Engine as _;
 use phonon_gemma::testing::{fake_llama_server_script, FakeHttp};
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 
 const SR: usize = 16_000;
 
@@ -37,6 +37,7 @@ fn config(fake: &FakeHttp) -> HostConfig {
         request_timeout: Duration::from_secs(10),
         idle_stop: Duration::from_secs(300),
         log: Arc::new(|_: &str| {}),
+        fetch: phonon_fetch::fetch_component,
     }
 }
 
@@ -608,7 +609,7 @@ fn release_stops_the_server_process() {
     let pidfile = root.join("logs/gemma-server.pid");
     assert_eq!(
         std::fs::read_to_string(&pidfile).unwrap().trim(),
-        pid.to_string()
+        format!("{pid} {}", fake.port())
     );
     host.release();
     wait_until(Duration::from_secs(5), || host.server_pid().is_none());
@@ -640,57 +641,318 @@ fn the_server_stops_after_the_idle_timeout() {
     assert!(!alive(pid));
 }
 
+/// SIGKILLs a pid when dropped, so a failing test leaves nothing running.
 #[cfg(unix)]
-#[test]
-fn a_stale_server_from_a_crashed_run_is_killed_first() {
-    use std::os::unix::fs::PermissionsExt;
-    let root = installed_root("stale");
-    let fake = FakeHttp::with_content("ok");
-    // A llama-server left behind by an earlier engine that crashed.
-    let old = root.join("old");
-    std::fs::create_dir_all(&old).unwrap();
-    let script = old.join("llama-server");
-    std::fs::write(&script, "#!/bin/sh\nwhile true; do sleep 1; done\n").unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let mut stale = std::process::Command::new(&script).spawn().unwrap();
-    let stale_pid = stale.id();
-    // A failing test must not leave the script running either.
-    struct KillOnDrop(u32);
-    impl Drop for KillOnDrop {
-        fn drop(&mut self) {
-            unsafe {
-                libc::kill(self.0 as i32, libc::SIGKILL);
-            }
+struct KillOnDrop(u32);
+
+#[cfg(unix)]
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        unsafe {
+            libc::kill(self.0 as i32, libc::SIGKILL);
         }
     }
-    let _guard = KillOnDrop(stale_pid);
-    let reaper = std::thread::spawn(move || stale.wait());
-    std::fs::create_dir_all(root.join("logs")).unwrap();
-    std::fs::write(root.join("logs/gemma-server.pid"), stale_pid.to_string()).unwrap();
+}
 
-    let mut host = GemmaHost::with_config(root.clone(), config(&fake));
-    host.complete("a".into(), "s".into(), "u".into(), 8);
-    completion(&mut host, "a").unwrap();
-    reaper.join().unwrap().unwrap();
-    assert!(!alive(stale_pid), "the stale server was stopped");
-
-    // A pid that now belongs to something else is left alone.
-    host.release();
-    wait_until(Duration::from_secs(5), || host.server_pid().is_none());
-    let mut other = std::process::Command::new("sleep")
-        .arg("30")
+/// A shell loop whose command line reads `<sh> -c <loop> <argv0> --port <port>`, as a
+/// llama-server started from `argv0` on `port` would show in `ps`.
+#[cfg(unix)]
+fn looking_like(argv0: &Path, port: u16) -> std::process::Child {
+    std::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg("while true; do sleep 1; done")
+        .arg(argv0)
+        .args(["--port", &port.to_string()])
         .spawn()
+        .unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn a_stale_server_from_a_crashed_run_is_killed_when_the_host_starts() {
+    let root = installed_root("stale");
+    let fake = FakeHttp::with_content("ok");
+    // Our llama-server, left behind on our port by an earlier engine that crashed (and
+    // SIGSTOPped, as during a dictation).
+    let stale = looking_like(&server_binary(&root), 4321);
+    let stale_pid = stale.id();
+    let _guard = KillOnDrop(stale_pid);
+    unsafe {
+        libc::kill(stale_pid as i32, libc::SIGSTOP);
+    }
+    let reaper = std::thread::spawn(move || {
+        let mut stale = stale;
+        stale.wait()
+    });
+    std::fs::create_dir_all(root.join("logs")).unwrap();
+    std::fs::write(
+        root.join("logs/gemma-server.pid"),
+        format!("{stale_pid} 4321"),
+    )
+    .unwrap();
+
+    // No job: the host's start alone stops it.
+    let host = GemmaHost::with_config(root.clone(), config(&fake));
+    let started = Instant::now();
+    while !reaper.is_finished() {
+        assert!(
+            started.elapsed() < Duration::from_secs(6),
+            "stale server still running"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    reaper.join().unwrap().unwrap();
+    assert!(!root.join("logs/gemma-server.pid").exists());
+    drop(host);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_pidfile_naming_someone_elses_llama_server_leaves_it_alone() {
+    let root = installed_root("notours");
+    let fake = FakeHttp::with_content("ok");
+    let logs = root.join("logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    let survivors = [
+        // a user's own llama.cpp: "llama-server" on our port, another path
+        looking_like(Path::new("/opt/homebrew/bin/llama-server"), 4321),
+        // the bar's cleanup runtime: our binary, another port
+        looking_like(&server_binary(&root), 4999),
+        // a reused pid: nothing to do with llama
+        std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap(),
+    ];
+    let mut survivors: Vec<_> = survivors.into_iter().collect();
+    let _guards: Vec<_> = survivors.iter().map(|c| KillOnDrop(c.id())).collect();
+    for child in &mut survivors {
+        std::fs::write(
+            logs.join("gemma-server.pid"),
+            format!("{} 4321", child.id()),
+        )
         .unwrap();
-    let _other_guard = KillOnDrop(other.id());
-    std::fs::write(root.join("logs/gemma-server.pid"), other.id().to_string()).unwrap();
-    host.complete("b".into(), "s".into(), "u".into(), 8);
-    completion(&mut host, "b").unwrap();
-    assert!(
-        matches!(other.try_wait(), Ok(None)),
-        "an unrelated process survives"
+        let mut host = GemmaHost::with_config(root.clone(), config(&fake));
+        host.complete("a".into(), "s".into(), "u".into(), 8);
+        completion(&mut host, "a").unwrap();
+        drop(host);
+        assert!(
+            matches!(child.try_wait(), Ok(None)),
+            "pid {} was signalled",
+            child.id()
+        );
+    }
+    for child in &mut survivors {
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+}
+
+#[test]
+fn only_our_binary_on_our_port_counts_as_our_server() {
+    let ours = Path::new(
+        "/Users/x/Library/Application Support/Phonon/runtime/llama-b12132-macos-arm64/llama-server",
     );
-    other.kill().unwrap();
-    other.wait().unwrap();
+    let line = |argv0: &str, port: &str| {
+        format!("{argv0} -m /m.gguf --host 127.0.0.1 --port {port} -c 4096")
+    };
+    assert!(runs_our_server(
+        &line(&ours.to_string_lossy(), "4321"),
+        ours,
+        4321
+    ));
+    assert!(!runs_our_server(
+        &line(&ours.to_string_lossy(), "43210"),
+        ours,
+        4321
+    ));
+    assert!(!runs_our_server(
+        &line(&ours.to_string_lossy(), "5000"),
+        ours,
+        4321
+    ));
+    assert!(!runs_our_server(
+        &line("/opt/homebrew/bin/llama-server", "4321"),
+        ours,
+        4321
+    ));
+    let longer = format!("{}-old", ours.display());
+    assert!(!runs_our_server(&line(&longer, "4321"), ours, 4321));
+    assert!(!runs_our_server(
+        "grep llama-server --port 4321",
+        ours,
+        4321
+    ));
+}
+
+#[test]
+fn a_dictation_during_the_memory_wait_holds_the_start_and_the_request() {
+    let root = installed_root("gatehold");
+    let fake = FakeHttp::with_content("ঠিক আছে।");
+    let free = Arc::new(AtomicBool::new(false));
+    let free_in = free.clone();
+    let cfg = HostConfig {
+        available_memory: Box::new(move || {
+            Some(if free_in.load(Ordering::SeqCst) {
+                64 << 30
+            } else {
+                1 << 30
+            })
+        }),
+        ..config(&fake)
+    };
+    let mut host = GemmaHost::with_config(root.clone(), cfg);
+    let chunks = chunks_of(&root, SR, &tone(2.0, 0.5, 220.0, SR), &[]);
+    host.start_span(gemma_span("h1", chunks, 0, 2 * SR as i64, vec![]));
+    wait_for(
+        &mut host,
+        Duration::from_secs(10),
+        |e| matches!(e, GemmaEvent::Status(v) if v["msg"] == "Waiting for memory"),
+    );
+    // A dictation starts during the wait, then the memory frees up.
+    host.set_paused(true);
+    free.store(true, Ordering::SeqCst);
+    std::thread::sleep(Duration::from_millis(2_500));
+    assert!(
+        fake.bodies().is_empty(),
+        "no request while the dictation runs"
+    );
+    assert_eq!(
+        host.server_pid(),
+        None,
+        "no model load beside the dictation"
+    );
+    host.set_paused(false);
+    let body = span_body(&mut host, "h1");
+    assert_eq!(body["quiet"], false, "{body}");
+    assert_eq!(fake.bodies().len(), 1);
+}
+
+fn stalled_fetch(
+    _: &phonon_fetch::Component,
+    _: &Path,
+    _: &ureq::Agent,
+    progress: &mut dyn FnMut(&phonon_fetch::Progress),
+) -> anyhow::Result<PathBuf> {
+    progress(&phonon_fetch::Progress {
+        label: "meeting model",
+        file: "gemma-4-E2B-it-Q4_0.gguf",
+        done_bytes: 1,
+        total_bytes: 100,
+    });
+    std::thread::sleep(Duration::from_secs(20));
+    anyhow::bail!("stalled")
+}
+
+#[test]
+fn shutdown_during_a_stalled_download_returns_promptly() {
+    let fake = FakeHttp::with_content("x");
+    let cfg = HostConfig {
+        fetch: stalled_fetch,
+        ..config(&fake)
+    };
+    let mut host = GemmaHost::with_config(scratch("stalled"), cfg);
+    host.fetch();
+    wait_for(
+        &mut host,
+        Duration::from_secs(5),
+        |e| matches!(e, GemmaEvent::Status(v) if v["state"] == "downloading"),
+    );
+    assert!(host.busy());
+    let started = Instant::now();
+    drop(host);
+    assert!(
+        started.elapsed() < Duration::from_secs(7),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn shutdown_during_a_slow_server_start_kills_the_child() {
+    let root = installed_root("slowstart");
+    let fake = FakeHttp::with_content("x");
+    fake.set_ready(false); // the model never finishes loading
+    let cfg = HostConfig {
+        ready_timeout: Duration::from_secs(120),
+        ..config(&fake)
+    };
+    let mut host = GemmaHost::with_config(root.clone(), cfg);
+    host.complete("a".into(), "s".into(), "u".into(), 8);
+    let mut pid = None;
+    wait_until(Duration::from_secs(5), || {
+        pid = host.server_pid();
+        pid.is_some()
+    });
+    let pid = pid.unwrap();
+    let _guard = KillOnDrop(pid);
+    let pidfile = root.join("logs/gemma-server.pid");
+    assert_eq!(
+        std::fs::read_to_string(&pidfile).unwrap().trim(),
+        format!("{pid} {}", fake.port()),
+        "the pidfile is written before the model loads"
+    );
+    let started = Instant::now();
+    drop(host);
+    assert!(
+        started.elapsed() < Duration::from_secs(7),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(!alive(pid), "the loading server is stopped");
+    assert!(!pidfile.exists());
+}
+
+#[test]
+fn a_panicking_job_answers_its_id_with_an_error_and_the_next_job_runs() {
+    let root = installed_root("panic");
+    let fake = FakeHttp::with_content("ঠিক আছে।");
+    lock(&test_hooks::PANICS).push(("panic-span".into(), test_hooks::Point::Handle));
+    let mut host = GemmaHost::with_config(root.clone(), config(&fake));
+    let chunks = chunks_of(&root, SR, &tone(2.0, 0.5, 220.0, SR), &[]);
+    host.start_span(gemma_span(
+        "panic-span",
+        chunks.clone(),
+        0,
+        2 * SR as i64,
+        vec![],
+    ));
+    let body = span_body(&mut host, "panic-span");
+    assert!(body["error"].is_string(), "{body}");
+    assert!(!host.busy());
+    host.start_span(gemma_span("next-span", chunks, 0, 2 * SR as i64, vec![]));
+    let body = span_body(&mut host, "next-span");
+    assert_eq!(body["quiet"], false, "the worker still runs: {body}");
+}
+
+#[test]
+fn a_dead_worker_fails_every_id_it_owed() {
+    let root = installed_root("dead");
+    let fake = FakeHttp::with_content("ok");
+    lock(&test_hooks::PANICS).push(("die".into(), test_hooks::Point::Worker));
+    let mut host = GemmaHost::with_config(root, config(&fake));
+    host.complete("die".into(), "s".into(), "u".into(), 8);
+    host.complete("queued".into(), "s".into(), "u".into(), 8);
+    let mut failed = Vec::new();
+    wait_for(&mut host, Duration::from_secs(10), |e| {
+        if let GemmaEvent::LlmComplete { id, result } = e {
+            assert!(result.is_err(), "{id}: {result:?}");
+            failed.push(id.clone());
+        }
+        failed.len() == 2
+    });
+    failed.sort();
+    assert_eq!(failed, ["die", "queued"]);
+    assert!(!host.busy(), "nothing is owed any more");
+    host.complete("late".into(), "s".into(), "u".into(), 8);
+    assert!(
+        completion(&mut host, "late").is_err(),
+        "a job after the worker died is answered too"
+    );
+    let started = Instant::now();
+    drop(host);
+    assert!(started.elapsed() < Duration::from_secs(2));
 }
 
 #[test]
