@@ -171,6 +171,46 @@ final class MeetingPopupTests: XCTestCase {
         XCTAssertEqual(popup.midX, resting.midX)
     }
 
+    /// The capsule panel is wide (room for the chip) only while the idle capsule shows its start
+    /// button; recording keeps it at the plain width so it never covers the call's controls.
+    func testCapsulePanelIsWideOnlyForTheStartButton() {
+        let plain = PillPanelLayout.size.width
+        XCTAssertEqual(plain, 96)
+        XCTAssertEqual(PillPanelLayout.width(showsStartButton: false, isRecording: true), plain)
+        XCTAssertEqual(PillPanelLayout.width(showsStartButton: false, isRecording: false), plain, "idle, no hover")
+        XCTAssertEqual(PillPanelLayout.width(showsStartButton: true, isRecording: false), plain + 2 * PillPanelLayout.wing)
+        XCTAssertEqual(PillPanelLayout.width(showsStartButton: true, isRecording: true), plain, "never wide while recording")
+
+        // the flow agrees: recording never shows the start button
+        var flow = MeetingFlow()
+        flow.hover(true)
+        XCTAssertEqual(
+            PillPanelLayout.width(showsStartButton: flow.showsStartButton, isRecording: flow.isRecording),
+            plain + 2 * PillPanelLayout.wing)
+        flow.started(app: "Zoom")
+        XCTAssertEqual(
+            PillPanelLayout.width(showsStartButton: flow.showsStartButton, isRecording: flow.isRecording), plain)
+
+        // widening keeps the capsule exactly where it was, and the height
+        let screen = NSRect(x: 0, y: 0, width: 1728, height: 1117)
+        let narrow = PillPanelLayout.frame(screen: screen)
+        let wide = PillPanelLayout.frame(screen: screen, wide: true)
+        XCTAssertEqual(narrow.midX, wide.midX)
+        XCTAssertEqual(narrow.minY, wide.minY)
+        XCTAssertEqual(narrow.height, wide.height)
+        XCTAssertEqual(wide.width, plain + 2 * PillPanelLayout.wing)
+    }
+
+    /// The popup panel keeps its old widths except for the Record card, which carries the chip.
+    func testPopupPanelIsWideOnlyForTheRecordCard() {
+        let icon = NSImage()
+        XCTAssertEqual(MeetingPopupPanel.size(for: .ask(icon)).width, 420)
+        XCTAssertEqual(MeetingPopupPanel.size(for: .saved), NSSize(width: 320, height: 96))
+        XCTAssertEqual(MeetingPopupPanel.size(for: .askRule(icon, "Zoom")), MeetingPopupPanel.wideSize)
+        XCTAssertEqual(MeetingPopupPanel.size(for: .undo("x")), MeetingPopupPanel.wideSize)
+        XCTAssertEqual(MeetingPopupPanel.size(for: .questions), MeetingPopupPanel.wideSize)
+    }
+
     // MARK: Renders
 
     private func write(_ view: some View, name: String, size: CGSize) throws {

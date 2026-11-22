@@ -291,4 +291,106 @@ final class MeetingGemmaTranscribeTests: XCTestCase {
                 transcript: nil, job: .waitingForModel, savedError: nil, recording: false),
             .transcribing(progress: nil))
     }
+
+    // MARK: Transcribing again (replace)
+
+    private func oldTranscript(in folder: URL, model: String = "old-model") throws -> Data {
+        try MeetingTranscript(
+            model: model, createdAt: "2026-11-17T12:30:00Z",
+            turns: [MeetingTranscript.Turn(startSeconds: 0, endSeconds: 1, speaker: .me, text: "old words")]
+        ).save(to: folder)
+        return try Data(contentsOf: folder.appendingPathComponent(MeetingTranscript.fileName))
+    }
+
+    func testReplaceRunKeepsTheOldTranscriptUntilCompleteThenSwapsIt() throws {
+        let folder = try writeMeeting("meeting_replace", language: "bn", mic: 10, system: 0, dictated: false)
+        let old = try oldTranscript(in: folder)
+        let transcriptFile = folder.appendingPathComponent(MeetingTranscript.fileName)
+        let staging = folder.appendingPathComponent(MeetingTranscriber.stagingName)
+        var sent: [[String: Any]] = []
+        var finished: [String] = []
+        let transcriber = makeTranscriber { sent.append($0) }
+        transcriber.onFinished = { finished.append($0) }
+
+        transcriber.enqueue(directory: folder)
+        XCTAssertTrue(sent.isEmpty, "a plain enqueue still skips a meeting that has a transcript")
+
+        transcriber.enqueue(directory: folder, replace: true)
+        XCTAssertEqual(sent.count, 1)
+        // in progress: the old file is byte for byte as it was, the work is in the staging folder
+        XCTAssertEqual(try Data(contentsOf: transcriptFile), old)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: staging.appendingPathComponent(MeetingTranscriptProgress.fileName).path))
+        XCTAssertNil(MeetingTranscriptProgress.load(from: folder), "no progress file in the meeting folder")
+        XCTAssertTrue(finished.isEmpty)
+
+        transcriber.handle(answer(sent[0], sentences: [["start": 2.0, "end": 3.0, "text": "New words."]], model: "new-model"))
+        XCTAssertEqual(finished, ["meeting_replace"], "handed to cleanup as a normal finish is")
+        let now = try XCTUnwrap(MeetingTranscript.load(from: folder))
+        XCTAssertEqual(now.model, "new-model")
+        XCTAssertEqual(now.turns.map(\.text), ["New words."])
+        XCTAssertNotEqual(try Data(contentsOf: transcriptFile), old)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: staging.path), "staging is deleted")
+        XCTAssertNil(transcriber.jobs["meeting_replace"])
+    }
+
+    func testAFailedReplaceLeavesTheOldTranscriptAndNoStaging() throws {
+        let folder = try writeMeeting("meeting_replace_fail", language: "bn", mic: 10, dictated: false)
+        let old = try oldTranscript(in: folder)
+        var sent: [[String: Any]] = []
+        var finished = 0
+        let transcriber = makeTranscriber { sent.append($0) }
+        transcriber.onFinished = { _ in finished += 1 }
+        transcriber.enqueue(directory: folder, replace: true)
+        transcriber.handle(["type": "meeting_span", "id": sent[0]["id"] as! String, "error": "model went away"])
+
+        XCTAssertEqual(transcriber.jobs["meeting_replace_fail"], .failed("model went away"))
+        XCTAssertEqual(finished, 0)
+        XCTAssertEqual(try Data(contentsOf: folder.appendingPathComponent(MeetingTranscript.fileName)), old)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: folder.appendingPathComponent(MeetingTranscriber.stagingName).path))
+        XCTAssertNil(MeetingTranscriptProgress.load(from: folder), "the meeting's own progress marker is not created either")
+    }
+
+    func testTheSwapRemovesTheCleanedCopyAndWhatCameFromTheOldTranscript() throws {
+        let folder = try writeMeeting("meeting_replace_clean", language: "bn", mic: 10, dictated: false)
+        _ = try oldTranscript(in: folder)
+        let derived = MeetingTranscriber.derivedFiles
+        XCTAssertTrue(derived.contains(CleanedTranscript.fileName))
+        XCTAssertTrue(derived.contains("actions.json"))
+        for name in derived { try Data("{}".utf8).write(to: folder.appendingPathComponent(name)) }
+        var sent: [[String: Any]] = []
+        let transcriber = makeTranscriber { sent.append($0) }
+        transcriber.enqueue(directory: folder, replace: true)
+        // still there while the new transcript is not complete
+        for name in derived {
+            XCTAssertTrue(FileManager.default.fileExists(atPath: folder.appendingPathComponent(name).path), name)
+        }
+        transcriber.handle(answer(sent[0], sentences: [["start": 1.0, "end": 2.0, "text": "Again."]]))
+        for name in derived {
+            XCTAssertFalse(FileManager.default.fileExists(atPath: folder.appendingPathComponent(name).path), name)
+        }
+        XCTAssertNotNil(MeetingTranscript.load(from: folder))
+    }
+
+    func testAWaitingForModelMeetingCanBeLinedUpAgainInEnglish() throws {
+        let folder = try writeMeeting("meeting_switch", language: "bn", dictated: false)
+        var sent: [[String: Any]] = []
+        let transcriber = makeTranscriber { sent.append($0) }
+        transcriber.gemmaReady = { false }
+        transcriber.enqueue(directory: folder)
+        XCTAssertEqual(transcriber.jobs["meeting_switch"], .waitingForModel)
+
+        var metadata = try JSONDecoder().decode(
+            MeetingMetadata.self, from: Data(contentsOf: folder.appendingPathComponent("metadata.json")))
+        metadata.language = "en"
+        try JSONEncoder().encode(metadata).write(to: folder.appendingPathComponent("metadata.json"))
+        transcriber.enqueue(directory: folder)
+
+        XCTAssertEqual(sent.count, 1)
+        XCTAssertNil(sent[0]["engine"], "now an English job")
+        if case .running = transcriber.jobs["meeting_switch"] {} else { XCTFail("running") }
+        // it is no longer parked: the model arriving does not start a second run
+        transcriber.gemmaReady = { true }
+        transcriber.gemmaStateChanged()
+        XCTAssertEqual(sent.count, 1)
+    }
 }

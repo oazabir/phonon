@@ -327,6 +327,7 @@ struct NotesView: View {
                         cleanup: store.cleanupState(note),
                         cleanupAvailable: store.meetingCleanupAvailable,
                         onTranscribe: { store.transcribeMeeting(note) },
+                        job: store.meetingTranscription[note.id],
                         onTranscribeIn: { store.transcribeMeeting(note, language: $0) },
                         onCleanUp: { store.cleanMeeting(note) }
                     )
@@ -409,6 +410,8 @@ struct NoteDetail: View {
     var cleanup: NoteCleanupState = .none
     var cleanupAvailable = false
     var onTranscribe: () -> Void = {}
+    /// The meeting's place in the transcriber, if it has one.
+    var job: MeetingTranscriptionJob?
     /// "Transcribe in...": a language code for this meeting.
     var onTranscribeIn: (String) -> Void = { _ in }
     var onCleanUp: () -> Void = {}
@@ -528,6 +531,7 @@ struct NoteDetail: View {
                 .foregroundStyle(EmberTheme.mute)
         case .ready(let ready):
             VStack(alignment: .leading, spacing: 12) {
+                retranscribeBar
                 cleanupBar
                 LazyVStack(alignment: .leading, spacing: 12) {
                     ForEach(Array(rows(ready).enumerated()), id: \.offset) { _, row in
@@ -545,6 +549,9 @@ struct NoteDetail: View {
                 .foregroundStyle(EmberTheme.mute)
             }
             .help("Transcribed on this Mac, a minute at a time; dictation always goes first.")
+            if job == .waitingForModel {
+                MeetingLanguageMenu(title: "Transcribe in…", onPick: onTranscribeIn)
+            }
         case .recording:
             Text("Recording. The transcript is made when the meeting ends.")
                 .foregroundStyle(EmberTheme.mute)
@@ -564,6 +571,33 @@ struct NoteDetail: View {
                         .textSelection(.enabled)
                 }
             }
+        }
+    }
+
+    /// A finished transcript can be made again in another language; the old one stays until the
+    /// new one is complete.
+    @ViewBuilder private var retranscribeBar: some View {
+        switch job {
+        case .queued?:
+            Text("Transcribing again… (the old transcript stays until the new one is done)")
+                .font(.system(size: 12.5)).foregroundStyle(EmberTheme.mute)
+        case .waitingForModel?:
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Waiting for the language model… (the old transcript stays until the new one is done)")
+                    .font(.system(size: 12.5)).foregroundStyle(EmberTheme.mute)
+                MeetingLanguageMenu(title: "Transcribe in…", onPick: onTranscribeIn)
+            }
+        case .running(let progress)?:
+            Text("Transcribing again… \(Int((progress * 100).rounded()))%")
+                .font(.system(size: 12.5)).foregroundStyle(EmberTheme.mute)
+        case .failed(let message)?:
+            VStack(alignment: .leading, spacing: 6) {
+                Text("The new transcript stopped: \(message). The old one is kept.")
+                    .font(.system(size: 12.5)).foregroundStyle(EmberTheme.warm)
+                MeetingLanguageMenu(title: "Transcribe again in…", onPick: onTranscribeIn)
+            }
+        case nil:
+            MeetingLanguageMenu(title: "Transcribe again in…", onPick: onTranscribeIn)
         }
     }
 

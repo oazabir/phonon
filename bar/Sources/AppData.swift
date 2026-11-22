@@ -753,6 +753,9 @@ final class NativeAppStore: ObservableObject {
     @Published var recordingMeetingID: String?
     /// The Notes page's Transcribe button: transcribe the meeting in this folder.
     var onTranscribeMeeting: ((URL) -> Void)?
+    /// "Transcribe in..." on a meeting that has a transcript: transcribe again, keeping the old
+    /// one until the new is complete.
+    var onRetranscribeMeeting: ((URL) -> Void)?
     /// Meetings being cleaned, queued or failed this session (`MeetingCleaner`).
     @Published var meetingCleanup: [String: MeetingCleanupJob] = [:]
     /// Whether transcripts can be cleaned on this Mac (the meeting adapter installed or published).
@@ -902,29 +905,45 @@ final class NativeAppStore: ObservableObject {
         onTranscribeMeeting?(note.directory)
     }
 
-    /// "Transcribe in...": the Notes menu for a meeting that has no transcript yet. The language
-    /// is written into that meeting's metadata.json (its other keys, known or not, are kept; the
-    /// file is replaced atomically) and the meeting is queued as the Transcribe button does. A
-    /// language that is not in the list or that this Mac cannot do is ignored, and so is a
-    /// meeting that already has a transcript: re-transcribing one (new transcript written
-    /// beside the old, swapped in when complete) is not built yet, so the old one is never at
-    /// risk. The remembered meeting language is not changed: this is one meeting's choice.
+    /// "Transcribe in...": the Notes menu for a meeting that is ready, failed, or waiting for the
+    /// language model. The language is written into that meeting's metadata.json (its other keys,
+    /// known or not, are kept; the file is replaced atomically) and the meeting is queued as the
+    /// Transcribe button does. A meeting that already has a transcript is transcribed again
+    /// beside it (`onRetranscribeMeeting`): the old transcript stays until the new one is
+    /// complete. When the language differs from the meeting's current one, an earlier
+    /// part-way transcript (transcript.partial.json) is dropped so the run starts from the
+    /// beginning instead of mixing two languages. A language that is not in the list or that
+    /// this Mac cannot do is ignored. The remembered meeting language is not changed: this is one
+    /// meeting's choice.
     func transcribeMeeting(
         _ note: MeetingNote, language: String,
         physicalMemory: UInt64 = ProcessInfo.processInfo.physicalMemory
     ) {
-        guard recordingMeetingID != note.id, note.transcript == nil,
-            !fileManager.fileExists(
-                atPath: note.directory.appendingPathComponent(MeetingTranscript.fileName).path),
+        switch meetingTranscription[note.id] {
+        case .queued?, .running?: return  // already under way: its language is not changed under it
+        default: break
+        }
+        guard recordingMeetingID != note.id,
             let chosen = MeetingLanguages.language(language),
             MeetingLanguages.isAvailable(chosen, physicalMemory: physicalMemory)
         else { return }
         let url = note.directory.appendingPathComponent("metadata.json")
+        let output = MeetingTranscriber.defaultOutput(note.directory)
+        let hasTranscript = fileManager.fileExists(
+            atPath: output.appendingPathComponent(MeetingTranscript.fileName).path)
         do {
             let data = try Data(contentsOf: url)
             guard var object = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
                 lastError = "This meeting's metadata.json could not be read."
                 return
+            }
+            let previous = (try? JSONDecoder().decode(MeetingMetadata.self, from: data))?
+                .effectiveLanguage ?? MeetingLanguages.defaultCode
+            if previous != language {
+                try? fileManager.removeItem(
+                    at: output.appendingPathComponent(MeetingTranscriptProgress.fileName))
+                try? fileManager.removeItem(
+                    at: output.appendingPathComponent(MeetingTranscriber.stagingName, isDirectory: true))
             }
             object["language"] = language
             try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
@@ -934,7 +953,11 @@ final class NativeAppStore: ObservableObject {
             return
         }
         loadMeetings()
-        onTranscribeMeeting?(note.directory)
+        if hasTranscript {
+            onRetranscribeMeeting?(note.directory)
+        } else {
+            onTranscribeMeeting?(note.directory)
+        }
     }
 
     /// A recording has fully stopped (chunks closed, metadata.json final): it is no longer the

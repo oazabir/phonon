@@ -269,7 +269,7 @@ struct MeetingPopupView: View {
     @ObservedObject var model: MeetingPopupModel
 
     var body: some View {
-        let size = MeetingPopupPanel.size(wide: model.content.wide)
+        let size = MeetingPopupPanel.size(for: model.content)
         card
             .shadow(color: .black.opacity(0.72), radius: 17, y: 14)
             .opacity(model.visible ? 1 : 0)
@@ -467,11 +467,19 @@ private struct MeetingRecordButtonStyle: ButtonStyle {
 /// "Not now" leaves the user's app in front with its focus. The transparent
 /// margin is room for the card's shadow and slide.
 final class MeetingPopupPanel: NSPanel {
-    static let size = NSSize(width: 420, height: 96)
+    static let size = NSSize(width: 320, height: 96)
+    /// The Record card, with its language chip.
+    static let askSize = NSSize(width: 420, height: 96)
     /// The per-app question, Undo and the meeting questions: two rows, four buttons.
     static let wideSize = NSSize(width: 480, height: 140)
 
     static func size(wide: Bool) -> NSSize { wide ? wideSize : size }
+
+    /// Each card's own size: the wider ones only for cards that carry the chip or four buttons.
+    static func size(for content: MeetingPopupModel.Content) -> NSSize {
+        if case .ask = content { return askSize }
+        return size(wide: content.wide)
+    }
     static let topMargin: CGFloat = 8
     /// Below the card: its shadow (0 14px 34px in the mock).
     static let bottomMargin: CGFloat = 40
@@ -594,7 +602,7 @@ final class MeetingPopupController {
         guard !headless else { return }
         let panel = self.panel ?? makePanel()
         self.panel = panel
-        let size = MeetingPopupPanel.size(wide: model.content.wide)
+        let size = MeetingPopupPanel.size(for: model.content)
         panel.setFrame(
             MeetingPopupPanel.frame(screen: PillPanel.screenFrame(), size: size), display: false)
         panel.contentView?.frame = NSRect(origin: .zero, size: size)
@@ -693,30 +701,34 @@ struct PillPanelContent: View {
     var body: some View {
         PillView(state: state, onStop: onStop, onStart: onStart, onLanguage: onLanguage)
             .padding(PillPanelLayout.insets)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
 
 enum PillPanelLayout {
     static let capsule = NSSize(width: 80, height: 16)
-    /// Room each side of the capsule for the start button's language chip. Clicks pass through
-    /// it, and the pointer only counts as over the capsule here while the start button shows.
-    static let wing: CGFloat = 100
-    static let insets = EdgeInsets(top: 12, leading: 8 + wing, bottom: 12, trailing: 8 + wing)
+    static let insets = EdgeInsets(top: 12, leading: 8, bottom: 12, trailing: 8)
     static let size = NSSize(
         width: capsule.width + insets.leading + insets.trailing,
         height: capsule.height + insets.top + insets.bottom)
 
-    /// The part of the panel frame around the capsule itself, without the wings.
-    static func core(of frame: NSRect) -> NSRect {
-        frame.insetBy(dx: wing, dy: 0)
+    /// Room each side of the capsule for the start button's language chip.
+    static let wing: CGFloat = 100
+
+    /// The panel's width: the plain 96 pt (room for the stop button), widened for the language
+    /// chip only while the idle capsule shows its start button. A wider panel would take the
+    /// mouse over a strip of the screen for a whole call, so while recording it never is.
+    static func width(showsStartButton: Bool, isRecording: Bool) -> CGFloat {
+        showsStartButton && !isRecording ? size.width + 2 * wing : size.width
     }
 
     /// The panel frame that keeps the capsule at its resting spot.
-    static func frame(screen: NSRect) -> NSRect {
+    static func frame(screen: NSRect, wide: Bool = false) -> NSRect {
         let resting = PanelGeometry.restingFrame(screen: screen, size: capsule)
+        let extra = wide ? wing : 0
         return NSRect(
-            x: resting.minX - insets.leading, y: resting.minY - insets.bottom,
-            width: size.width, height: size.height)
+            x: resting.minX - insets.leading - extra, y: resting.minY - insets.bottom,
+            width: size.width + 2 * extra, height: size.height)
     }
 }
 
@@ -773,19 +785,14 @@ final class CapsuleHoverWatch {
 final class PillHostingView<Content: View>: NSHostingView<Content> {
     var onHover: (Bool) -> Void = { _ in }
     private var area: NSTrackingArea?
-    /// The wings count as the capsule only while the start button (and its chip) shows.
-    var includesWings = false {
-        didSet { if includesWings != oldValue { updateTrackingAreas() } }
-    }
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
         if let area { removeTrackingArea(area) }
-        let rect = includesWings ? bounds : bounds.insetBy(dx: PillPanelLayout.wing, dy: 0)
         let area = NSTrackingArea(
-            rect: rect, options: [.mouseEnteredAndExited, .activeAlways],
+            rect: .zero, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
             owner: self, userInfo: nil)
         addTrackingArea(area)
         self.area = area

@@ -13,7 +13,32 @@ final class MeetingTranscriber {
     /// A meeting's transcript.json is written.
     var onFinished: ((String) -> Void)?
     /// Where a meeting's transcript files go: its own folder (a check can point elsewhere).
-    var outputDirectory: (URL) -> URL = { $0 }
+    var outputDirectory: (URL) -> URL = MeetingTranscriber.defaultOutput
+
+    /// Where a meeting's transcript files go by default: its own folder.
+    nonisolated static func defaultOutput(_ directory: URL) -> URL { directory }
+
+    /// Where a re-transcription writes until it is complete (the old transcript stays beside it).
+    static let stagingName = "retranscribe"
+    /// Files made from a transcript, which a new transcript makes stale.
+    static let derivedFiles = [
+        CleanedTranscript.fileName, MeetingCleanupProgress.fileName, "actions.json",
+    ]
+    /// Meetings whose current or queued run is a replacement for an existing transcript.
+    private var replacing: Set<String> = []
+
+    private func staging(_ directory: URL) -> URL {
+        outputDirectory(directory).appendingPathComponent(Self.stagingName, isDirectory: true)
+    }
+
+    private func output(for directory: URL) -> URL {
+        replacing.contains(directory.lastPathComponent) ? staging(directory) : outputDirectory(directory)
+    }
+
+    private func endReplacement(_ directory: URL) {
+        guard replacing.remove(directory.lastPathComponent) != nil else { return }
+        try? FileManager.default.removeItem(at: staging(directory))
+    }
     /// Whether the Gemma model can take a span now. A meeting in a Gemma language (anything but
     /// English) waits, as `.waitingForModel`, until it can; English meetings never ask.
     var gemmaReady: () -> Bool = { true }
@@ -44,17 +69,24 @@ final class MeetingTranscriber {
 
     /// Transcribe the meeting in `directory` (after its recording stopped, or from the Notes
     /// button), resuming from its progress file when there is one.
-    func enqueue(directory: URL) {
+    ///
+    /// `replace` transcribes again over a finished transcript: the run works in a staging folder
+    /// and the old transcript (and its cleaned copy) stays until the new one is complete. A
+    /// meeting parked for the Gemma model is taken out of the park and lined up again, so a new
+    /// language (its metadata.json is read again when it starts) takes effect.
+    func enqueue(directory: URL, replace: Bool = false) {
         let id = directory.lastPathComponent
-        guard current?.id != id, !waiting.contains(where: { $0.lastPathComponent == id }),
-            !parked.contains(where: { $0.lastPathComponent == id })
-        else {
+        guard current?.id != id, !waiting.contains(where: { $0.lastPathComponent == id }) else {
             return
         }
+        parked.removeAll { $0.lastPathComponent == id }
         let output = outputDirectory(directory)
-        if FileManager.default.fileExists(
+        let hasTranscript = FileManager.default.fileExists(
             atPath: output.appendingPathComponent(MeetingTranscript.fileName).path)
-        {
+        if replace {
+            replacing.insert(id)
+            try? FileManager.default.removeItem(at: staging(directory))
+        } else if hasTranscript {
             return
         }
         waiting.append(directory)
@@ -92,6 +124,8 @@ final class MeetingTranscriber {
                 at: root, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? []
         for folder in folders.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
             let output = outputDirectory(folder)
+            // a re-transcription a quit interrupted starts over if asked again; the old stays
+            try? fileManager.removeItem(at: staging(folder))
             guard let progress = MeetingTranscriptProgress.load(from: output) else { continue }
             let marker = output.appendingPathComponent(MeetingTranscriptProgress.fileName)
             if fileManager.fileExists(atPath: output.appendingPathComponent(MeetingTranscript.fileName).path) {
@@ -115,11 +149,12 @@ final class MeetingTranscriber {
         guard current == nil, !waiting.isEmpty else { return }
         let directory = waiting.removeFirst()
         let id = directory.lastPathComponent
-        let output = outputDirectory(directory)
+        let output = output(for: directory)
         guard
             let data = try? Data(contentsOf: directory.appendingPathComponent("metadata.json")),
             let metadata = try? JSONDecoder().decode(MeetingMetadata.self, from: data)
         else {
+            endReplacement(directory)
             jobs[id] = .failed("This meeting's metadata.json could not be read.")
             startNext()
             return
@@ -135,6 +170,7 @@ final class MeetingTranscriber {
         }
         if metadata.micChunks.isEmpty && metadata.systemChunks.isEmpty {
             // A recording that never started: nothing to hear, and Notes does not list it.
+            endReplacement(directory)
             try? FileManager.default.removeItem(
                 at: output.appendingPathComponent(MeetingTranscriptProgress.fileName))
             jobs[id] = nil
@@ -277,6 +313,8 @@ final class MeetingTranscriber {
         var progress = job.progress
         progress.error = message
         try? progress.save(to: job.output)
+        // A replacement that fails leaves the old transcript as it was, and no staged leftovers.
+        endReplacement(job.directory)
         NSLog("phonon meeting transcript: \(job.id) failed after \(job.spans) spans")
         current = nil
         jobs[job.id] = .failed(message)
@@ -296,6 +334,10 @@ final class MeetingTranscriber {
                 + "\(transcript.wordCount) words, \(job.dictatedWordsRemoved) dictated words left out "
                 + "(\(job.metadata.dictations?.count ?? 0) dictations), \(job.spans) spans in "
                 + String(format: "%.1f s", Date().timeIntervalSince(job.started)))
+        if replacing.contains(job.id), !swapIn(job) {
+            fail(job, message: "Could not replace the old transcript.")
+            return
+        }
         current = nil
         jobs[job.id] = nil
         // Hand off (cleanup writes its own progress file) before the marker goes, so a quit in
@@ -304,5 +346,23 @@ final class MeetingTranscriber {
         try? FileManager.default.removeItem(
             at: job.output.appendingPathComponent(MeetingTranscriptProgress.fileName))
         startNext()
+    }
+
+    /// The complete staged transcript replaces transcript.json in one atomic step; what was made
+    /// from the old one (the cleaned copy, its progress, action items) goes, so cleanup runs
+    /// again on the new transcript; the staging folder is deleted.
+    private func swapIn(_ job: Job) -> Bool {
+        let files = FileManager.default
+        let real = outputDirectory(job.directory)
+        do {
+            _ = try files.replaceItemAt(
+                real.appendingPathComponent(MeetingTranscript.fileName),
+                withItemAt: job.output.appendingPathComponent(MeetingTranscript.fileName))
+        } catch {
+            return false
+        }
+        for name in Self.derivedFiles { try? files.removeItem(at: real.appendingPathComponent(name)) }
+        endReplacement(job.directory)
+        return true
     }
 }

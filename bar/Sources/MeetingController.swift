@@ -198,7 +198,7 @@ final class MeetingController {
 
     /// The cards' chip shows the remembered language and picks a new one for the next recording.
     private func showLanguageOnCards() {
-        popup.model.language = store.settings.meetingLanguage
+        popup.model.language = store.settings.meetingLanguage  // the chip falls back to English itself
         popup.model.physicalMemory = physicalMemory
         popup.model.onLanguage = { [weak self] code in self?.setLanguage(code) }
     }
@@ -234,7 +234,10 @@ final class MeetingController {
             windowTitle: nil,
             conferenceURL: nil,
             micDevice: micDevice)
-        metadata.language = store.settings.meetingLanguage
+        // A stored code this Mac cannot use (a copied settings.json, a hand edit, an older build)
+        // never reaches a recording: English, so no Gemma job is queued on a small Mac.
+        let stored = store.settings.meetingLanguage
+        metadata.language = canUseLanguage(stored) ? stored : MeetingLanguages.defaultCode
         return metadata
     }
 

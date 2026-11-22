@@ -29,8 +29,8 @@ final class MeetingLanguagePickerTests: XCTestCase {
         XCTAssertEqual(MeetingLanguagePickerModel(selection: "bn", physicalMemory: 16 * gib).chipTitle, "Bengali")
         XCTAssertEqual(
             MeetingLanguagePickerModel(selection: "auto", physicalMemory: 16 * gib).chipTitle, "Detect for me")
-        // a code the table no longer has still shows something
-        XCTAssertEqual(MeetingLanguagePickerModel(selection: "xx", physicalMemory: 16 * gib).chipTitle, "xx")
+        // a code the table does not have shows as English
+        XCTAssertEqual(MeetingLanguagePickerModel(selection: "xx", physicalMemory: 16 * gib).chipTitle, "English")
     }
 
     func testRowsFollowTheListOrderWithEnglishFirstAndAutoLast() {
@@ -274,24 +274,115 @@ final class MeetingLanguagePickerTests: XCTestCase {
         XCTAssertNil(object["language"])
     }
 
-    func testRetranscribingKeepsTheOldTranscriptUntilTheNewOneIsComplete() throws {
-        // Limitation, on purpose: "Transcribe in..." is offered only for a meeting without a
-        // transcript. Asked anyway for one that has it, the store does nothing: the transcript
-        // and the metadata stay as they were, nothing is queued, so the old transcript can never
-        // be replaced by a half-finished one. (Re-transcribing is deferred.)
-        let note = try writeNote("meeting_done", language: "en", transcript: true)
+    /// A meeting folder with chunks (so a transcriber will take it), in `language`.
+    private func writeMeetingWithAudio(_ id: String, language: String?, transcript: Bool = false) throws -> MeetingNote {
+        let folder = store.meetingsDirectory.appendingPathComponent(id, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        var metadata = MeetingMetadata(id: id, startedAt: "2026-11-17T12:00:00Z", startedHostNs: 0)
+        metadata.sampleRate = 1_000
+        metadata.micChunks = (0..<2).map {
+            MeetingChunk(index: $0, file: ChunkedWavWriter.fileName($0), startSample: Int64($0 * 5_000), sampleCount: 5_000, startHostNs: nil)
+        }
+        metadata.language = language
+        try JSONEncoder().encode(metadata).write(to: folder.appendingPathComponent("metadata.json"))
+        if transcript {
+            try MeetingTranscript(model: "old-model", createdAt: "2026-11-17T12:30:00Z", turns: [])
+                .save(to: folder)
+        }
+        return MeetingNote(metadata: metadata, directory: folder)
+    }
+
+    private func wiredTranscriber(_ sent: @escaping ([String: Any]) -> Void) -> MeetingTranscriber {
+        let transcriber = MeetingTranscriber()
+        transcriber.send = sent
+        transcriber.setEngineReady(true)
+        store.onTranscribeMeeting = { transcriber.enqueue(directory: $0) }
+        store.onRetranscribeMeeting = { transcriber.enqueue(directory: $0, replace: true) }
+        return transcriber
+    }
+
+    func testTranscribeInOnAFinishedMeetingReplacesOnlyWhenTheNewOneIsComplete() throws {
+        var note = try writeMeetingWithAudio("meeting_done", language: "en", transcript: true)
+        note.transcript = MeetingTranscript.load(from: note.directory)
         let transcriptFile = note.directory.appendingPathComponent(MeetingTranscript.fileName)
         let before = try Data(contentsOf: transcriptFile)
-        let metadataBefore = try Data(contentsOf: note.directory.appendingPathComponent("metadata.json"))
-        var withTranscript = note
-        withTranscript.transcript = try JSONDecoder().decode(
-            MeetingTranscript.self, from: Data(contentsOf: transcriptFile))
-        var queued = 0
-        store.onTranscribeMeeting = { _ in queued += 1 }
-        store.transcribeMeeting(withTranscript, language: "bn", physicalMemory: 16 * gib)
-        XCTAssertEqual(queued, 0)
-        XCTAssertEqual(try Data(contentsOf: transcriptFile), before)
-        XCTAssertEqual(try Data(contentsOf: note.directory.appendingPathComponent("metadata.json")), metadataBefore)
+        var sent: [[String: Any]] = []
+        let transcriber = wiredTranscriber { sent.append($0) }
+
+        store.transcribeMeeting(note, language: "bn", physicalMemory: 16 * gib)
+        XCTAssertEqual(sent.count, 1, "queued as a replacement")
+        XCTAssertEqual(sent[0]["language"] as? String, "bn")
+        XCTAssertEqual(try Data(contentsOf: transcriptFile), before, "the old transcript is untouched while it runs")
+
+        transcriber.handle([
+            "type": "meeting_span", "id": sent[0]["id"] as! String, "model": "gemma-test",
+            "sentences": [["start": 1.0, "end": 2.0, "text": "Hello."]],
+        ])
+        XCTAssertNotEqual(try Data(contentsOf: transcriptFile), before, "replaced once complete")
+        XCTAssertEqual(MeetingTranscript.load(from: note.directory)?.model, "gemma-test")
+    }
+
+    func testAMeetingWaitingForTheModelCanBeSwitchedToEnglishFromNotes() throws {
+        let note = try writeMeetingWithAudio("meeting_wait", language: "bn")
+        var sent: [[String: Any]] = []
+        let transcriber = wiredTranscriber { sent.append($0) }
+        transcriber.gemmaReady = { false }
+        transcriber.enqueue(directory: note.directory)
+        XCTAssertEqual(transcriber.jobs["meeting_wait"], .waitingForModel)
+        store.meetingTranscription = transcriber.jobs
+
+        store.transcribeMeeting(note, language: "en", physicalMemory: 8 * gib)
+        XCTAssertEqual(sent.count, 1)
+        XCTAssertNil(sent[0]["engine"])
+        let metadata = try JSONDecoder().decode(
+            MeetingMetadata.self, from: Data(contentsOf: note.directory.appendingPathComponent("metadata.json")))
+        XCTAssertEqual(metadata.effectiveLanguage, "en")
+    }
+
+    func testChangingLanguageOnAFailedMeetingStartsOverButTheSameLanguageResumes() throws {
+        for (language, resumes) in [("hi", false), ("bn", true)] {
+            let id = "meeting_failed_\(language)"
+            let note = try writeMeetingWithAudio(id, language: "bn")
+            var progress = MeetingTranscriptProgress()
+            progress.mic.cursor = 5_000
+            progress.mic.sentences = [TimedSentence(start: 0, end: 1, text: "earlier words")]
+            progress.error = "the model stopped"
+            try progress.save(to: note.directory)
+            // a leftover staged run goes when the language changes
+            let staged = note.directory.appendingPathComponent(MeetingTranscriber.stagingName)
+            try FileManager.default.createDirectory(at: staged, withIntermediateDirectories: true)
+
+            var sent: [[String: Any]] = []
+            _ = wiredTranscriber { sent.append($0) }
+            store.transcribeMeeting(note, language: language, physicalMemory: 16 * gib)
+
+            XCTAssertEqual(sent.count, 1, language)
+            XCTAssertEqual(
+                sent[0]["start_sample"] as? Int64, resumes ? 5_000 : 0,
+                resumes ? "same language: resumes at the cursor" : "new language: from the start")
+            if resumes {
+                XCTAssertEqual(MeetingTranscriptProgress.load(from: note.directory)?.mic.sentences.count, 1)
+            } else {
+                XCTAssertTrue(MeetingTranscriptProgress.load(from: note.directory)?.mic.sentences.isEmpty ?? true)
+                XCTAssertFalse(FileManager.default.fileExists(atPath: staged.path))
+            }
+        }
+    }
+
+    func testAStoredLanguageThisMacCannotUseNeverReachesARecording() throws {
+        store.setMeetingLanguage("bn")  // from a copied settings.json
+        let small = controller(memory: 8 * gib)
+        XCTAssertEqual(
+            small.makeMetadata(id: "m", bundleID: nil, appName: "Note taker", micDevice: nil).language, "en")
+        XCTAssertEqual(
+            MeetingLanguagePickerModel(selection: store.settings.meetingLanguage, physicalMemory: 8 * gib).chipTitle,
+            "English")
+        let shown = MeetingLanguagePickerModel(selection: "bn", physicalMemory: 8 * gib).rows
+        XCTAssertEqual(shown.filter(\.isSelected).map(\.code), ["en"], "a greyed row is never shown selected")
+        // and on a Mac that can, it is used
+        let big = controller()
+        XCTAssertEqual(
+            big.makeMetadata(id: "m", bundleID: nil, appName: "Note taker", micDevice: nil).language, "bn")
     }
 
     func testTheTranscriberStillSkipsAMeetingThatHasATranscript() throws {

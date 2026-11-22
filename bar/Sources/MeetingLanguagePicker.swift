@@ -27,9 +27,16 @@ struct MeetingLanguagePickerModel: Equatable {
         language.code == MeetingLanguages.auto ? autoTitle : language.name
     }
 
-    /// The chip: the language's name; a code the table no longer has shows as itself.
+    /// What is shown as chosen: the stored code, or English when it is not in the list or this
+    /// Mac cannot do it (so a greyed row is never shown selected, and a recording is never
+    /// started in it: `MeetingController.makeMetadata` falls back the same way).
+    var shownSelection: String {
+        select(selection) ?? MeetingLanguages.defaultCode
+    }
+
+    /// The chip: the shown language's name.
     var chipTitle: String {
-        MeetingLanguages.language(selection).map(Self.title(of:)) ?? selection
+        MeetingLanguages.language(shownSelection).map(Self.title(of:)) ?? shownSelection
     }
 
     /// The list in picker order, narrowed by `query` (names, codes and aliases, and the title
@@ -47,7 +54,7 @@ struct MeetingLanguagePickerModel: Equatable {
             return Row(
                 code: language.code, title: Self.title(of: language),
                 tag: language.verified ? nil : Self.betaTag, isEnabled: enabled,
-                reason: enabled ? nil : Self.memoryReason, isSelected: language.code == selection)
+                reason: enabled ? nil : Self.memoryReason, isSelected: language.code == shownSelection)
         }
     }
 

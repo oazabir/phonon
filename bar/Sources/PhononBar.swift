@@ -2430,7 +2430,8 @@ final class AppController: NSObject, NSApplicationDelegate {
     private let capsuleHover = CapsuleHoverWatch()
     private var capsuleHoverArming: AnyCancellable?
     private var languageSync: AnyCancellable?
-    private var pillHost: PillHostingView<PillPanelContent>?
+    /// The capsule panel is wider only while the start button and its chip show.
+    private var pillWide = false
     private lazy var updates = UpdateController(store: appStore)
     private var updateMenuItem: NSMenuItem?
 
@@ -2526,6 +2527,9 @@ final class AppController: NSObject, NSApplicationDelegate {
         appStore.onTranscribeMeeting = { [weak self] directory in
             self?.meetingTranscriber.enqueue(directory: directory)
         }
+        appStore.onRetranscribeMeeting = { [weak self] directory in
+            self?.meetingTranscriber.enqueue(directory: directory, replace: true)
+        }
         appStore.onCleanMeeting = { [weak self] directory in
             self?.meetingCleaner.enqueue(directory: directory)
         }
@@ -2611,7 +2615,6 @@ final class AppController: NSObject, NSApplicationDelegate {
                 onLanguage: { [weak self] code in self?.meetings.setLanguage(code) }))
         host.frame = NSRect(origin: .zero, size: PillPanelLayout.size)
         host.onHover = { [weak self] inside in self?.meetings.hover(inside) }
-        pillHost = host
         panel.contentView = host
         state.physicalMemory = meetings.physicalMemory
         languageSync = appStore.$settings.map(\.meetingLanguage).removeDuplicates()
@@ -2619,11 +2622,7 @@ final class AppController: NSObject, NSApplicationDelegate {
         self.panel = panel
         // Hovering the idle capsule shows the note taker's start button. The panel ignores
         // the mouse until the pointer is over it, so a global mouse-moved watch notices.
-        // The wings (room for the start button's chip) count only once the start button shows.
-        capsuleHover.area = { [weak self] in
-            guard let self, let frame = self.panel?.frame else { return .zero }
-            return self.capsuleHover.inside ? frame : PillPanelLayout.core(of: frame)
-        }
+        capsuleHover.area = { [weak self] in self?.panel?.frame ?? .zero }
         capsuleHover.onChange = { [weak self] inside in self?.meetings.hover(inside) }
         capsuleHoverArming = state.$mode.combineLatest(state.$meetingRecording, state.$showWhenIdle)
             .receive(on: DispatchQueue.main)
@@ -2919,9 +2918,20 @@ final class AppController: NSObject, NSApplicationDelegate {
     /// The capsule follows the meeting UI: red light while recording, the stop
     /// button on hover, and the pointer only while recording.
     private func meetingFlowChanged(_ flow: MeetingFlow) {
+        // The panel widens for the chip before the start button shows, and is back to its plain
+        // width as soon as the button is gone (never wide while recording).
+        setPillWide(flow.showsStartButton)
         state.apply(flow)
-        pillHost?.includesWings = flow.showsStartButton
         panel?.ignoresMouseEvents = !flow.capsuleAcceptsMouse
+    }
+
+    private func setPillWide(_ wide: Bool) {
+        guard wide != pillWide else { return }
+        pillWide = wide
+        guard let panel else { return }
+        let target = PillPanelLayout.frame(screen: PillPanel.screenFrame(), wide: wide)
+        panel.contentView?.setFrameSize(target.size)
+        panel.setFrame(target, display: false)
     }
 
     @objc private func toggleMeetingNotes() {
@@ -3254,8 +3264,8 @@ final class AppController: NSObject, NSApplicationDelegate {
         // panel is never ordered out, so gating this on visibility left the
         // capsule stranded on whichever display it first appeared on. It now
         // follows the screen holding the pointer, like the rest of the UI.
-        let target = PillPanelLayout.frame(screen: PillPanel.screenFrame())
-        panel.contentView?.setFrameSize(PillPanelLayout.size)
+        let target = PillPanelLayout.frame(screen: PillPanel.screenFrame(), wide: pillWide)
+        panel.contentView?.setFrameSize(target.size)
         if panel.frame != target {
             panel.setFrame(target, display: false)
         }
