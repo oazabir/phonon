@@ -328,6 +328,8 @@ struct NotesView: View {
                         cleanupAvailable: store.meetingCleanupAvailable,
                         onTranscribe: { store.transcribeMeeting(note) },
                         job: store.meetingTranscription[note.id],
+                        gemma: store.gemmaState, gemmaMessage: store.gemmaMessage,
+                        onOfferGemma: { store.requestGemmaSheet(.forLanguage(note.metadata.effectiveLanguage)) },
                         onTranscribeIn: { store.transcribeMeeting(note, language: $0) },
                         onCleanUp: { store.cleanMeeting(note) }
                     )
@@ -412,6 +414,10 @@ struct NoteDetail: View {
     var onTranscribe: () -> Void = {}
     /// The meeting's place in the transcriber, if it has one.
     var job: MeetingTranscriptionJob?
+    /// The language model's state and the button that opens its download sheet (never downloads).
+    var gemma: GemmaState = .unknown
+    var gemmaMessage = ""
+    var onOfferGemma: () -> Void = {}
     /// "Transcribe in...": a language code for this meeting.
     var onTranscribeIn: (String) -> Void = { _ in }
     var onCleanUp: () -> Void = {}
@@ -549,7 +555,10 @@ struct NoteDetail: View {
                 .foregroundStyle(EmberTheme.mute)
             }
             .help("Transcribed on this Mac, a minute at a time; dictation always goes first.")
-            if job == .waitingForModel {
+        case .waitingForModel:
+            VStack(alignment: .leading, spacing: 8) {
+                GemmaWaitRow(state: gemma, message: gemmaMessage, onOffer: onOfferGemma)
+                    .help("The recording is safe; it is transcribed as soon as the language model is ready.")
                 MeetingLanguageMenu(title: "Transcribe in…", onPick: onTranscribeIn)
             }
         case .recording:
@@ -583,8 +592,10 @@ struct NoteDetail: View {
                 .font(.system(size: 12.5)).foregroundStyle(EmberTheme.mute)
         case .waitingForModel?:
             VStack(alignment: .leading, spacing: 6) {
-                Text("Waiting for the language model… (the old transcript stays until the new one is done)")
-                    .font(.system(size: 12.5)).foregroundStyle(EmberTheme.mute)
+                GemmaWaitRow(
+                    state: gemma, message: gemmaMessage,
+                    suffix: " (the old transcript stays until the new one is done)", onOffer: onOfferGemma)
+                    .font(.system(size: 12.5))
                 MeetingLanguageMenu(title: "Transcribe in…", onPick: onTranscribeIn)
             }
         case .running(let progress)?:

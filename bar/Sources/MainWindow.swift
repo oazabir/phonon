@@ -204,6 +204,9 @@ struct PhononMainView: View {
                 NSApp.terminate(nil)
             }
         }
+        .sheet(item: $store.gemmaSheet) { request in
+            GemmaDownloadSheet(store: store, request: request)
+        }
         .sheet(isPresented: $showPrivacyChoice, onDismiss: offerImport) {
             PrivacyChoiceView(store: store) {
                 showPrivacyChoice = false
@@ -1129,6 +1132,11 @@ struct SettingsView: View {
                             + "built-in speech model; other languages need a Mac with 16 GB of "
                             + "memory."
                     ) { MeetingLanguageSettingPicker(store: store) }
+                    SettingRow(
+                        "Language model",
+                        help: "The 3.4 GB model that transcribes meetings in other languages, on "
+                            + "this Mac. It is downloaded only when you ask."
+                    ) { GemmaSettingsRow(store: store) }
                     MeetingRulesEditor(store: store, onChanged: onSettingsChanged)
                 }
 

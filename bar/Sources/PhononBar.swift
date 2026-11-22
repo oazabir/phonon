@@ -2423,6 +2423,10 @@ final class AppController: NSObject, NSApplicationDelegate {
         send: { [weak self] command in self?.engine.send(command) })
     private lazy var meetings = MeetingController(store: appStore)
     private let meetingTranscriber = MeetingTranscriber()
+    /// The language model's state, from the engine's `gemma` events. Its download is started
+    /// only by the download sheet's button (`appStore.onDownloadGemma`).
+    private let gemmaLink = GemmaModelLink()
+    private var gemmaSync: AnyCancellable?
     private lazy var meetingCleaner = MeetingCleaner.live(
         support: PhononDataPaths.supportDirectory())
     private lazy var newMicrophones = NewMicrophoneController(store: appStore)
@@ -2512,6 +2516,18 @@ final class AppController: NSObject, NSApplicationDelegate {
         // Meeting transcripts: after each recording stops, from the Notes button, and at
         // launch for any a quit interrupted. Spans go through the engine's meeting queue.
         meetingTranscriber.send = { [weak self] command in self?.engine.send(command) }
+        // A meeting in a Gemma language waits until the model's files are installed; the link's
+        // `ready` event lines it up. A parked meeting stays parked on too_small or an error.
+        gemmaLink.send = { [weak self] command in self?.engine.send(command) }
+        meetingTranscriber.gemmaReady = { [weak self] in self?.gemmaLink.state == .ready }
+        gemmaLink.onStateChange = { [weak self] state in
+            if state == .ready { self?.meetingTranscriber.gemmaStateChanged() }
+        }
+        gemmaSync = gemmaLink.$state.combineLatest(gemmaLink.$message).sink { [weak self] state, message in
+            self?.appStore.gemmaState = state
+            self?.appStore.gemmaMessage = message
+        }
+        appStore.onDownloadGemma = { [weak self] in self?.gemmaLink.download() }
         PromptTester.shared.send = { [weak self] command in self?.engine.send(command) }
         PromptTester.shared.isReady = { [weak self] in self?.enginesReady == true }
         meetingTranscriber.onJobsChanged = { [weak self] jobs in
@@ -2975,6 +2991,7 @@ final class AppController: NSObject, NSApplicationDelegate {
         enginesReady = false
         meetingTranscriber.setEngineReady(false)
         meetingCleaner.setEngineReady(false)
+        gemmaLink.engineStopped()
         appStore.engineReady = false
         appStore.engineMessage = "Engine restarting"
         streamActive = false
@@ -3029,6 +3046,8 @@ final class AppController: NSObject, NSApplicationDelegate {
             }
             meetingTranscriber.setEngineReady(true)
             meetingCleaner.setEngineReady(true)
+            // where the language model stands (status only: nothing is downloaded)
+            gemmaLink.refresh()
             if isRecording && state.streamingPreviewEnabled && !streamActive {
                 startAsrStream()
             }
@@ -3205,6 +3224,8 @@ final class AppController: NSObject, NSApplicationDelegate {
             }
         case "meeting_span":
             meetingTranscriber.handle(ev)
+        case "gemma":
+            gemmaLink.handle(ev)
         case "dictation":
             // the engine's meeting holds: meeting cleanup pauses while a dictation runs
             meetingCleaner.setDictationQuiet(ev["quiet"] as? Bool ?? false)

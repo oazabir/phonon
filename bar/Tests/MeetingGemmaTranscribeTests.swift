@@ -289,7 +289,7 @@ final class MeetingGemmaTranscribeTests: XCTestCase {
         XCTAssertEqual(
             NoteTranscriptState.resolve(
                 transcript: nil, job: .waitingForModel, savedError: nil, recording: false),
-            .transcribing(progress: nil))
+            .waitingForModel)
     }
 
     // MARK: Transcribing again (replace)
@@ -391,6 +391,128 @@ final class MeetingGemmaTranscribeTests: XCTestCase {
         // it is no longer parked: the model arriving does not start a second run
         transcriber.gemmaReady = { true }
         transcriber.gemmaStateChanged()
+        XCTAssertEqual(sent.count, 1)
+    }
+
+    // MARK: The model link and download sheet (Task 12)
+
+    private func gemmaEvent(
+        _ state: String, pct: Double = 0, msg: String = "", bytes: Int64 = GemmaModelLink.downloadBytes
+    ) -> [String: Any] {
+        ["type": "gemma", "state": state, "pct": pct, "bytes": bytes, "msg": msg]
+    }
+
+    func test_state_follows_gemma_events() {
+        let link = GemmaModelLink()
+        XCTAssertEqual(link.state, .unknown)
+        var seen: [GemmaState] = []
+        link.onStateChange = { seen.append($0) }
+
+        link.handle(gemmaEvent("absent"))
+        XCTAssertEqual(link.state, .absent)
+        link.handle(gemmaEvent("downloading", pct: 0.425))
+        XCTAssertEqual(link.state, .downloading(0.425))
+        link.handle(gemmaEvent("loading", msg: "Waiting for memory"))
+        XCTAssertEqual(link.state, .loading)
+        XCTAssertEqual(link.message, "Waiting for memory")
+        link.handle(gemmaEvent("ready", pct: 1))
+        XCTAssertEqual(link.state, .ready)
+        link.handle(gemmaEvent("error", msg: "no space left"))
+        XCTAssertEqual(link.state, .error("no space left"))
+        link.handle(gemmaEvent("too_small", msg: "Needs a Mac with 16 GB of memory"))
+        XCTAssertEqual(link.state, .tooSmall)
+        XCTAssertEqual(
+            seen,
+            [.absent, .downloading(0.425), .loading, .ready, .error("no space left"), .tooSmall])
+
+        // the same state again is not a change; a progress step is
+        link.handle(gemmaEvent("too_small"))
+        XCTAssertEqual(seen.count, 6)
+        link.handle(gemmaEvent("downloading", pct: 2.0))
+        XCTAssertEqual(link.state, .downloading(1.0), "pct is kept in 0...1")
+
+        // events that are not Gemma's, or that say nothing known, change nothing
+        link.handle(["type": "meeting_span", "state": "absent"])
+        link.handle(gemmaEvent("???"))
+        link.handle(["type": "gemma"])
+        XCTAssertEqual(link.state, .downloading(1.0))
+        // an error without text still reads as an error
+        link.handle(["type": "gemma", "state": "error"])
+        if case .error(let text) = link.state { XCTAssertFalse(text.isEmpty) } else { XCTFail("error") }
+    }
+
+    func test_download_is_sent_only_by_the_button_never_by_status() {
+        let link = GemmaModelLink()
+        var sent: [[String: Any]] = []
+        link.send = { sent.append($0) }
+
+        link.refresh()
+        XCTAssertEqual(sent.compactMap { $0["cmd"] as? String }, ["gemma_status"])
+        for state in ["absent", "downloading", "loading", "ready", "error", "too_small"] {
+            link.handle(gemmaEvent(state, pct: 0.1, msg: "x"))
+        }
+        link.release()
+        XCTAssertEqual(sent.compactMap { $0["cmd"] as? String }, ["gemma_status", "gemma_release"])
+        XCTAssertFalse(sent.contains { ($0["cmd"] as? String) == "gemma_fetch" }, "no fetch without a click")
+
+        link.handle(gemmaEvent("absent"))
+        link.download()
+        XCTAssertEqual(sent.filter { ($0["cmd"] as? String) == "gemma_fetch" }.count, 1)
+        // nothing to fetch while it downloads, once it is ready, or on a Mac too small for it
+        link.handle(gemmaEvent("downloading", pct: 0.2))
+        link.download()
+        link.handle(gemmaEvent("ready"))
+        link.download()
+        link.handle(gemmaEvent("too_small"))
+        link.download()
+        XCTAssertEqual(sent.filter { ($0["cmd"] as? String) == "gemma_fetch" }.count, 1)
+    }
+
+    func test_too_small_hides_the_sheet_and_greys_the_languages() throws {
+        let link = GemmaModelLink()
+        link.handle(gemmaEvent("too_small", msg: "Needs a Mac with 16 GB of memory"))
+        XCTAssertEqual(link.state, .tooSmall)
+        XCTAssertFalse(GemmaDownloadSheetModel(reason: .language("Bengali"), state: link.state).opens)
+
+        let store = NativeAppStore(supportDirectory: directory)
+        store.gemmaState = link.state
+        store.requestGemmaSheet(.language("Bengali"))
+        XCTAssertNil(store.gemmaSheet, "no sheet on a Mac that cannot run the model")
+        store.pickMeetingLanguage("bn")
+        XCTAssertNil(store.gemmaSheet)
+
+        let eightGB: UInt64 = 8 * 1024 * 1024 * 1024
+        let rows = MeetingLanguagePickerModel(selection: "en", physicalMemory: eightGB).rows
+        for row in rows where row.code != "en" {
+            XCTAssertFalse(row.isEnabled, row.code)
+            XCTAssertEqual(row.reason, "Needs a Mac with 16 GB of memory")
+        }
+    }
+
+    func test_a_transcription_waits_in_waitingForModel_until_state_is_ready_then_resumes() throws {
+        let folder = try writeMeeting("meeting_link", language: "bn", dictated: false)
+        var sent: [[String: Any]] = []
+        let link = GemmaModelLink()
+        let transcriber = makeTranscriber { sent.append($0) }
+        transcriber.gemmaReady = { link.state == .ready }
+        link.onStateChange = { state in if state == .ready { transcriber.gemmaStateChanged() } }
+
+        transcriber.enqueue(directory: folder)
+        XCTAssertEqual(transcriber.jobs["meeting_link"], .waitingForModel)
+        for state in ["absent", "downloading", "loading", "error", "too_small"] {
+            link.handle(gemmaEvent(state, pct: 0.5, msg: "x"))
+            XCTAssertEqual(transcriber.jobs["meeting_link"], .waitingForModel, state)
+        }
+        XCTAssertTrue(sent.isEmpty)
+
+        link.handle(gemmaEvent("ready"))
+        XCTAssertEqual(sent.count, 1)
+        XCTAssertEqual(sent[0]["engine"] as? String, "gemma")
+        if case .running = transcriber.jobs["meeting_link"] {} else { XCTFail("running") }
+
+        // the model reporting ready again (a status poll) does not send the first span twice
+        link.handle(gemmaEvent("loading"))
+        link.handle(gemmaEvent("ready"))
         XCTAssertEqual(sent.count, 1)
     }
 }

@@ -224,8 +224,8 @@ struct MeetingLanguagePicker: View {
 }
 
 /// The picker bound to the remembered meeting language (Notes, Settings): a pick is saved
-/// with `store.setMeetingLanguage`, so every start point and every call that starts by itself
-/// uses it.
+/// with `store.pickMeetingLanguage`, so every start point and every call that starts by itself
+/// uses it, and a Gemma language with no model installed opens the download sheet.
 struct MeetingLanguageSettingPicker: View {
     @ObservedObject var store: NativeAppStore
 
@@ -233,7 +233,7 @@ struct MeetingLanguageSettingPicker: View {
         MeetingLanguagePicker(
             selection: Binding(
                 get: { store.settings.meetingLanguage },
-                set: { store.setMeetingLanguage($0) }))
+                set: { store.pickMeetingLanguage($0) }))
     }
 }
 

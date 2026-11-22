@@ -335,6 +335,9 @@ enum NoteTranscriptState: Equatable {
     case ready(MeetingTranscript)
     /// Running, or waiting its turn (`progress` nil): for the speech model or another meeting.
     case transcribing(progress: Double?)
+    /// A Gemma-language meeting waiting for the language model (not installed, downloading, or
+    /// waiting for memory): Notes says which.
+    case waitingForModel
     /// Still being recorded: nothing to transcribe yet.
     case recording
     /// Never transcribed (a meeting from before transcripts, or one never started).
@@ -348,7 +351,8 @@ enum NoteTranscriptState: Equatable {
         if let transcript { return .ready(transcript) }
         if recording { return .recording }
         switch job {
-        case .queued, .waitingForModel: return .transcribing(progress: nil)
+        case .queued: return .transcribing(progress: nil)
+        case .waitingForModel: return .waitingForModel
         case .running(let progress): return .transcribing(progress: progress)
         case .failed(let message): return .failed(message)
         case nil: return savedError.map { .failed($0) } ?? .notTranscribed

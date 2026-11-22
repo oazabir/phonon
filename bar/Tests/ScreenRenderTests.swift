@@ -258,6 +258,7 @@ final class ScreenRenderTests: XCTestCase {
             (.transcribing(progress: 0.42), "note_transcribing"),
             (.failed("transcribe span failed: the speech model is not loaded"), "note_transcript_failed"),
             (.notTranscribed, "note_not_transcribed"),
+            (.waitingForModel, "note_waiting_model"),
         ]
         for (state, name) in states {
             let view = NoteDetail(note: note, transcript: state)
@@ -268,6 +269,32 @@ final class ScreenRenderTests: XCTestCase {
             let rep = try snapshot(view, size: CGSize(width: 700, height: 560), name: name, settle: 0.6)
             XCTAssertGreaterThanOrEqual(rep.pixelsWide, 700)
         }
+    }
+
+    func testTheLanguageModelSheetAndWaitingLinesRender() throws {
+        let store = store()
+        let note = try XCTUnwrap(store.meetings.first { $0.id == "meeting_a" })
+        let request = GemmaSheetRequest(reason: .language("Bengali"))
+        for (state, name) in [
+            (GemmaState.absent, "gemma_sheet_absent"), (.downloading(0.42), "gemma_sheet_downloading"),
+            (.error("No space left on the disk"), "gemma_sheet_error"),
+        ] {
+            store.gemmaState = state
+            _ = try snapshot(
+                GemmaDownloadSheet(store: store, request: request), size: CGSize(width: 420, height: 220),
+                name: name)
+            let wait = NoteDetail(
+                note: note, transcript: .waitingForModel, gemma: state, gemmaMessage: "", onOfferGemma: {}
+            )
+            .frame(width: 700)
+            .background(EmberTheme.window)
+            .foregroundStyle(EmberTheme.ink)
+            .font(.system(size: 13.5))
+            _ = try snapshot(wait, size: CGSize(width: 700, height: 560), name: "note_waiting_\(name)", settle: 0.6)
+        }
+        let row = GemmaSettingsRow(store: store).frame(width: 300, height: 40).background(EmberTheme.window)
+        store.gemmaState = .absent
+        _ = try snapshot(row, size: CGSize(width: 300, height: 40), name: "gemma_settings_absent")
     }
 
     func testInsightsChartsRenderTall() throws {

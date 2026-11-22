@@ -768,6 +768,13 @@ final class NativeAppStore: ObservableObject {
     /// Whether the note taker records right now (detected or started by hand).
     @Published var noteTakerRecording = false
     @Published var engineReady = false
+    /// The language model (Gemma): its state and the engine's note, mirrored from
+    /// `GemmaModelLink`; the download sheet, if one is asked for; and what its Download button
+    /// does (`GemmaModelLink.download`, the only sender of the fetch command).
+    @Published var gemmaState: GemmaState = .unknown
+    @Published var gemmaMessage = ""
+    @Published var gemmaSheet: GemmaSheetRequest?
+    var onDownloadGemma: (() -> Void)?
     @Published var engineMessage = "Loading local models"
     @Published var selectedMicrophone = "Resolving…"
     @Published var availableMicrophones: [String] = []
@@ -1357,6 +1364,43 @@ final class NativeAppStore: ObservableObject {
     /// Remember the language chosen for meetings ("en", a code, or "auto").
     func setMeetingLanguage(_ code: String) {
         updateSettings { $0.meetingLanguage = code }
+    }
+
+    /// A pick in a window's picker (Notes, Settings): remembered like any other, and a Gemma
+    /// language asks to download the model when it is not installed. The capsule and the call
+    /// cards never present sheets: they call `setMeetingLanguage`, and the meeting records and
+    /// waits.
+    func pickMeetingLanguage(_ code: String) {
+        setMeetingLanguage(code)
+        guard gemmaState == .absent, let language = MeetingLanguages.language(code), language.usesGemma
+        else { return }
+        requestGemmaSheet(.forLanguage(language.code))
+    }
+
+    /// Show the download sheet, unless this Mac cannot run the model or already has it.
+    func requestGemmaSheet(_ reason: GemmaDownloadSheetModel.Reason) {
+        guard GemmaDownloadSheetModel(reason: reason, state: gemmaState).opens else { return }
+        gemmaSheet = GemmaSheetRequest(reason: reason)
+    }
+
+    /// The sheet's Download (or Retry): the one way a download starts.
+    func downloadGemmaFromSheet() {
+        onDownloadGemma?()
+    }
+
+    /// The sheet's "Use English": the meeting language goes back to English and the sheet closes.
+    func useEnglishFromSheet() {
+        setMeetingLanguage(MeetingLanguages.defaultCode)
+        gemmaSheet = nil
+    }
+
+    /// Close the sheet once there is nothing left to offer (the model arrived, or this Mac
+    /// turned out to be too small).
+    func closeGemmaSheetIfDone() {
+        guard let sheet = gemmaSheet,
+            !GemmaDownloadSheetModel(reason: sheet.reason, state: gemmaState).opens
+        else { return }
+        gemmaSheet = nil
     }
 
     /// Set or clear one per-app rule; the change is what Undo reverts.
