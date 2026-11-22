@@ -23,6 +23,8 @@ const TOKENS_PER_SECOND: f32 = 12.0;
 /// A 1..=MAX_RUN_WORDS word run seen this many times back to back is a loop.
 const MAX_RUN_WORDS: usize = 6;
 const MIN_REPEATS: usize = 4;
+/// Longest unit of a whitespace-free loop, in characters.
+const MAX_RUN_CHARS: usize = 12;
 /// Consecutive counting numbers (1, 2, 3, ...) of this length are a counting loop.
 const MIN_COUNTING_RUN: usize = 5;
 /// Share of letters that must be in the expected script.
@@ -68,8 +70,18 @@ pub fn check(text: &str, script: Script, clip_seconds: f32) -> Verdict {
     }
 }
 
+/// Whitespace words plus chars/3, except scripts that tokenise near one token per character
+/// (Han, Kana, Hangul: 1 each; Thai: 1/2 each, its marks and vowels share tokens).
 fn approx_tokens(text: &str) -> f32 {
-    (text.split_whitespace().count() + text.chars().count() / 3) as f32
+    let (mut dense, mut thai, mut other) = (0usize, 0usize, 0usize);
+    for c in text.chars() {
+        match block(c) {
+            Some(Block::Of(Script::Han | Script::Kana | Script::Hangul)) => dense += 1,
+            Some(Block::Of(Script::Thai)) => thai += 1,
+            _ => other += 1,
+        }
+    }
+    text.split_whitespace().count() as f32 + dense as f32 + thai as f32 / 2.0 + other as f32 / 3.0
 }
 
 /// If the text loops, the text cut at the first repeat; else `None`.
@@ -107,7 +119,7 @@ fn cut_loop(text: &str) -> Option<&str> {
         let mut len = 1;
         let mut prev: u64 = words[i].2.parse().ok()?;
         while let Some(next) = words.get(i + len).and_then(|w| w.2.parse::<u64>().ok()) {
-            if next != prev + 1 {
+            if prev.checked_add(1) != Some(next) {
                 break;
             }
             prev = next;
@@ -117,11 +129,50 @@ fn cut_loop(text: &str) -> Option<&str> {
         (len >= MIN_COUNTING_RUN).then(|| words[i].0)
     });
 
-    let cut = match (repeat, counting) {
-        (Some(a), Some(b)) => a.min(b),
-        (a, b) => a.or(b)?,
-    };
-    Some(text[..cut].trim_end_matches(|c: char| c.is_whitespace() || c == ',' || c == ';'))
+    let cut = [repeat, counting, cut_char_loop(text)]
+        .into_iter()
+        .flatten()
+        .min()?;
+    Some(text[..cut].trim_end_matches(|c: char| {
+        c.is_whitespace() || matches!(c, ',' | ';' | '，' | '、' | '；')
+    }))
+}
+
+/// Scripts written without spaces, where a loop is one whitespace word.
+fn is_unspaced_letter(c: char) -> bool {
+    matches!(
+        block(c),
+        Some(Block::Of(Script::Han | Script::Kana | Script::Thai))
+    )
+}
+
+/// Byte offset to cut at for the earliest run of a 1..=MAX_RUN_CHARS char unit, made of
+/// unspaced-script letters and punctuation, repeated MIN_REPEATS or more times back to back.
+/// Keeps the first occurrence of the unit. The search is bounded: each start tries at most
+/// MAX_RUN_CHARS unit lengths and stops at the first mismatch.
+fn cut_char_loop(text: &str) -> Option<usize> {
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let letter: Vec<bool> = chars.iter().map(|&(_, c)| is_unspaced_letter(c)).collect();
+    for i in 0..chars.len() {
+        if !letter[i] {
+            continue;
+        }
+        for p in 1..=MAX_RUN_CHARS {
+            let need = p * (MIN_REPEATS - 1);
+            if i + p + need > chars.len() {
+                break;
+            }
+            let unit = i..i + p;
+            let unit_ok = chars[unit.clone()]
+                .iter()
+                .zip(&letter[unit])
+                .all(|(&(_, c), &l)| l || !c.is_alphanumeric());
+            if unit_ok && (i..i + need).all(|j| chars[j].1 == chars[j + p].1) {
+                return Some(chars.get(i + p).map_or(text.len(), |&(b, _)| b));
+            }
+        }
+    }
+    None
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -138,6 +189,11 @@ fn block(c: char) -> Option<Block> {
     let r = |lo: u32, hi: u32| (lo..=hi).contains(&u);
     if c.is_ascii() {
         return c.is_ascii_alphabetic().then_some(Latin);
+    }
+    // Danda and double danda are the full stop of Bengali, Gurmukhi, Gujarati and others;
+    // Devanagari digits and Vedic marks are Common/Inherited. None of them pick a script.
+    if r(0x0964, 0x096F) || r(0x0951, 0x0954) {
+        return None;
     }
     Some(
         if r(0x00C0, 0x024F) && u != 0xD7 && u != 0xF7 || r(0x1E00, 0x1EFF) {
@@ -259,7 +315,37 @@ mod tests {
         let v = check(&input, Script::Latin, 10.0);
         assert!(!v.ok);
         assert_eq!(v.reason, Some(Reason::Loop));
-        assert!(v.text.len() < input.len());
+        assert_eq!(v.text, "");
+    }
+
+    #[test]
+    fn numbered_list_after_text_cuts_before_the_run() {
+        let input = format!(
+            "Okay so here we go. {}",
+            (1..=40)
+                .map(|n| n.to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        let v = check(&input, Script::Latin, 60.0);
+        assert_eq!(v.reason, Some(Reason::Loop));
+        assert_eq!(v.text, "Okay so here we go.");
+    }
+
+    #[test]
+    fn huge_numbers_do_not_overflow() {
+        let v = check(
+            "18446744073709551615 18446744073709551615 18446744073709551616 x",
+            Script::Latin,
+            10.0,
+        );
+        assert!(v.ok);
+        let v = check(
+            "18446744073709551615 18446744073709551616",
+            Script::Latin,
+            10.0,
+        );
+        assert!(v.ok);
     }
 
     #[test]
@@ -401,5 +487,115 @@ mod tests {
             assert_eq!(v.reason, Some(Reason::Empty));
             assert_eq!(v.text, "");
         }
+    }
+
+    #[test]
+    fn danda_survives_in_indic_scripts() {
+        for (text, script) in [
+            ("আমি আজকে বাংলায় কথা বলছি।", Script::Bengali),
+            ("আমি আজকে বাংলায় কথা বলছি। ধন্যবাদ॥", Script::Bengali),
+            ("ਮੈਂ ਅੱਜ ਮੀਟਿੰਗ ਵਿੱਚ ਪੰਜਾਬੀ ਬੋਲ ਰਿਹਾ ਹਾਂ।", Script::Gurmukhi),
+            ("હું આજે મીટિંગમાં ગુજરાતીમાં બોલું છું।", Script::Gujarati),
+            ("मैं आज बैठक में हिंदी बोल रहा हूँ।", Script::Devanagari),
+        ] {
+            assert_eq!(script_share(text, script), 1.0, "{text}");
+            let v = check(text, script, 10.0);
+            assert!(v.ok, "{text}");
+            assert_eq!(v.text, text);
+        }
+    }
+
+    #[test]
+    fn danda_does_not_rescue_or_sink_the_share() {
+        // A lone danda must not count as Devanagari letters against a Bengali sentence.
+        let v = check("আমি আসব। ।। ॥ ", Script::Bengali, 10.0);
+        assert!(v.ok);
+    }
+
+    #[test]
+    fn digits_and_punctuation_survive_a_strip() {
+        let input = "আমি 2024 সালে ०१२ টাকা, ৫% দিলাম! (মিটিং) 但是 ok?";
+        let v = check(input, Script::Bengali, 10.0);
+        assert!(v.ok);
+        assert_eq!(v.text, "আমি 2024 সালে ०१२ টাকা, ৫% দিলাম! (মিটিং) ok?");
+    }
+
+    #[test]
+    fn chinese_loop_is_cut_and_flagged() {
+        let input = format!("好的，{}", "谢谢".repeat(30));
+        let v = check(&input, Script::Han, 10.0);
+        assert!(!v.ok);
+        assert_eq!(v.reason, Some(Reason::Loop));
+        // The repeated unit is the single character 谢; both of its spellings are one loop.
+        assert_eq!(v.text, "好的，谢");
+    }
+
+    #[test]
+    fn japanese_loop_is_cut_and_flagged() {
+        let input = "ありがとう".repeat(30);
+        let v = check(&input, Script::Kana, 10.0);
+        assert!(!v.ok);
+        assert_eq!(v.reason, Some(Reason::Loop));
+        assert_eq!(v.text, "ありがとう");
+    }
+
+    #[test]
+    fn thai_loop_is_cut_and_flagged() {
+        let input = format!("สวัสดีครับ {}", "ขอบคุณ".repeat(30));
+        let v = check(&input, Script::Thai, 10.0);
+        assert!(!v.ok);
+        assert_eq!(v.reason, Some(Reason::Loop));
+        assert_eq!(v.text, "สวัสดีครับ ขอบคุณ");
+    }
+
+    #[test]
+    fn unspaced_loop_with_punctuation_unit_is_flagged() {
+        let input = "谢谢，".repeat(12);
+        let v = check(&input, Script::Han, 10.0);
+        assert_eq!(v.reason, Some(Reason::Loop));
+        assert_eq!(v.text, "谢谢");
+    }
+
+    #[test]
+    fn unspaced_runaway_without_a_repeat_is_over_cap() {
+        // 200 distinct-ish Han chars in 10s: 1 token each blows the 120 cap.
+        let input: String = (0..200u32)
+            .map(|n| char::from_u32(0x4E00 + n * 7).unwrap())
+            .collect();
+        let v = check(&input, Script::Han, 10.0);
+        assert_eq!(v.reason, Some(Reason::OverCap));
+    }
+
+    #[test]
+    fn normal_cjk_and_thai_sentences_pass() {
+        let zh = "今天的会议我们讨论了产品发布计划，大家都同意下周开始测试，谢谢大家。";
+        let ja = "今日の会議ではAIのroadmapについて話し、来週からテストを始めます。ありがとうございます。";
+        let th = "สวัสดีครับ ยินดีต้อนรับสู่การประชุมวันนี้ เราจะคุยกันเรื่องแผนผลิตภัณฑ์ใหม่";
+        for (text, script) in [(zh, Script::Han), (ja, Script::Kana), (th, Script::Thai)] {
+            let v = check(text, script, 10.0);
+            assert!(v.ok, "{text}: {:?}", v.reason);
+            assert_eq!(v.text, text);
+        }
+    }
+
+    #[test]
+    fn diacritics_survive_in_arabic_and_hebrew() {
+        let ar = "مَرْحَبًا بِكُمْ فِي الِاجْتِمَاعِ اليَوْمَ";
+        let he = "שָׁלוֹם וּבְרוּכִים הַבָּאִים לַפְּגִישָׁה הַיּוֹם";
+        for (text, script) in [(ar, Script::Arabic), (he, Script::Hebrew)] {
+            let v = check(text, script, 10.0);
+            assert!(v.ok);
+            assert_eq!(v.text, text);
+        }
+    }
+
+    #[test]
+    fn long_unspaced_text_is_fast() {
+        let input: String = (0..4000u32)
+            .map(|n| char::from_u32(0x4E00 + n % 2000).unwrap())
+            .collect();
+        let t = std::time::Instant::now();
+        let _ = check(&input, Script::Han, 600.0);
+        assert!(t.elapsed().as_secs() < 2);
     }
 }
