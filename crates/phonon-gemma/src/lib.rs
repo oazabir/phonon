@@ -1,6 +1,7 @@
 //! Gemma 4 E2B meeting transcription: the language table and the ASR prompts live here.
 //! Later modules (clips, guards, sentences, client, server, assets) join the same crate.
 
+pub mod clips;
 pub mod langs;
 pub mod prompt;
 
