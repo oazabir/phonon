@@ -12,6 +12,7 @@ test-support = []
 [dependencies]
 anyhow.workspace = true
 base64 = "0.22"
+phonon-fetch = { path = "../phonon-fetch" }
 serde.workspace = true
 serde_json.workspace = true
 # No TLS: the server is on 127.0.0.1.

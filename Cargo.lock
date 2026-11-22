@@ -2809,6 +2809,7 @@ dependencies = [
  "anyhow",
  "base64",
  "libc",
+ "phonon-fetch",
  "serde",
  "serde_json",
  "ureq",
