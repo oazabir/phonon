@@ -261,7 +261,14 @@ struct MeetingMetadata: Codable, Equatable {
         case endedAt = "ended_at"
         case endReason = "end_reason"
         case dictations
+        case language
     }
+
+    /// The language the meeting is transcribed in: "en" or nil (the Parakeet path), a language
+    /// code Gemma hears, or "auto". Nil in folders from before the setting.
+    var language: String?
+
+    var effectiveLanguage: String { language ?? "en" }
 
     /// Dictations made to Phonon while this meeting recorded (GOAL N9): their words are
     /// taken out of the "me" transcript.
@@ -294,6 +301,27 @@ struct MeetingMetadata: Codable, Equatable {
             else { return nil }
             return start...max(start, end)
         }
+    }
+
+    /// The dictations as mic-track sample ranges for the engine to blank (Gemma meetings have
+    /// no word times to filter by), widened by the word filter's margin and merged where they
+    /// touch. Exact integers: the engine rejects anything else.
+    func dictationSampleRanges() -> [Range<Int64>] {
+        let rate = Double(max(1, sampleRate))
+        let ranges: [Range<Int64>] = dictationWindows().compactMap { window in
+            let start = max(0, Int64(((window.lowerBound - DictationFilter.leadSeconds) * rate).rounded()))
+            let end = Int64(((window.upperBound + DictationFilter.trailSeconds) * rate).rounded())
+            return end > start ? start..<end : nil
+        }
+        var merged: [Range<Int64>] = []
+        for range in ranges.sorted(by: { $0.lowerBound < $1.lowerBound }) {
+            if let last = merged.last, range.lowerBound <= last.upperBound {
+                merged[merged.count - 1] = last.lowerBound..<max(last.upperBound, range.upperBound)
+            } else {
+                merged.append(range)
+            }
+        }
+        return merged
     }
 }
 

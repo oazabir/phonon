@@ -14,11 +14,17 @@ final class MeetingTranscriber {
     var onFinished: ((String) -> Void)?
     /// Where a meeting's transcript files go: its own folder (a check can point elsewhere).
     var outputDirectory: (URL) -> URL = { $0 }
+    /// Whether the Gemma model can take a span now. A meeting in a Gemma language (anything but
+    /// English) waits, as `.waitingForModel`, until it can; English meetings never ask.
+    var gemmaReady: () -> Bool = { true }
 
     private(set) var jobs: [String: MeetingTranscriptionJob] = [:] {
         didSet { if jobs != oldValue { onJobsChanged?(jobs) } }
     }
     private var waiting: [URL] = []
+    /// Gemma-language meetings held back until `gemmaReady()`; they go to the front of the
+    /// line when `gemmaStateChanged()` finds it true.
+    private var parked: [URL] = []
     private var current: Job?
     private(set) var engineReady = false
 
@@ -34,13 +40,15 @@ final class MeetingTranscriber {
         var dictatedWordsRemoved = 0
     }
 
-    var isIdle: Bool { current == nil && waiting.isEmpty }
+    var isIdle: Bool { current == nil && waiting.isEmpty && parked.isEmpty }
 
     /// Transcribe the meeting in `directory` (after its recording stopped, or from the Notes
     /// button), resuming from its progress file when there is one.
     func enqueue(directory: URL) {
         let id = directory.lastPathComponent
-        guard current?.id != id, !waiting.contains(where: { $0.lastPathComponent == id }) else {
+        guard current?.id != id, !waiting.contains(where: { $0.lastPathComponent == id }),
+            !parked.contains(where: { $0.lastPathComponent == id })
+        else {
             return
         }
         let output = outputDirectory(directory)
@@ -63,6 +71,15 @@ final class MeetingTranscriber {
             return
         }
         if current == nil { startNext() } else { sendNextSpan() }
+    }
+
+    /// The Gemma model's state changed (ready, loading, absent): meetings waiting for it start
+    /// if it can take them now.
+    func gemmaStateChanged() {
+        guard !parked.isEmpty, gemmaReady() else { return }
+        waiting = parked + waiting
+        parked = []
+        startNext()
     }
 
     /// Meetings whose transcription a quit or crash interrupted (a progress file without an
@@ -104,6 +121,15 @@ final class MeetingTranscriber {
             let metadata = try? JSONDecoder().decode(MeetingMetadata.self, from: data)
         else {
             jobs[id] = .failed("This meeting's metadata.json could not be read.")
+            startNext()
+            return
+        }
+        if metadata.effectiveLanguage != "en" && !gemmaReady()
+            && !(metadata.micChunks.isEmpty && metadata.systemChunks.isEmpty)
+        {
+            // Gemma is not ready: the recording waits (English meetings behind it go on).
+            parked.append(directory)
+            jobs[id] = .waitingForModel
             startNext()
             return
         }
@@ -161,7 +187,7 @@ final class MeetingTranscriber {
                 current = job
                 jobs[job.id] = .running(Self.fraction(job.progress, metadata: job.metadata))
                 let folder = job.directory.appendingPathComponent(track.rawValue, isDirectory: true)
-                send?([
+                var command: [String: Any] = [
                     "cmd": "meeting_span", "id": spanID,
                     "chunks": span.chunks.map {
                         [
@@ -170,7 +196,18 @@ final class MeetingTranscriber {
                         ] as [String: Any]
                     },
                     "start_sample": span.startSample, "end_sample": span.endSample,
-                ])
+                ]
+                if job.metadata.effectiveLanguage != "en" {
+                    // The engine blanks the dictations itself (no word times to filter by):
+                    // the mic track's, in its own samples; the call track has none.
+                    let ranges = track == .mic ? job.metadata.dictationSampleRanges() : []
+                    command["engine"] = "gemma"
+                    command["language"] = job.metadata.effectiveLanguage
+                    command["mute"] = ranges.map {
+                        ["start_sample": $0.lowerBound, "end_sample": $0.upperBound] as [String: Any]
+                    }
+                }
+                send?(command)
                 return
             }
             job.progress[track].done = true
@@ -194,13 +231,15 @@ final class MeetingTranscriber {
             inFlight.span, sentences: sentences, rate: job.metadata.sampleRate)
         let track = inFlight.span.track
         var kept = planned
-        if track == .mic {
+        if track == .mic && job.metadata.effectiveLanguage == "en" {
             let filtered = DictationFilter.remove(kept, windows: job.metadata.dictationWindows())
             kept = filtered.kept
             job.dictatedWordsRemoved += filtered.removedWords
         }
         // word times are only for that; the progress file keeps sentences
-        job.progress[track].sentences += kept.map { TimedSentence(start: $0.start, end: $0.end, text: $0.text) }
+        job.progress[track].sentences += kept.map {
+            TimedSentence(start: $0.start, end: $0.end, text: $0.text, suspect: $0.suspect)
+        }
         job.progress[track].cursor = cursor
         if let model = ev["model"] as? String, !model.isEmpty { job.progress.model = model }
         job.spans += 1
@@ -227,7 +266,10 @@ final class MeetingTranscriber {
                 let end = (word["end"] as? NSNumber)?.doubleValue ?? start
                 return TimedWord(start: start, end: max(start, end), text: text)
             }
-            return TimedSentence(start: start, end: max(start, end), text: text, words: words)
+            let suspect = (row["suspect"] as? NSNumber)?.boolValue
+            return TimedSentence(
+                start: start, end: max(start, end), text: text, words: words,
+                suspect: suspect == true ? true : nil)
         }
     }
 

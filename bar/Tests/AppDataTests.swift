@@ -310,6 +310,33 @@ final class AppDataTests: XCTestCase {
         XCTAssertEqual(unknown.clipboardAfterPaste, .dictation)
     }
 
+    func testMeetingLanguageDefaultsToEnAndRoundTrips() throws {
+        let empty = try JSONDecoder().decode(NativeSettings.self, from: Data("{}".utf8))
+        XCTAssertEqual(empty.meetingLanguage, "en")
+        XCTAssertEqual(NativeSettings().meetingLanguage, "en")
+        var settings = NativeSettings()
+        settings.meetingLanguage = "bn"
+        let encoded = try JSONEncoder().encode(settings)
+        XCTAssertTrue(
+            String(decoding: encoded, as: UTF8.self).contains("\"meeting_language\":\"bn\""))
+        XCTAssertEqual(try JSONDecoder().decode(NativeSettings.self, from: encoded).meetingLanguage, "bn")
+    }
+
+    func testUnknownKeysAroundMeetingLanguageSurvive() throws {
+        let file = directory.appendingPathComponent("settings.json")
+        try Data(#"{"schema_version":1,"meeting_language":"bn","future_key":{"a":1}}"#.utf8).write(to: file)
+        let store = NativeAppStore(supportDirectory: directory)
+        XCTAssertEqual(store.settings.meetingLanguage, "bn")
+
+        store.setMeetingLanguage("auto")
+
+        XCTAssertEqual(store.settings.meetingLanguage, "auto")
+        let saved = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
+        XCTAssertEqual(saved["meeting_language"] as? String, "auto")
+        XCTAssertEqual((saved["future_key"] as? [String: Int])?["a"], 1)
+    }
+
     func testShowInDockDefaultsOnAndRoundTrips() throws {
         let empty = try JSONDecoder().decode(NativeSettings.self, from: Data("{}".utf8))
         XCTAssertTrue(empty.showInDock)

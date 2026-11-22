@@ -54,6 +54,10 @@ struct NativeSettings: Codable, Equatable {
     /// The meeting questions (detect calls? ask or remember per app?) were answered or
     /// skipped: at first run, or once on a card for an install that predates them.
     var meetingQuestionsAsked: Bool
+    /// The language meetings are transcribed in: "en" (the Parakeet path), a language code
+    /// Gemma hears, or "auto". Rewritten whenever the user picks one at any start point; the
+    /// meeting keeps the code it started with in its metadata.
+    var meetingLanguage: String
     /// Ask GitHub once a day whether a newer release is out (SPEC "Update check").
     var checkForUpdates: Bool
     /// The last version whose update alert was shown, so each release is
@@ -114,6 +118,7 @@ struct NativeSettings: Codable, Equatable {
         case meetingMode = "meeting_mode"
         case meetingRules = "meeting_rules"
         case meetingQuestionsAsked = "meeting_questions_asked"
+        case meetingLanguage = "meeting_language"
         case checkForUpdates = "check_for_updates"
         case updateAnnounced = "update_announced"
         case liveText = "live_text"
@@ -152,6 +157,7 @@ struct NativeSettings: Codable, Equatable {
         meetingMode: MeetingMode = .standard,
         meetingRules: MeetingRuleBook = MeetingRuleBook(),
         meetingQuestionsAsked: Bool = false,
+        meetingLanguage: String = "en",
         checkForUpdates: Bool = true,
         updateAnnounced: String = "",
         liveText: Bool = false,
@@ -188,6 +194,7 @@ struct NativeSettings: Codable, Equatable {
         self.meetingMode = meetingMode
         self.meetingRules = meetingRules
         self.meetingQuestionsAsked = meetingQuestionsAsked
+        self.meetingLanguage = meetingLanguage
         self.checkForUpdates = checkForUpdates
         self.updateAnnounced = updateAnnounced
         self.liveText = liveText
@@ -278,6 +285,9 @@ struct NativeSettings: Codable, Equatable {
         }
         meetingQuestionsAsked =
             (try? values.decodeIfPresent(Bool.self, forKey: .meetingQuestionsAsked)) ?? nil ?? false
+        meetingLanguage =
+            (try? values.decodeIfPresent(String.self, forKey: .meetingLanguage)).flatMap { $0 }
+            .flatMap { $0.isEmpty ? nil : $0 } ?? "en"
         checkForUpdates = try values.decodeIfPresent(Bool.self, forKey: .checkForUpdates) ?? true
         updateAnnounced =
             try values.decodeIfPresent(String.self, forKey: .updateAnnounced) ?? ""
@@ -1284,6 +1294,11 @@ final class NativeAppStore: ObservableObject {
             if let mode { $0.meetingMode = mode }
             $0.meetingQuestionsAsked = true
         }
+    }
+
+    /// Remember the language chosen for meetings ("en", a code, or "auto").
+    func setMeetingLanguage(_ code: String) {
+        updateSettings { $0.meetingLanguage = code }
     }
 
     /// Set or clear one per-app rule; the change is what Undo reverts.

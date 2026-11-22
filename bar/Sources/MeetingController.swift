@@ -333,7 +333,7 @@ final class MeetingController {
         let directory = PhononDataPaths.supportDirectory()
             .appendingPathComponent("Meetings", isDirectory: true)
             .appendingPathComponent(id, isDirectory: true)
-        let metadata = MeetingMetadata(
+        var metadata = MeetingMetadata(
             id: id,
             startedAt: ISO8601DateFormatter().string(from: Date()),
             startedHostNs: DispatchTime.now().uptimeNanoseconds,
@@ -342,6 +342,7 @@ final class MeetingController {
             windowTitle: nil,
             conferenceURL: nil,
             micDevice: micDevice)
+        metadata.language = store.settings.meetingLanguage
         if let bundleID { prompts.accepted(meeting: meeting, bundleID: bundleID, now: Self.now()) }
         begin(meeting: meeting, bundleID: bundleID, directory: directory, metadata: metadata)
         guard let recorder, let bundleID else { return }

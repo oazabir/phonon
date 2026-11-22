@@ -1,0 +1,294 @@
+import XCTest
+
+@testable import PhononBar
+
+/// The bar's side of Gemma meeting transcripts: the per-meeting language, the span command the
+/// engine gets for a language Parakeet cannot do, and what comes back.
+@MainActor
+final class MeetingGemmaTranscribeTests: XCTestCase {
+    private var directory: URL!
+
+    override func setUpWithError() throws {
+        directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("phonon-gemma-transcribe-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    }
+
+    override func tearDownWithError() throws {
+        try? FileManager.default.removeItem(at: directory)
+    }
+
+    private func chunks(_ seconds: Int, firstHostNs: UInt64? = nil) -> [MeetingChunk] {
+        (0..<(seconds / 5)).map { index in
+            MeetingChunk(
+                index: index, file: ChunkedWavWriter.fileName(index),
+                startSample: Int64(index * 5_000), sampleCount: 5_000,
+                startHostNs: index == 0 ? firstHostNs : nil)
+        }
+    }
+
+    /// A meeting folder at 1 kHz: mic of `mic` seconds whose sample 0 is at host 1 s, a call
+    /// track of `system` seconds, and a dictation from host 11 s to 12.5 s (mic seconds 10 to
+    /// 11.5).
+    private func writeMeeting(
+        _ id: String, language: String?, mic: Int = 20, system: Int = 0, dictated: Bool = true
+    ) throws -> URL {
+        let folder = directory.appendingPathComponent("Meetings/\(id)", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        var metadata = MeetingMetadata(id: id, startedAt: "2026-11-17T12:00:00Z", startedHostNs: 0)
+        metadata.sampleRate = 1_000
+        metadata.micChunks = chunks(mic, firstHostNs: 1_000_000_000)
+        metadata.systemChunks = chunks(system)
+        metadata.micStartOffsetSamples = 0
+        metadata.systemStartOffsetSamples = 0
+        metadata.language = language
+        if dictated {
+            metadata.dictations = [MeetingDictation(startHostNs: 11_000_000_000, endHostNs: 12_500_000_000)]
+        }
+        try JSONEncoder().encode(metadata).write(to: folder.appendingPathComponent("metadata.json"))
+        return folder
+    }
+
+    private func answer(
+        _ command: [String: Any], sentences: [[String: Any]] = [], model: String = "gemma-test"
+    ) -> [String: Any] {
+        ["type": "meeting_span", "id": command["id"] as! String, "sentences": sentences, "model": model]
+    }
+
+    private func makeTranscriber(_ sent: @escaping (([String: Any]) -> Void)) -> MeetingTranscriber {
+        let transcriber = MeetingTranscriber()
+        transcriber.send = sent
+        transcriber.setEngineReady(true)
+        return transcriber
+    }
+
+    // MARK: The language on the meeting
+
+    func testMetadataWithoutLanguageReadsAsEn() throws {
+        let old = """
+            {"schema_version":2,"id":"m","started_at":"2026-11-01T00:00:00Z","started_host_ns":0,
+            "system_source":"screencapturekit","sample_rate":48000,"chunk_seconds":30,
+            "mic_chunks":[],"system_chunks":[]}
+            """
+        let decoded = try JSONDecoder().decode(MeetingMetadata.self, from: Data(old.utf8))
+        XCTAssertNil(decoded.language)
+        XCTAssertEqual(decoded.effectiveLanguage, "en")
+
+        var metadata = MeetingMetadata(id: "m", startedAt: "x", startedHostNs: 0)
+        XCTAssertFalse(String(decoding: try JSONEncoder().encode(metadata), as: UTF8.self).contains("\"language\""))
+        metadata.language = "bn"
+        let encoded = try JSONEncoder().encode(metadata)
+        XCTAssertTrue(String(decoding: encoded, as: UTF8.self).contains("\"language\":\"bn\""))
+        let back = try JSONDecoder().decode(MeetingMetadata.self, from: encoded)
+        XCTAssertEqual(back.language, "bn")
+        XCTAssertEqual(back.effectiveLanguage, "bn")
+    }
+
+    func testDictationSampleRangesAreWidenedLikeTheWordFilterAndExactIntegers() throws {
+        let folder = try writeMeeting("meeting_ranges", language: "bn")
+        let metadata = try JSONDecoder().decode(
+            MeetingMetadata.self, from: Data(contentsOf: folder.appendingPathComponent("metadata.json")))
+        XCTAssertEqual(metadata.dictationWindows(), [10.0...11.5])
+        // 10.0 - 0.1 s and 11.5 + 0.1 s at 1 kHz
+        XCTAssertEqual(metadata.dictationSampleRanges(), [Int64(9_900)..<Int64(11_600)])
+
+        var none = metadata
+        none.dictations = nil
+        XCTAssertEqual(none.dictationSampleRanges(), [])
+
+        // a dictation at the very start cannot reach before sample 0
+        var early = metadata
+        early.dictations = [MeetingDictation(startHostNs: 1_020_000_000, endHostNs: 1_500_000_000)]
+        XCTAssertEqual(early.dictationSampleRanges(), [Int64(0)..<Int64(600)])
+    }
+
+    // MARK: The command
+
+    func testGemmaMeetingSendsEngineLanguageAndMuteForTheMicTrack() throws {
+        let folder = try writeMeeting("meeting_bn", language: "bn", mic: 20, system: 10)
+        var sent: [[String: Any]] = []
+        let transcriber = makeTranscriber { sent.append($0) }
+        transcriber.enqueue(directory: folder)
+
+        XCTAssertEqual(sent.count, 1)
+        let mic = sent[0]
+        XCTAssertEqual(mic["cmd"] as? String, "meeting_span")
+        XCTAssertEqual(mic["id"] as? String, "meeting_bn:mic:0")
+        XCTAssertEqual(mic["engine"] as? String, "gemma")
+        XCTAssertEqual(mic["language"] as? String, "bn")
+        let mute = try XCTUnwrap(mic["mute"] as? [[String: Any]])
+        XCTAssertEqual(mute.count, 1)
+        XCTAssertEqual(mute[0]["start_sample"] as? Int64, 9_900)
+        XCTAssertEqual(mute[0]["end_sample"] as? Int64, 11_600)
+        XCTAssertEqual(Set(mute[0].keys), ["start_sample", "end_sample"])
+        XCTAssertEqual(mic["start_sample"] as? Int64, 0)
+        XCTAssertEqual(mic["end_sample"] as? Int64, 20_000)
+
+        // the call track has no dictations: an empty list, still sent
+        transcriber.handle(answer(mic))
+        XCTAssertEqual(sent.count, 2)
+        XCTAssertEqual(sent[1]["id"] as? String, "meeting_bn:system:0")
+        XCTAssertEqual(sent[1]["engine"] as? String, "gemma")
+        XCTAssertEqual(sent[1]["language"] as? String, "bn")
+        XCTAssertEqual((sent[1]["mute"] as? [[String: Any]])?.count, 0)
+    }
+
+    func testAutoAndOtherLanguagesTakeTheGemmaPath() throws {
+        for code in ["auto", "hi"] {
+            let folder = try writeMeeting("meeting_\(code)", language: code, dictated: false)
+            var sent: [[String: Any]] = []
+            let transcriber = makeTranscriber { sent.append($0) }
+            transcriber.enqueue(directory: folder)
+            XCTAssertEqual(sent.first?["engine"] as? String, "gemma")
+            XCTAssertEqual(sent.first?["language"] as? String, code)
+            XCTAssertEqual((sent.first?["mute"] as? [[String: Any]])?.count, 0)
+        }
+    }
+
+    func testEnglishMeetingSendsTheOldCommandUnchanged() throws {
+        for language in [nil, "en"] {
+            let id = "meeting_en_\(language ?? "none")"
+            let folder = try writeMeeting(id, language: language)
+            var sent: [[String: Any]] = []
+            let transcriber = makeTranscriber { sent.append($0) }
+            transcriber.enqueue(directory: folder)
+
+            let wav = folder.appendingPathComponent("mic", isDirectory: true)
+            let expected: [String: Any] = [
+                "cmd": "meeting_span", "id": "\(id):mic:0",
+                "chunks": (0..<4).map {
+                    [
+                        "path": wav.appendingPathComponent(ChunkedWavWriter.fileName($0)).path,
+                        "start_sample": Int64($0 * 5_000),
+                    ] as [String: Any]
+                },
+                "start_sample": Int64(0), "end_sample": Int64(20_000),
+            ]
+            XCTAssertEqual(sent.count, 1)
+            XCTAssertTrue(
+                NSDictionary(dictionary: sent[0]).isEqual(to: expected),
+                "an English meeting's command keeps today's exact keys: \(sent[0])")
+        }
+    }
+
+    // MARK: The answer
+
+    func testGemmaSentencesSkipTheDictationWordFilter() throws {
+        let spoken: [[String: Any]] = [
+            ["start": 2.0, "end": 3.0, "text": "Before."],
+            ["start": 10.2, "end": 11.0, "text": "During."],
+        ]
+        var texts: [String: [String]] = [:]
+        for language in ["bn", "en"] {
+            let folder = try writeMeeting("meeting_filter_\(language)", language: language)
+            var sent: [[String: Any]] = []
+            var finished = false
+            let transcriber = makeTranscriber { sent.append($0) }
+            transcriber.onFinished = { _ in finished = true }
+            transcriber.enqueue(directory: folder)
+            transcriber.handle(answer(sent[0], sentences: spoken))
+            XCTAssertTrue(finished)
+            let transcript = try XCTUnwrap(MeetingTranscript.load(from: folder))
+            texts[language] = transcript.turns.map(\.text)
+            if language == "bn" { XCTAssertEqual(transcript.model, "gemma-test") }
+        }
+        XCTAssertEqual(texts["bn"], ["Before. During."], "the engine already muted the dictation")
+        XCTAssertEqual(texts["en"], ["Before."], "an English meeting still has its words filtered")
+    }
+
+    func testSuspectSentenceMarksTheTurnAndTheFlagIsOmittedOtherwise() throws {
+        let folder = try writeMeeting("meeting_suspect", language: "bn", mic: 20, system: 10, dictated: false)
+        var sent: [[String: Any]] = []
+        let transcriber = makeTranscriber { sent.append($0) }
+        transcriber.enqueue(directory: folder)
+
+        transcriber.handle(
+            answer(
+                sent[0],
+                sentences: [
+                    ["start": 1.0, "end": 2.0, "text": "Clear.", "suspect": false],
+                    ["start": 3.0, "end": 4.0, "text": "Murky.", "suspect": true],
+                ]))
+        // the progress file keeps the flag
+        let progress = try XCTUnwrap(MeetingTranscriptProgress.load(from: folder))
+        XCTAssertEqual(progress.mic.sentences.map(\.suspect), [nil, true], "false is not written")
+
+        transcriber.handle(answer(sent[1], sentences: [["start": 5.0, "end": 6.0, "text": "Fine."]]))
+        let transcript = try XCTUnwrap(MeetingTranscript.load(from: folder))
+        XCTAssertEqual(transcript.turns.map(\.speaker), [.me, .call])
+        XCTAssertEqual(transcript.turns[0].suspect, true, "one suspect sentence marks its turn")
+        XCTAssertNil(transcript.turns[1].suspect)
+
+        let json = String(
+            decoding: try Data(contentsOf: folder.appendingPathComponent(MeetingTranscript.fileName)),
+            as: UTF8.self)
+        XCTAssertEqual(json.components(separatedBy: "\"suspect\"").count - 1, 1, "only the marked turn carries it")
+
+        // a turn with nothing suspect never writes the key, and old files still read
+        let plain = MeetingTranscript.Turn(startSeconds: 0, endSeconds: 1, speaker: .me, text: "x")
+        XCTAssertFalse(String(decoding: try JSONEncoder().encode(plain), as: UTF8.self).contains("suspect"))
+        let merged = TurnMerger.turns(
+            mic: [TimedSentence(start: 0, end: 1, text: "ok", suspect: false)], call: [])
+        XCTAssertNil(merged[0].suspect)
+    }
+
+    // MARK: Waiting for the model
+
+    func testAGemmaMeetingWaitsUntilGemmaIsReady() throws {
+        let folder = try writeMeeting("meeting_wait", language: "bn", dictated: false)
+        var sent: [[String: Any]] = []
+        var ready = false
+        let transcriber = makeTranscriber { sent.append($0) }
+        transcriber.gemmaReady = { ready }
+
+        transcriber.enqueue(directory: folder)
+        XCTAssertEqual(transcriber.jobs["meeting_wait"], .waitingForModel)
+        XCTAssertTrue(sent.isEmpty)
+        XCTAssertFalse(transcriber.isIdle)
+
+        transcriber.gemmaStateChanged()
+        XCTAssertEqual(transcriber.jobs["meeting_wait"], .waitingForModel, "still not ready")
+        XCTAssertTrue(sent.isEmpty)
+
+        ready = true
+        transcriber.gemmaStateChanged()
+        XCTAssertEqual(sent.count, 1)
+        XCTAssertEqual(sent[0]["engine"] as? String, "gemma")
+        if case .running = transcriber.jobs["meeting_wait"] {} else { XCTFail("running") }
+    }
+
+    func testEnglishMeetingsNeverWaitForTheModel() throws {
+        let english = try writeMeeting("meeting_a", language: "en", dictated: false)
+        let gemma = try writeMeeting("meeting_b", language: "bn", dictated: false)
+        var sent: [[String: Any]] = []
+        let transcriber = makeTranscriber { sent.append($0) }
+        transcriber.gemmaReady = { false }
+
+        // the Gemma meeting is first in line and waits; the English one behind it goes on
+        transcriber.enqueue(directory: gemma)
+        transcriber.enqueue(directory: english)
+        XCTAssertEqual(transcriber.jobs["meeting_b"], .waitingForModel)
+        XCTAssertEqual(sent.count, 1)
+        XCTAssertEqual(sent[0]["id"] as? String, "meeting_a:mic:0")
+        XCTAssertNil(sent[0]["engine"])
+        if case .running = transcriber.jobs["meeting_a"] {} else { XCTFail("running") }
+    }
+
+    func testAWaitingMeetingIsNotQueuedTwiceAndTheStateReadsAsWaiting() throws {
+        let folder = try writeMeeting("meeting_dup", language: "bn", dictated: false)
+        var sent: [[String: Any]] = []
+        var ready = false
+        let transcriber = makeTranscriber { sent.append($0) }
+        transcriber.gemmaReady = { ready }
+        transcriber.enqueue(directory: folder)
+        transcriber.enqueue(directory: folder)
+        ready = true
+        transcriber.gemmaStateChanged()
+        XCTAssertEqual(sent.count, 1)
+
+        XCTAssertEqual(
+            NoteTranscriptState.resolve(
+                transcript: nil, job: .waitingForModel, savedError: nil, recording: false),
+            .transcribing(progress: nil))
+    }
+}

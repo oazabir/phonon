@@ -29,11 +29,14 @@ struct MeetingTranscript: Codable, Equatable {
         var endSeconds: Double
         var speaker: TranscriptSpeaker
         var text: String
+        /// Some sentence of the turn was one the language model was unsure of (Gemma
+        /// meetings); nil, and not written, otherwise.
+        var suspect: Bool?
 
         enum CodingKeys: String, CodingKey {
             case startSeconds = "start_seconds"
             case endSeconds = "end_seconds"
-            case speaker, text
+            case speaker, text, suspect
         }
     }
 
@@ -83,20 +86,24 @@ struct TimedSentence: Codable, Equatable {
     /// The sentence's words with their times, when the sidecar sent them; only used to take
     /// dictations out, never saved.
     var words: [TimedWord]?
+    /// The engine marked the sentence as one it was unsure of (Gemma); kept in the progress file.
+    var suspect: Bool?
 
-    init(start: Double, end: Double, text: String, words: [TimedWord]? = nil) {
+    init(start: Double, end: Double, text: String, words: [TimedWord]? = nil, suspect: Bool? = nil) {
         self.start = start
         self.end = end
         self.text = text
         self.words = words
+        self.suspect = suspect
     }
 
-    enum CodingKeys: String, CodingKey { case start, end, text }
+    enum CodingKeys: String, CodingKey { case start, end, text, suspect }
 
     func shifted(by seconds: Double) -> TimedSentence {
         TimedSentence(
             start: start + seconds, end: end + seconds, text: text,
-            words: words?.map { TimedWord(start: $0.start + seconds, end: $0.end + seconds, text: $0.text) })
+            words: words?.map { TimedWord(start: $0.start + seconds, end: $0.end + seconds, text: $0.text) },
+            suspect: suspect)
     }
 }
 
@@ -150,7 +157,7 @@ enum DictationFilter {
                 kept.append(
                     TimedSentence(
                         start: first.start, end: last.end, text: left.map(\.text).joined(separator: " "),
-                        words: left))
+                        words: left, suspect: sentence.suspect))
             }
         }
         return (kept, removed)
@@ -295,12 +302,13 @@ enum TurnMerger {
             if var turn = turns.last, turn.speaker == speaker {
                 turn.text += " " + text
                 turn.endSeconds = max(turn.endSeconds, sentence.end)
+                if sentence.suspect == true { turn.suspect = true }
                 turns[turns.count - 1] = turn
             } else {
                 turns.append(
                     MeetingTranscript.Turn(
                         startSeconds: sentence.start, endSeconds: sentence.end, speaker: speaker,
-                        text: text))
+                        text: text, suspect: sentence.suspect == true ? true : nil))
             }
         }
         return turns
@@ -340,7 +348,7 @@ enum NoteTranscriptState: Equatable {
         if let transcript { return .ready(transcript) }
         if recording { return .recording }
         switch job {
-        case .queued: return .transcribing(progress: nil)
+        case .queued, .waitingForModel: return .transcribing(progress: nil)
         case .running(let progress): return .transcribing(progress: progress)
         case .failed(let message): return .failed(message)
         case nil: return savedError.map { .failed($0) } ?? .notTranscribed
@@ -351,6 +359,9 @@ enum NoteTranscriptState: Equatable {
 /// A meeting's place in the transcriber.
 enum MeetingTranscriptionJob: Equatable {
     case queued
+    /// A Gemma-language meeting whose model is not ready (still downloading, or off): its
+    /// recording is safe and the span goes out when it is.
+    case waitingForModel
     case running(Double)
     case failed(String)
 }
