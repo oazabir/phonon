@@ -178,18 +178,27 @@ impl SpanRequest {
                 }
             },
         };
-        // ranges whose end is not after their start (or that miss a bound) mute nothing
-        let mute = v
-            .get("mute")
-            .and_then(|m| m.as_array())
-            .into_iter()
-            .flatten()
-            .filter_map(|range| {
-                let from = range.get("start_sample")?.as_i64()?;
-                let to = range.get("end_sample")?.as_i64()?;
-                (to > from).then_some(from..to)
-            })
-            .collect();
+        // An empty range (end not after start) mutes nothing and is dropped. Anything malformed
+        // is an error, never a silent drop: a range lost here lets the user's own voice reach
+        // Gemma as the call's speech.
+        let malformed = || "meeting_span has a malformed mute range".to_string();
+        let mut mute = Vec::new();
+        match v.get("mute") {
+            None | Some(serde_json::Value::Null) => {}
+            Some(serde_json::Value::Array(ranges)) => {
+                for range in ranges {
+                    let bound = |key: &str| range.get(key).and_then(|x| x.as_i64());
+                    let (Some(from), Some(to)) = (bound("start_sample"), bound("end_sample"))
+                    else {
+                        return Err(malformed());
+                    };
+                    if to > from {
+                        mute.push(from..to);
+                    }
+                }
+            }
+            Some(_) => return Err(malformed()),
+        }
         Ok(Self {
             id: id.to_string(),
             chunks: chunks.clone(),
@@ -519,11 +528,63 @@ mod tests {
         v["mute"] = json!([
             {"start_sample":5,"end_sample":5},
             {"start_sample":9,"end_sample":4},
-            {"start_sample":1,"end_sample":3},
-            {"start_sample":2}
+            {"start_sample":1,"end_sample":3}
         ]);
         let request = SpanRequest::from_command(&v).unwrap();
         assert_eq!(request.mute, vec![1..3]);
+    }
+
+    const MALFORMED_MUTE: &str = "meeting_span has a malformed mute range";
+
+    #[test]
+    fn a_mute_entry_without_an_end_is_rejected() {
+        for entry in [
+            json!({"start_sample":2}),
+            json!({"end_sample":2}),
+            json!({}),
+            json!("12-15"),
+            json!(7),
+            json!(null),
+            json!([1, 2]),
+        ] {
+            let mut v = gemma_command();
+            v["mute"] = json!([{"start_sample":1,"end_sample":3}, entry]);
+            assert_eq!(SpanRequest::from_command(&v).unwrap_err(), MALFORMED_MUTE);
+        }
+    }
+
+    #[test]
+    fn a_float_mute_bound_is_rejected() {
+        let mut v = gemma_command();
+        v["mute"] = json!([{"start_sample":12.0,"end_sample":15}]);
+        assert_eq!(SpanRequest::from_command(&v).unwrap_err(), MALFORMED_MUTE);
+        v["mute"] = json!([{"start_sample":12,"end_sample":15.5}]);
+        assert_eq!(SpanRequest::from_command(&v).unwrap_err(), MALFORMED_MUTE);
+    }
+
+    #[test]
+    fn a_non_array_mute_is_rejected() {
+        for mute in [
+            json!("all"),
+            json!(5),
+            json!(true),
+            json!({"start_sample":1,"end_sample":3}),
+        ] {
+            let mut v = gemma_command();
+            v["mute"] = mute;
+            assert_eq!(SpanRequest::from_command(&v).unwrap_err(), MALFORMED_MUTE);
+        }
+    }
+
+    #[test]
+    fn an_absent_or_null_mute_is_empty() {
+        let mut v = gemma_command();
+        v.as_object_mut().unwrap().remove("mute");
+        assert!(SpanRequest::from_command(&v).unwrap().mute.is_empty());
+        v["mute"] = json!(null);
+        assert!(SpanRequest::from_command(&v).unwrap().mute.is_empty());
+        v["mute"] = json!([]);
+        assert!(SpanRequest::from_command(&v).unwrap().mute.is_empty());
     }
 
     #[test]
