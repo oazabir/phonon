@@ -2,6 +2,7 @@
 //! Later modules (clips, guards, sentences, client, server, assets) join the same crate.
 
 pub mod clips;
+pub mod guard;
 pub mod langs;
 pub mod prompt;
 
