@@ -369,10 +369,147 @@ final class GemmaCleanupTests: XCTestCase {
         XCTAssertEqual(GemmaCleanupValidator.check(input, output: input.prompt, language: "bn"), .cleaned([long, "ঠিক আছে।"]))
     }
 
-    func testTheGemmaOutputCapCountsCharactersForScriptsWithoutSpaces() {
-        let chinese = chunk("Speaker 1: 我们今天主要讨论一下下个月的上线计划。\nSpeaker 2: 好的。")
-        XCTAssertGreaterThanOrEqual(chinese.gemmaMaxTokens, 96 + chinese.lines.map(\.text.count).reduce(0, +))
-        XCTAssertGreaterThanOrEqual(chinese.gemmaMaxTokens, chinese.maxTokens)
+    // MARK: - Chunks that fit the Gemma context
+
+    private func turns(_ texts: [String]) -> [MeetingTranscript.Turn] {
+        texts.enumerated().map { index, text in
+            MeetingTranscript.Turn(
+                startSeconds: Double(index), endSeconds: Double(index) + 1, speaker: index % 2 == 0 ? .me : .call,
+                text: text)
+        }
+    }
+
+    /// Every chunk's estimated prompt plus answer fits the 4096-token context, its answer cap
+    /// is the whole estimated answer, and no line is lost or reordered.
+    private func assertFits(
+        _ chunks: [CleanupChunk], language: String, turns: [MeetingTranscript.Turn], file: StaticString = #filePath,
+        line: UInt = #line
+    ) {
+        let system = MeetingCleanupPrompt.gemmaSystem(language: language)
+        for chunk in chunks {
+            let prompt = GemmaTokenBudget.promptTokens(system: system, user: chunk.prompt)
+            let answer = GemmaTokenBudget.answerTokens(user: chunk.prompt)
+            XCTAssertLessThanOrEqual(prompt + answer + GemmaTokenBudget.margin, 4096, "chunk \(chunk.index)", file: file, line: line)
+            XCTAssertEqual(chunk.gemmaMaxTokens(system: system), answer, file: file, line: line)
+            XCTAssertLessThanOrEqual(prompt + chunk.gemmaMaxTokens(system: system), 4096, file: file, line: line)
+        }
+        XCTAssertEqual(chunks.map(\.index), Array(0..<chunks.count), file: file, line: line)
+        let texts = chunks.flatMap(\.lines).map(\.text).joined()
+        XCTAssertEqual(
+            texts.filter { !$0.isWhitespace }, turns.map(\.text).joined().filter { !$0.isWhitespace }, "nothing lost",
+            file: file, line: line)
+    }
+
+    func testAThreeHundredTurnChineseMeetingMakesChunksThatFitTheContext() {
+        let sentences = ["我们今天主要讨论一下下个月的上线计划。", "好的。", "测试那边说还有三个问题没有解决，我们要先看登录的问题。", "嗯", "下周五之前再测一遍吧？"]
+        let meeting = turns((0..<300).map { sentences[$0 % sentences.count] })
+        let chunks = MeetingCleanupChunker.chunks(meeting, language: "zh")
+        XCTAssertGreaterThan(chunks.count, 10, "not a few huge chunks")
+        let budget = MeetingCleanupChunker.characterBudget
+        for chunk in chunks {
+            XCTAssertLessThanOrEqual(chunk.lines.map { MeetingCleanupChunker.units($0.text, budget) }.reduce(0, +), budget.maxUnits)
+        }
+        assertFits(chunks, language: "zh", turns: meeting)
+        // the English chunker on the same turns: one chunk of every turn, far over the context
+        let english = MeetingCleanupChunker.chunks(meeting)
+        XCTAssertFalse(
+            english.allSatisfy { GemmaTokenBudget.fits(system: MeetingCleanupPrompt.gemmaSystem(language: "zh"), user: $0.prompt) })
+    }
+
+    func testAThreeThousandCharacterChineseTurnIsSplitIntoLinesThatFit() {
+        let sentence = "这个季度我们的用户增长比预期慢了一些主要原因是市场预算减少了"  // 30 characters, no sentence end
+        let monologue = String(repeating: sentence, count: 100)
+        XCTAssertEqual(monologue.count, 3000)
+        let meeting = turns([monologue])
+        let lines = MeetingCleanupChunker.lines(meeting, language: "zh")
+        XCTAssertEqual(lines.count, 12, "hard splits at 250 characters")
+        XCTAssertTrue(lines.allSatisfy { $0.text.count <= 250 && $0.turn == 0 })
+        let chunks = MeetingCleanupChunker.chunks(meeting, language: "zh")
+        XCTAssertGreaterThan(chunks.count, 1)
+        assertFits(chunks, language: "zh", turns: meeting)
+        // a turn with sentence ends is split at the first one after 200 characters
+        let withEnds = String(repeating: "我们今天主要讨论一下下个月的上线计划。", count: 30)  // 18 characters each
+        let split = MeetingCleanupChunker.lines(turns([withEnds]), language: "zh")
+        XCTAssertTrue(split.allSatisfy { $0.text.hasSuffix("。") })
+        XCTAssertEqual(split.first?.text.count, 19 * 12, "18 letters and a 。 each: the 12th sentence passes 200 letters and ends the line")
+    }
+
+    func testJapaneseThaiArabicAndBengaliSentenceEndsCloseLines() {
+        XCTAssertTrue(MeetingCleanupChunker.endsSentence("会議は明日です。", gemma: true))
+        XCTAssertTrue(MeetingCleanupChunker.endsSentence("本当ですか？」", gemma: true), "a closing quote is passed over")
+        XCTAssertTrue(MeetingCleanupChunker.endsSentence("هل وصل التقرير؟", gemma: true))
+        XCTAssertTrue(MeetingCleanupChunker.endsSentence("আমরা কথা বলব।", gemma: true))
+        XCTAssertFalse(MeetingCleanupChunker.endsSentence("আমরা কথা বলব।", gemma: false), "the English rule is unchanged")
+        XCTAssertFalse(MeetingCleanupChunker.endsSentence("会議は明日です", gemma: true))
+
+        // Japanese: 25 characters a sentence, 20 sentences in one turn: lines end at 。 after 200
+        let japanese = String(repeating: "明日の会議では新しい製品の計画について話し合います。", count: 20)
+        let jaLines = MeetingCleanupChunker.lines(turns([japanese]), language: "ja")
+        XCTAssertGreaterThan(jaLines.count, 1)
+        XCTAssertTrue(jaLines.allSatisfy { $0.text.hasSuffix("。") })
+        assertFits(MeetingCleanupChunker.chunks(turns([japanese]), language: "ja"), language: "ja", turns: turns([japanese]))
+
+        // Thai has no sentence mark: a long turn is cut at a space after 200 characters
+        let thai = Array(repeating: "พรุ่งนี้เราจะประชุมเรื่องแผนการตลาด", count: 20).joined(separator: " ")
+        let thLines = MeetingCleanupChunker.lines(turns([thai]), language: "th")
+        XCTAssertGreaterThan(thLines.count, 1)
+        let piece = "พรุ่งนี้เราจะประชุมเรื่องแผนการตลาด"
+        XCTAssertTrue(thLines.allSatisfy { $0.text.hasSuffix(piece) }, "cut between phrases, not inside one")
+        assertFits(MeetingCleanupChunker.chunks(turns([thai]), language: "th"), language: "th", turns: turns([thai]))
+
+        // Arabic and Bengali by words: ؟ and । end the line once 120 words are reached
+        let arabic = Array(repeating: "هل وصل التقرير من فريق المبيعات اليوم؟", count: 40).joined(separator: " ")
+        let arLines = MeetingCleanupChunker.lines(turns([arabic]), language: "ar")
+        XCTAssertEqual(arLines.first?.text.split(separator: " ").count, 126, "the first ؟ at or after 120 words")
+        XCTAssertTrue(arLines.allSatisfy { $0.text.hasSuffix("؟") })
+        let bengali = Array(repeating: "আমরা আজকে বাজেটের ব্যাপারে কথা বলব।", count: 40).joined(separator: " ")
+        let bnLines = MeetingCleanupChunker.lines(turns([bengali]), language: "bn")
+        XCTAssertEqual(bnLines.first?.text.split(separator: " ").count, 120)
+        XCTAssertTrue(bnLines.allSatisfy { $0.text.hasSuffix("।") })
+        // a Bengali chunk closes at a । once it holds 120 words
+        let bnMeeting = turns(Array(repeating: Array(repeating: "আমরা আজকে বাজেটের ব্যাপারে কথা বলব।", count: 5).joined(separator: " "), count: 12))
+        let bnChunks = MeetingCleanupChunker.chunks(bnMeeting, language: "bn")
+        XCTAssertEqual(bnChunks.map(\.wordCount), [120, 120, 120])
+        assertFits(bnChunks, language: "bn", turns: bnMeeting)
+    }
+
+    func testEnglishMeetingsGetExactlyTheAdapterChunks() throws {
+        let english = turns(
+            (0..<40).map { index in
+                (0..<(17 + index * 7 % 50)).map { "w\(index)x\($0)" }.joined(separator: " ")
+                    + (index % 3 == 0 ? "." : index % 3 == 1 ? "?" : "")
+            } + [Array(repeating: "long", count: 400).joined(separator: " ") + "。"])
+        XCTAssertEqual(MeetingCleanupChunker.chunks(english, language: "en"), MeetingCleanupChunker.chunks(english))
+        XCTAssertEqual(MeetingCleanupChunker.lines(english, language: "en"), MeetingCleanupChunker.lines(english))
+        let first = MeetingCleanupChunker.chunks(english)[0]
+        XCTAssertEqual(
+            MeetingCleanupChunker.halves(first, language: "en")?.0, MeetingCleanupChunker.halves(first)?.0)
+        // and the public eval fixture's chunks, as the adapter saw them
+        struct Fixture: Decodable { var cases: [Item] }
+        struct Item: Decodable { var input: String }
+        let data = try Data(contentsOf: repo.appendingPathComponent("fixtures/meeting_cleanup_cases.json"))
+        for item in try JSONDecoder().decode(Fixture.self, from: data).cases {
+            let lines = chunk(item.input).lines
+            let meeting = lines.map {
+                MeetingTranscript.Turn(startSeconds: 0, endSeconds: 1, speaker: $0.label == "Speaker 1" ? .me : .call, text: $0.text)
+            }
+            XCTAssertEqual(MeetingCleanupChunker.chunks(meeting, language: "en"), MeetingCleanupChunker.chunks(meeting))
+        }
+    }
+
+    func testTheAnswerCapIsWhatTheContextLeaves() {
+        let system = MeetingCleanupPrompt.gemmaSystem(language: "zh")
+        let small = chunk("Speaker 1: 我们今天主要讨论一下下个月的上线计划。\nSpeaker 2: 好的。")
+        XCTAssertEqual(small.gemmaMaxTokens(system: system), GemmaTokenBudget.answerTokens(user: small.prompt))
+        // a prompt too big for the context: the cap is the room left, never the whole context
+        let huge = CleanupChunk(index: 0, lines: [CleanupLine(turn: 0, label: "Speaker 1", text: String(repeating: "我们", count: 1400))])
+        let prompt = GemmaTokenBudget.promptTokens(system: system, user: huge.prompt)
+        XCTAssertEqual(huge.gemmaMaxTokens(system: system), max(1, 4096 - prompt - GemmaTokenBudget.margin))
+        XCTAssertFalse(GemmaTokenBudget.fits(system: system, user: huge.prompt))
+        // the estimate: 1.2 a character for Han, 5 a Bengali word, 2 an English word, 1 a line break
+        XCTAssertEqual(GemmaTokenBudget.estimate("我们开会"), 5)
+        XCTAssertEqual(GemmaTokenBudget.estimate("আমরা কথা বলব"), 15)
+        XCTAssertEqual(GemmaTokenBudget.estimate("we meet\ntoday"), 7)
     }
 
     // MARK: - The cleaner
@@ -398,11 +535,12 @@ final class GemmaCleanupTests: XCTestCase {
         XCTAssertEqual(englishCleaned.adapterSHA256, "adaptersha")
         XCTAssertEqual(englishCleaned.language, "en")
 
-        let bengaliChunks = MeetingCleanupChunker.chunks(bengaliTranscript.turns)
+        let bengaliChunks = MeetingCleanupChunker.chunks(bengaliTranscript.turns, language: "bn")
         XCTAssertEqual(engine.completions.count, bengaliChunks.count)
         XCTAssertEqual(engine.completions.map { $0["user"] as? String }, bengaliChunks.map(\.prompt))
         XCTAssertTrue(engine.completions.allSatisfy { $0["system"] as? String == MeetingCleanupPrompt.gemmaSystem(language: "bn") })
-        XCTAssertEqual(engine.completions.map { $0["max_tokens"] as? Int }, bengaliChunks.map(\.gemmaMaxTokens))
+        let system = MeetingCleanupPrompt.gemmaSystem(language: "bn")
+        XCTAssertEqual(engine.completions.map { $0["max_tokens"] as? Int }, bengaliChunks.map { $0.gemmaMaxTokens(system: system) })
         let bengaliCleaned = try XCTUnwrap(CleanedTranscript.load(from: bengali))
         XCTAssertEqual(bengaliCleaned.runtime, "gemma-4-e2b-it-q4_0")
         XCTAssertEqual(bengaliCleaned.language, "bn")
@@ -436,6 +574,36 @@ final class GemmaCleanupTests: XCTestCase {
     @MainActor
     func testAnEngineErrorFailsTheChunkAndKeepsRawTurns() async throws {
         let (folder, transcript) = try meeting("meeting_bn", language: "bn")
+        let chunks = MeetingCleanupChunker.chunks(transcript.turns, language: "bn")
+        XCTAssertGreaterThan(chunks.count, 1)
+        let engine = FakeEngine()
+        engine.reply = { command in
+            let id = command["id"] as! String
+            let user = command["user"] as! String
+            return user == chunks[0].prompt
+                ? ["type": "llm_complete", "id": id, "error": "llama-server answered HTTP 500"]
+                : ["type": "llm_complete", "id": id, "text": user]
+        }
+        let cleaner = cleaner(adapter: AdapterRuntime(), engine: engine)
+        var finished: [String] = []
+        cleaner.onFinished = { finished.append($0) }
+        cleaner.enqueue(directory: folder)
+        await waitUntil("finished") { finished == ["meeting_bn"] }
+
+        XCTAssertEqual(engine.completions.count, chunks.count + 1, "the failing chunk is asked once more, then kept raw")
+        let cleaned = try XCTUnwrap(CleanedTranscript.load(from: folder))
+        XCTAssertEqual(cleaned.rawChunks, 1)
+        let rawTurns = Set(chunks[0].lines.map(\.turn))
+        for (index, turn) in cleaned.turns.enumerated() {
+            XCTAssertEqual(turn.text, transcript.turns[index].text)
+            XCTAssertEqual(turn.source, rawTurns.contains(index) ? .raw : .cleaned)
+        }
+        XCTAssertNil(cleaner.jobs["meeting_bn"], "done, not failed")
+    }
+
+    @MainActor
+    func testAMeetingWhoseEveryChunkTheEngineRefusedFailsAndCanBeRetried() async throws {
+        let (folder, transcript) = try meeting("meeting_bn", language: "bn")
         let engine = FakeEngine()
         engine.reply = { command in
             ["type": "llm_complete", "id": command["id"] as! String, "error": "Not enough free memory for the meeting model"]
@@ -444,15 +612,21 @@ final class GemmaCleanupTests: XCTestCase {
         var finished: [String] = []
         cleaner.onFinished = { finished.append($0) }
         cleaner.enqueue(directory: folder)
-        await waitUntil("finished") { finished == ["meeting_bn"] }
+        await waitUntil("failed") { cleaner.isIdle }
+        XCTAssertEqual(cleaner.jobs["meeting_bn"], .failed("Not enough free memory for the meeting model"))
+        XCTAssertNil(CleanedTranscript.load(from: folder), "no all-raw cleanup that would block a retry")
+        XCTAssertEqual(MeetingCleanupProgress.load(from: folder)?.error, "Not enough free memory for the meeting model")
+        XCTAssertEqual(MeetingCleanupProgress.load(from: folder)?.results, [], "no chunk counts as done")
+        XCTAssertTrue(finished.isEmpty)
 
-        let chunks = MeetingCleanupChunker.chunks(transcript.turns)
-        XCTAssertEqual(engine.completions.count, 2 * chunks.count, "each chunk is asked once more, then kept raw")
-        let cleaned = try XCTUnwrap(CleanedTranscript.load(from: folder))
-        XCTAssertEqual(cleaned.rawChunks, chunks.count)
-        XCTAssertEqual(cleaned.turns.map(\.text), transcript.turns.map(\.text))
-        XCTAssertTrue(cleaned.turns.allSatisfy { $0.source == .raw })
-        XCTAssertNil(cleaner.jobs["meeting_bn"], "done, not failed")
+        // memory is free again: the button (or a later enqueue) cleans it
+        engine.reply = { command in
+            ["type": "llm_complete", "id": command["id"] as! String, "text": command["user"] as! String]
+        }
+        cleaner.enqueue(directory: folder)
+        await waitUntil("cleaned") { finished == ["meeting_bn"] }
+        XCTAssertEqual(CleanedTranscript.load(from: folder)?.rawChunks, 0)
+        XCTAssertTrue(CleanedTranscript.load(from: folder)?.matches(transcript) == true)
     }
 
     @MainActor
@@ -482,7 +656,7 @@ final class GemmaCleanupTests: XCTestCase {
         await waitUntil("bengali cleaned") { finished == ["meeting_en", "meeting_bn"] }
         cleaner.gemmaStateChanged()
         try await Task.sleep(nanoseconds: 30_000_000)
-        XCTAssertEqual(engine.completions.count, MeetingCleanupChunker.chunks(transcript.turns).count, "each chunk once")
+        XCTAssertEqual(engine.completions.count, MeetingCleanupChunker.chunks(transcript.turns, language: "bn").count, "each chunk once")
         XCTAssertEqual(finished, ["meeting_en", "meeting_bn"])
         XCTAssertTrue(cleaner.isIdle)
     }
@@ -512,7 +686,7 @@ final class GemmaCleanupTests: XCTestCase {
         engine.ready = true
         cleaner.gemmaStateChanged()
         await waitUntil("finished") { finished == ["meeting_bn"] }
-        XCTAssertEqual(engine.completions.count, 1 + MeetingCleanupChunker.chunks(transcript.turns).count)
+        XCTAssertEqual(engine.completions.count, 1 + MeetingCleanupChunker.chunks(transcript.turns, language: "bn").count)
         XCTAssertEqual(CleanedTranscript.load(from: folder)?.rawChunks, 0)
     }
 

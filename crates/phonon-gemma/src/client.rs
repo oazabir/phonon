@@ -32,6 +32,8 @@ pub fn transcribe_clip(
 }
 
 /// Runs a text-only completion (system + user); returns `choices[0].message.content`, trimmed.
+/// An answer cut at `max_tokens` (`finish_reason: "length"`) is an error: a truncated cleanup
+/// must never be used.
 pub fn complete_text(
     base_url: &str,
     system: &str,
@@ -48,10 +50,23 @@ pub fn complete_text(
         "max_tokens": max_tokens,
         "chat_template_kwargs": {"enable_thinking": false},
     });
-    post_completion(base_url, &body, timeout)
+    let (text, finish) = post_completion_with_finish(base_url, &body, timeout)?;
+    if finish.as_deref() == Some("length") {
+        bail!("llama-server stopped at the token limit ({max_tokens}); the answer is cut");
+    }
+    Ok(text)
 }
 
 fn post_completion(base_url: &str, body: &Value, timeout: Duration) -> Result<String> {
+    post_completion_with_finish(base_url, body, timeout).map(|(text, _)| text)
+}
+
+/// The trimmed content and `choices[0].finish_reason`, when the server gave one.
+fn post_completion_with_finish(
+    base_url: &str,
+    body: &Value,
+    timeout: Duration,
+) -> Result<(String, Option<String>)> {
     let agent = ureq::AgentBuilder::new().timeout(timeout).build();
     let url = format!("{}/v1/chat/completions", base_url.trim_end_matches('/'));
     let response = match agent.post(&url).send_json(body) {
@@ -66,7 +81,10 @@ fn post_completion(base_url: &str, body: &Value, timeout: Duration) -> Result<St
     let content = reply["choices"][0]["message"]["content"]
         .as_str()
         .ok_or_else(|| anyhow!("llama-server reply has no choices[0].message.content"))?;
-    Ok(content.trim().to_string())
+    let finish = reply["choices"][0]["finish_reason"]
+        .as_str()
+        .map(str::to_string);
+    Ok((content.trim().to_string(), finish))
 }
 
 /// 16-bit PCM mono 16 kHz WAV (44-byte header) from f32 samples, clamped to [-1, 1].
@@ -146,6 +164,16 @@ mod tests {
         let err = transcribe_clip(&fake.base_url(), &[0u8; 4], "p", 10, T).unwrap_err();
         assert!(err.to_string().contains("500"), "{err}");
         assert!(complete_text(&fake.base_url(), "s", "u", 10, T).is_err());
+    }
+
+    #[test]
+    fn a_completion_cut_at_the_token_limit_is_an_error_but_a_clip_is_not() {
+        let fake = FakeHttp::with_truncated("Speaker 1: half a li");
+        let err = complete_text(&fake.base_url(), "s", "u", 10, T).unwrap_err();
+        assert!(err.to_string().contains("token limit"), "{err}");
+        // the ASR guard judges over-long clip text itself
+        let text = transcribe_clip(&fake.base_url(), &[0u8; 4], "p", 10, T).unwrap();
+        assert_eq!(text, "Speaker 1: half a li");
     }
 
     #[test]

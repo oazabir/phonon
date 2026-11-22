@@ -32,15 +32,6 @@ struct CleanupChunk: Equatable {
 
     /// The training generator's output cap: room for the cleaned lines and the TL;DR.
     var maxTokens: Int { Int(2 * Double(wordCount) * 1.4) + 96 }
-
-    /// The Gemma cleanup's output cap. Words are no measure for Chinese, Japanese or Thai (a
-    /// whole line can be one "word"), so it is at least 1.5 tokens per character of the lines'
-    /// text, which the cleaned lines (shorter than the raw ones) never need, and never under
-    /// the adapter's cap. At most 4096.
-    var gemmaMaxTokens: Int {
-        let characters = lines.reduce(0) { $0 + $1.text.count }
-        return min(4096, max(maxTokens, Int(1.5 * Double(characters)) + 96))
-    }
 }
 
 /// The meetings_v2 prompt (spec_v2.MEET_SYSTEM): the meeting system prompt plus the mode line.

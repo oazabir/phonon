@@ -46,6 +46,8 @@ final class MeetingCleaner {
     private var currentID: String?
     /// The running meeting's language code.
     private var currentLanguage = MeetingLanguages.defaultCode
+    /// The engine's last refusal in the running Gemma meeting (its own words).
+    private var lastEngineError: String?
     private var task: Task<Void, Never>?
     private var runtime: MeetingCleanupRuntime?
     private var dictationQuiet = false
@@ -251,14 +253,19 @@ final class MeetingCleaner {
             await gate()
             if Task.isCancelled { return nil }
             do {
+                let system = MeetingCleanupPrompt.gemmaSystem(language: language)
                 let text = try await runtime.complete(
-                    system: MeetingCleanupPrompt.gemmaSystem(language: language), user: chunk.prompt,
-                    maxTokens: chunk.gemmaMaxTokens)
+                    system: system, user: chunk.prompt, maxTokens: chunk.gemmaMaxTokens(system: system))
                 return GemmaCleanupValidator.check(chunk, output: text, language: language)
             } catch EngineLlmError.engineStopped {
                 if Task.isCancelled { return nil }
             } catch {
                 if Task.isCancelled { return nil }
+                if case EngineLlmError.engine(let message) = error {
+                    lastEngineError = message
+                } else {
+                    lastEngineError = error.localizedDescription
+                }
                 failures += 1
                 if failures >= 2 { return .rejected("runtime error") }
             }
@@ -283,7 +290,9 @@ final class MeetingCleaner {
             NSLog("phonon meeting cleanup: \(id) skipped (memory)")
             return fail(id, output: output, progress: progress, message: refusal)
         }
-        let chunks = MeetingCleanupChunker.chunks(transcript.turns)
+        lastEngineError = nil
+        // English: the adapter's chunks exactly; other languages by their own units.
+        let chunks = MeetingCleanupChunker.chunks(transcript.turns, language: currentLanguage)
         let total = Double(max(1, chunks.count))
         jobs[id] = .running(Double(progress.results.count) / total, paused: !runnable)
         do {
@@ -322,7 +331,7 @@ final class MeetingCleaner {
             // Second pass (GOAL N13): a rejected answer is asked again as two halves, each
             // checked by the same validator; a half that still fails keeps its raw lines.
             if case .rejected(let reason) = outcome, reason != "runtime error",
-                let halves = MeetingCleanupChunker.halves(chunk)
+                let halves = MeetingCleanupChunker.halves(chunk, language: currentLanguage)
             {
                 guard
                     let first = await answer(halves.0, runtime: made.runtime, id: id, output: output, progress: progress),
@@ -343,6 +352,18 @@ final class MeetingCleaner {
             jobs[id] = .running(Double(progress.results.count) / total, paused: !runnable)
         }
 
+        // Every Gemma chunk refused by the engine (memory, a server error): no cleanup was made,
+        // so none is saved (an all-raw file would match the transcript and block every retry);
+        // the meeting fails with the engine's words and the button or a later enqueue tries again.
+        if currentUsesGemma, !progress.results.isEmpty,
+            progress.results.allSatisfy({ $0.lines == nil && $0.reason == "runtime error" })
+        {
+            progress.results = []
+            NSLog("phonon meeting cleanup: \(id) every chunk refused by the engine")
+            return fail(
+                id, output: output, progress: progress,
+                message: lastEngineError ?? EngineLlmError.engine("no answer").localizedDescription)
+        }
         let cleaned = CleanedTranscript.assemble(
             transcript: transcript, chunks: chunks, results: progress.results, runtime: made.runtime.label,
             adapterSHA256: made.adapterSHA256, language: currentLanguage)

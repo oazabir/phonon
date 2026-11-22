@@ -87,7 +87,7 @@ enum CleanupRecall {
         return String(out)
     }
 
-    private static func isContent(_ character: Character) -> Bool {
+    static func isContent(_ character: Character) -> Bool {
         character.unicodeScalars.contains { $0.properties.isAlphabetic || $0.properties.numericType != nil }
             || character == "'" || character == "\u{2019}"
     }

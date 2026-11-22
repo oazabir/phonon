@@ -13,6 +13,8 @@ use std::time::Duration;
 #[derive(Clone)]
 enum Reply {
     Content(String),
+    /// Content with `finish_reason: "length"` (the answer hit `max_tokens`).
+    Truncated(String),
     Status(u16),
     Stall(Duration),
 }
@@ -38,6 +40,11 @@ impl FakeHttp {
     }
 
     /// Answers every completion with HTTP `status` and an empty JSON error body.
+    /// Answers with `content` cut at the token limit (`finish_reason: "length"`).
+    pub fn with_truncated(content: &str) -> FakeHttp {
+        FakeHttp::spawn(Reply::Truncated(content.to_string()))
+    }
+
     pub fn with_status(status: u16) -> FakeHttp {
         FakeHttp::spawn(Reply::Status(status))
     }
@@ -136,6 +143,12 @@ fn serve(stream: TcpStream, shared: &Shared) -> std::io::Result<()> {
     match reply {
         Reply::Content(text) => {
             let json = serde_json::json!({"choices": [{"message": {"content": text}}]});
+            respond(&mut out, 200, &json.to_string())
+        }
+        Reply::Truncated(text) => {
+            let json = serde_json::json!(
+                {"choices": [{"message": {"content": text}, "finish_reason": "length"}]}
+            );
             respond(&mut out, 200, &json.to_string())
         }
         Reply::Status(code) => respond(&mut out, code, "{\"error\":{\"message\":\"fake\"}}"),
