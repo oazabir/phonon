@@ -2789,6 +2789,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "phonon-gemma"
+version = "1.0.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "phonon-hotkey"
 version = "1.0.0"
 
