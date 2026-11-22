@@ -56,6 +56,11 @@ Gemma 4 E2B Q4_0 (`ggml-org/gemma-4-E2B-it-GGUF`, 2.71 GB) plus its audio part
 - Google publishes no per-language speech list: "35+ languages out of the box, pre-trained on 140+", audio
   clips up to 30 s, 25 tokens per second of audio, mono 16 kHz.
 
+Runtime check, 2026-11-22: the pinned llama.cpp `b12132` (macOS arm64) runs Gemma 4 E2B Q4_0 with its mmproj
+and `input_audio` (non-empty text, no thinking output). `--reasoning off` is accepted. `scripts/gemma_runtime_check.sh` on a 10 s Bangla clip
+returned 127 characters in 2.3 s including prompt processing (Metal, model already loaded), with the server
+holding about 1.9 GB resident (`ps -o rss`, 1,978,192 KB). No pin change is needed.
+
 ## 4. Goals, non-goals, anti-goals
 
 **Goals**
