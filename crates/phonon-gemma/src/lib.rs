@@ -5,6 +5,7 @@ pub mod clips;
 pub mod guard;
 pub mod langs;
 pub mod prompt;
+pub mod sentences;
 
 pub use langs::{language, languages, Engine, Language, Script, AUTO};
 pub use prompt::asr_prompt;
