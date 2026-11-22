@@ -2427,13 +2427,17 @@ final class AppController: NSObject, NSApplicationDelegate {
     /// only by the download sheet's button (`appStore.onDownloadGemma`).
     private let gemmaLink = GemmaModelLink()
     private var gemmaSync: AnyCancellable?
-    /// Meeting cleanup in other languages: completions on the engine's Gemma server.
+    /// Completions on the engine's Gemma server: one instance for the cleanup of meetings in
+    /// other languages and for every meeting's action items.
     private lazy var engineLlm = EngineLlmRuntime(
         send: { [weak self] command in self?.engine.send(command) },
         isReady: { [weak self] in self?.gemmaLink.state == .ready })
     private lazy var meetingCleaner = MeetingCleaner.live(
         support: PhononDataPaths.supportDirectory(), gemma: engineLlm,
         gemmaReady: { [weak self] in self?.gemmaLink.state == .ready })
+    /// Action items and follow-ups after cleanup, on the same Gemma runtime.
+    private lazy var meetingActions = MeetingActions(
+        runtime: engineLlm, gemmaReady: { [weak self] in self?.gemmaLink.state == .ready })
     private lazy var newMicrophones = NewMicrophoneController(store: appStore)
     private var meetingMenuItem: NSMenuItem?
     private let capsuleHover = CapsuleHoverWatch()
@@ -2529,6 +2533,7 @@ final class AppController: NSObject, NSApplicationDelegate {
             if state == .ready { self?.meetingTranscriber.gemmaStateChanged() }
             // a Gemma cleanup waits while the model is not ready and goes on once it is
             self?.meetingCleaner.gemmaStateChanged()
+            self?.meetingActions.gemmaStateChanged()
         }
         gemmaSync = gemmaLink.$state.combineLatest(gemmaLink.$message).sink { [weak self] state, message in
             self?.appStore.gemmaState = state
@@ -2544,7 +2549,8 @@ final class AppController: NSObject, NSApplicationDelegate {
         meetingCleaner.onJobsChanged = { [weak self] jobs in self?.appStore.meetingCleanup = jobs }
         // A finished transcript is then cleaned in the background, on the CPU, dictation first.
         MeetingPipeline.connect(
-            transcriber: meetingTranscriber, cleaner: meetingCleaner, meetings: appStore.meetingsDirectory,
+            transcriber: meetingTranscriber, cleaner: meetingCleaner, actions: meetingActions, link: gemmaLink,
+            meetings: appStore.meetingsDirectory,
             changed: { [weak self] in self?.appStore.loadMeetings() })
         // From the Notes button and from `meetingRecordingFinished` (a recording that stopped).
         appStore.onTranscribeMeeting = { [weak self] directory in
@@ -2557,7 +2563,8 @@ final class AppController: NSObject, NSApplicationDelegate {
             self?.meetingCleaner.enqueue(directory: directory)
         }
         MeetingPipeline.resume(
-            transcriber: meetingTranscriber, cleaner: meetingCleaner, meetings: appStore.meetingsDirectory)
+            transcriber: meetingTranscriber, cleaner: meetingCleaner, actions: meetingActions,
+            meetings: appStore.meetingsDirectory)
 
         // A competitor quit with consent leaves Phonon's tap in place; re-install
         // it so it sits at the head of the tap chain (SPEC step 5).
@@ -2998,10 +3005,12 @@ final class AppController: NSObject, NSApplicationDelegate {
         enginesReady = false
         meetingTranscriber.setEngineReady(false)
         meetingCleaner.setEngineReady(false)
+        meetingActions.setEngineReady(false)
         gemmaLink.engineStopped()
         // completions in flight will not be answered; the cleaner asks again once it is back
         engineLlm.engineStopped()
         meetingCleaner.gemmaStateChanged()
+        meetingActions.gemmaStateChanged()
         appStore.engineReady = false
         appStore.engineMessage = "Engine restarting"
         streamActive = false
@@ -3056,6 +3065,7 @@ final class AppController: NSObject, NSApplicationDelegate {
             }
             meetingTranscriber.setEngineReady(true)
             meetingCleaner.setEngineReady(true)
+            meetingActions.setEngineReady(true)
             // where the language model stands (status only: nothing is downloaded)
             gemmaLink.refresh()
             if isRecording && state.streamingPreviewEnabled && !streamActive {
@@ -4492,6 +4502,7 @@ final class AppController: NSObject, NSApplicationDelegate {
         editLearning.interrupt(reason: .appTermination)
         meetings.stopNow(reason: "app_quit")
         meetingCleaner.shutdown()
+        meetingActions.shutdown()
         engine.shutdown()
         NSApp.terminate(nil)
     }
@@ -4504,6 +4515,7 @@ final class AppController: NSObject, NSApplicationDelegate {
         stopScreenSwitchWatch()
         meetings.stopNow(reason: "app_quit")
         meetingCleaner.shutdown()
+        meetingActions.shutdown()
         engine.shutdown()
         recorder.stop(writeFile: false)
         removeEventTap()

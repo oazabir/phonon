@@ -22,7 +22,8 @@ final class MeetingTranscriber {
     static let stagingName = "retranscribe"
     /// Files made from a transcript, which a new transcript makes stale.
     static let derivedFiles = [
-        CleanedTranscript.fileName, MeetingCleanupProgress.fileName, "actions.json",
+        CleanedTranscript.fileName, MeetingCleanupProgress.fileName, MeetingActionsFile.fileName,
+        MeetingActionsProgress.fileName,
     ]
     /// Meetings whose current or queued run is a replacement for an existing transcript.
     private var replacing: Set<String> = []

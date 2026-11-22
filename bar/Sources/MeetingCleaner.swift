@@ -33,6 +33,8 @@ final class MeetingCleaner {
     var onJobsChanged: (([String: MeetingCleanupJob]) -> Void)?
     /// A meeting's transcript.cleaned.json is written.
     var onFinished: ((String) -> Void)?
+    /// A meeting's cleanup stopped without transcript.cleaned.json.
+    var onFailed: ((String) -> Void)?
     /// Where a meeting's transcript files are (a check can point elsewhere).
     var outputDirectory: (URL) -> URL = { $0 }
 
@@ -85,16 +87,18 @@ final class MeetingCleaner {
     }
 
     /// Clean the meeting in `directory` (its transcript was just written, the Notes button,
-    /// or a resume), from its progress file when there is one.
-    func enqueue(directory: URL) {
+    /// or a resume), from its progress file when there is one. False when it will not be
+    /// cleaned (cleanup unavailable for its language, no turns, or already cleaned): what comes
+    /// after cleanup goes on without it.
+    @discardableResult
+    func enqueue(directory: URL) -> Bool {
         let id = directory.lastPathComponent
-        guard currentID != id, !waiting.contains(where: { $0.lastPathComponent == id }),
-            available(language: Self.language(of: directory))
-        else { return }
+        if currentID == id || waiting.contains(where: { $0.lastPathComponent == id }) { return true }
+        guard available(language: Self.language(of: directory)) else { return false }
         parked.removeAll { $0.lastPathComponent == id }
         let output = outputDirectory(directory)
-        guard let transcript = MeetingTranscript.load(from: output), !transcript.turns.isEmpty else { return }
-        if let cleaned = CleanedTranscript.load(from: output), cleaned.matches(transcript) { return }
+        guard let transcript = MeetingTranscript.load(from: output), !transcript.turns.isEmpty else { return false }
+        if let cleaned = CleanedTranscript.load(from: output), cleaned.matches(transcript) { return false }
         // a quit from here on resumes at the next launch
         var progress = MeetingCleanupProgress.load(from: output) ?? MeetingCleanupProgress()
         progress.error = nil
@@ -102,6 +106,7 @@ final class MeetingCleaner {
         waiting.append(directory)
         jobs[id] = .queued
         startNext()
+        return true
     }
 
     /// Meetings whose cleanup a quit or crash interrupted (a progress file without an error).
@@ -201,6 +206,7 @@ final class MeetingCleaner {
         currentID = nil
         task = nil
         startNext()
+        if case .failed = job { onFailed?(id) }
     }
 
     private func fail(_ id: String, output: URL, progress: MeetingCleanupProgress, message: String) {

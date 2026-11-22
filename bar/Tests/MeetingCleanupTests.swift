@@ -1172,6 +1172,12 @@ final class MeetingPipelineTests: XCTestCase {
                 makeRuntime: { (runtime, "adaptersha") }))
     }
 
+    /// Action items with no language model installed: English meetings skip them.
+    @MainActor
+    private func noActions(_ runtime: FakeRuntime) -> MeetingActions {
+        MeetingActions(runtime: runtime, gemmaReady: { false })
+    }
+
     @MainActor
     func testAStoppedRecordingIsTranscribedThenCleanedWithNoClick() async throws {
         let store = NativeAppStore(supportDirectory: support)
@@ -1183,7 +1189,8 @@ final class MeetingPipelineTests: XCTestCase {
         transcriber.onJobsChanged = { store.meetingTranscription = $0 }
         cleaner.onJobsChanged = { store.meetingCleanup = $0 }
         MeetingPipeline.connect(
-            transcriber: transcriber, cleaner: cleaner, meetings: meetings, changed: { store.loadMeetings() })
+            transcriber: transcriber, cleaner: cleaner, actions: noActions(runtime), link: GemmaModelLink(),
+            meetings: meetings, changed: { store.loadMeetings() })
         store.onTranscribeMeeting = { transcriber.enqueue(directory: $0) }
         transcriber.setEngineReady(true)
         cleaner.setEngineReady(true)
@@ -1250,8 +1257,11 @@ final class MeetingPipelineTests: XCTestCase {
         let runtime = FakeRuntime()
         let cleaner = cleaner(runtime)
         var changes = 0
-        MeetingPipeline.connect(transcriber: transcriber, cleaner: cleaner, meetings: meetings, changed: { changes += 1 })
-        MeetingPipeline.resume(transcriber: transcriber, cleaner: cleaner, meetings: meetings)
+        let actions = noActions(runtime)
+        MeetingPipeline.connect(
+            transcriber: transcriber, cleaner: cleaner, actions: actions, link: GemmaModelLink(), meetings: meetings,
+            changed: { changes += 1 })
+        MeetingPipeline.resume(transcriber: transcriber, cleaner: cleaner, actions: actions, meetings: meetings)
         XCTAssertTrue(sent.isEmpty, "never transcribed twice")
         XCTAssertFalse(
             FileManager.default.fileExists(
@@ -1276,8 +1286,11 @@ final class MeetingPipelineTests: XCTestCase {
         transcriber.send = { sent.append($0) }
         let runtime = FakeRuntime()
         let cleaner = cleaner(runtime)
-        MeetingPipeline.connect(transcriber: transcriber, cleaner: cleaner, meetings: meetings, changed: {})
-        MeetingPipeline.resume(transcriber: transcriber, cleaner: cleaner, meetings: meetings)
+        let actions = noActions(runtime)
+        MeetingPipeline.connect(
+            transcriber: transcriber, cleaner: cleaner, actions: actions, link: GemmaModelLink(), meetings: meetings,
+            changed: {})
+        MeetingPipeline.resume(transcriber: transcriber, cleaner: cleaner, actions: actions, meetings: meetings)
         transcriber.setEngineReady(true)
         cleaner.setEngineReady(true)
         cleaner.setDictationQuiet(true)
