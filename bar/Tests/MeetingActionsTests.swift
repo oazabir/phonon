@@ -137,16 +137,80 @@ final class MeetingActionsTests: XCTestCase {
         XCTAssertEqual(inQuote.first?.due, "Tomorrow")
     }
 
-    func test_an_owner_name_nobody_said_becomes_a_drop() {
-        let texts = [0: "Priya said she will send the budget by Friday.", 1: "Okay, I'll send the deck."]
+    func test_an_owner_name_nobody_said_becomes_unassigned() {
+        let texts = [
+            0: "Priya said she will send the budget by Friday.", 1: "Okay, I'll send the deck.",
+            2: "We also need the same planning doc reviewed.",
+        ]
         let said = item(owner: "Priya", task: "Send the budget", turn: 0, quote: "she will send the budget")
-        let guessed = item(owner: "Rahul", task: "Send the budget", turn: 0, quote: "she will send the budget")
         let speaker = item(owner: "You", task: "Send the deck", turn: 1, quote: "I'll send the deck")
-        let call = item(owner: "Call", task: "x", turn: 1, quote: "Okay")
-        let nobody = item(owner: "unassigned", task: "y", turn: 1, quote: "send the deck")
+        let call = item(owner: "Call", task: "Send the deck", turn: 1, quote: "Okay, I'll send the deck")
+        let nobody = item(owner: "unassigned", task: "Review the planning doc", turn: 2, quote: "the same planning doc reviewed")
+        XCTAssertEqual(ActionChecker.verify([said, speaker, call, nobody], turnTexts: texts), [said, speaker, call, nobody])
+
+        // a name nobody said keeps the task, with no owner
+        let guessed = item(owner: "Rahul", task: "Send the budget", turn: 0, quote: "she will send the budget")
+        XCTAssertEqual(ActionChecker.verify([guessed], turnTexts: texts).map(\.owner), ["unassigned"])
+        // inside another word is not the name: Al in "also", Ann in "planning", Sam in "same", Ed in "need"
+        for name in ["Al", "Ann", "Sam", "Ed"] {
+            let checked = ActionChecker.verify(
+                [item(owner: name, task: "Review the planning doc", turn: 2, quote: "the same planning doc reviewed")],
+                turnTexts: texts)
+            XCTAssertEqual(checked.map(\.owner), ["unassigned"], name)
+        }
+        // pronouns and generic words are nobody's name; `You` only exactly
+        for generic in ["Me", "I", "We", "us", "you", "YOU", "someone", "Everyone", "team"] {
+            let checked = ActionChecker.verify(
+                [item(owner: generic, task: "Review the planning doc", turn: 2, quote: "We also need the same")],
+                turnTexts: texts)
+            XCTAssertEqual(checked.map(\.owner), ["unassigned"], generic)
+        }
+        // a name in Han in a Chinese turn
+        let zh = [0: "好的，小王明天把报告发给你。"]
         XCTAssertEqual(
-            ActionChecker.verify([said, guessed, speaker, call, nobody], turnTexts: texts),
-            [said, speaker, call, nobody])
+            ActionChecker.verify([item(owner: "小王", task: "发报告", turn: 0, quote: "小王明天把报告发给你")], turnTexts: zh)
+                .map(\.owner), ["小王"])
+        // a quote failure still drops the item, whoever the owner
+        XCTAssertEqual(
+            ActionChecker.verify(
+                [item(owner: "Priya", task: "Send the budget", turn: 1, quote: "she will send the budget")],
+                turnTexts: texts), [])
+    }
+
+    func test_a_tiny_quote_or_a_task_not_in_its_turn_is_dropped() {
+        let texts = [
+            0: "Thanks for joining, this is the plan. Okay, I think we're done.",
+            1: "好的，我明天把报告发给你。",
+            2: "Let's bathe decking boards later.",
+        ]
+        // a one-word and a two-word quote say nothing: an invented task with them is dropped
+        for quote in ["I", "Okay", "the plan", "we're done"] {
+            XCTAssertEqual(
+                ActionChecker.verify([item(task: "Book the venue", turn: 0, quote: quote)], turnTexts: texts), [], quote)
+        }
+        // one and three Chinese characters are too short
+        for quote in ["我", "好的我"] {
+            XCTAssertEqual(ActionChecker.verify([item(task: "发报告", turn: 1, quote: quote)], turnTexts: texts), [], quote)
+        }
+        // long enough and really there: kept
+        XCTAssertEqual(
+            ActionChecker.verify([item(task: "Make the plan", turn: 0, quote: "this is the plan")], turnTexts: texts).count, 1)
+        XCTAssertEqual(
+            ActionChecker.verify([item(task: "发报告", turn: 1, quote: "把报告发给你")], turnTexts: texts).count, 1)
+        // word boundaries: "the deck" is not in "bathe decking"
+        XCTAssertEqual(
+            ActionChecker.verify([item(task: "Board the deck", turn: 2, quote: "bathe deck")], turnTexts: texts), [])
+        XCTAssertEqual(
+            ActionChecker.verify([item(task: "Boards", turn: 2, quote: "Let's bathe the deck")], turnTexts: texts), [])
+        // a real quote with a task whose words are nowhere in it or its turn: dropped
+        XCTAssertEqual(
+            ActionChecker.verify([item(task: "Book the venue", turn: 0, quote: "this is the plan")], turnTexts: texts), [])
+        XCTAssertEqual(
+            ActionChecker.verify([item(task: "订机票", turn: 1, quote: "把报告发给你")], turnTexts: texts), [])
+        // one Han name in an English meeting does not make English matching space-free
+        let mixed = [0: "Bathe decking now, 王 said."]
+        XCTAssertEqual(
+            ActionChecker.verify([item(task: "Clean the deck", turn: 0, quote: "bathe deck ing now")], turnTexts: mixed), [])
     }
 
     func test_duplicates_merge() {
@@ -474,6 +538,82 @@ final class MeetingActionsTests: XCTestCase {
                 [item(task: "Send the deck", turn: 0, quote: "I'll send the deck tomorrow")],
                 turnTexts: [0: transcript.turns[0].text]
             ).count == 1, "the raw turn would not contain it")
+    }
+
+    // MARK: - Stale actions
+
+    @MainActor
+    func test_a_retranscription_during_the_job_discards_the_stale_result_and_runs_again() async throws {
+        let engine = FakeEngine()
+        var held: [String: Any]?
+        engine.actions = { command in
+            if held == nil {
+                held = command
+                return nil
+            }
+            return FakeEngine.text(command, "[]")
+        }
+        let (folder, _) = try meeting("m1", language: "bn", texts: ["আমি কালকে রিপোর্টটা পাঠিয়ে দেব।"])
+        let actions = actions(engine)
+        var finished = 0
+        actions.onFinished = { _ in finished += 1 }
+        actions.enqueue(directory: folder)
+        await waitUntil("asked") { held != nil }
+        // the re-transcription swaps in a new transcript and removes what was made from the old
+        let new = MeetingTranscript(
+            model: "m", createdAt: "",
+            turns: [.init(startSeconds: 0, endSeconds: 5, speaker: .call, text: "তুমি পরশু বাজেটটা পাঠিয়ে দিও।")])
+        try new.save(to: folder)
+        for name in MeetingTranscriber.derivedFiles { try? FileManager.default.removeItem(at: folder.appendingPathComponent(name)) }
+        engine.runtime.handle(FakeEngine.text(held!, "[]"))
+        await waitUntil("ran again") { finished == 1 }
+        XCTAssertEqual(engine.actionRequests.count, 2, "asked again")
+        XCTAssertTrue((engine.actionRequests[1]["user"] as? String)?.contains("বাজেটটা") == true, "on the new transcript")
+        XCTAssertEqual(MeetingActionsFile.load(from: folder)?.source, MeetingActions.source(output: folder))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: folder.appendingPathComponent("actions.partial.json").path))
+    }
+
+    @MainActor
+    func test_a_stale_actions_file_is_replaced_and_a_current_one_is_not_run_again() async throws {
+        let engine = FakeEngine()
+        let (folder, _) = try meeting("m1", language: "bn", texts: ["আমি কালকে রিপোর্টটা পাঠিয়ে দেব।"])
+        let actions = actions(engine)
+        var finished = 0
+        actions.onFinished = { _ in finished += 1 }
+        actions.enqueue(directory: folder)
+        await waitUntil("first") { finished == 1 }
+        XCTAssertNotNil(MeetingActionsFile.load(from: folder)?.source)
+
+        // up to date: not run again
+        actions.enqueue(directory: folder)
+        await settle()
+        XCTAssertEqual(engine.actionRequests.count, 1)
+
+        // a new transcript (re-transcribed) with the old actions.json still there: replaced
+        try MeetingTranscript(
+            model: "m", createdAt: "",
+            turns: [.init(startSeconds: 0, endSeconds: 5, speaker: .me, text: "আমি পরশু বাজেটটা পাঠিয়ে দেব।")]
+        ).save(to: folder)
+        actions.enqueue(directory: folder)
+        await waitUntil("replaced") { finished == 2 }
+        XCTAssertEqual(engine.actionRequests.count, 2)
+        XCTAssertEqual(MeetingActionsFile.load(from: folder)?.source, MeetingActions.source(output: folder))
+
+        // a file from before `source`: current while the transcript is not newer, stale after
+        var old = try XCTUnwrap(MeetingActionsFile.load(from: folder))
+        old.source = nil
+        try old.save(to: folder)
+        let files = FileManager.default
+        let transcriptPath = folder.appendingPathComponent(MeetingTranscript.fileName).path
+        let actionsPath = folder.appendingPathComponent(MeetingActionsFile.fileName).path
+        try files.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -60)], ofItemAtPath: transcriptPath)
+        actions.enqueue(directory: folder)
+        await settle()
+        XCTAssertEqual(engine.actionRequests.count, 2, "an older file of this transcript stays")
+        try files.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -120)], ofItemAtPath: actionsPath)
+        actions.enqueue(directory: folder)
+        await waitUntil("old file replaced") { finished == 3 }
+        XCTAssertEqual(engine.actionRequests.count, 3)
     }
 
     // MARK: - After cleanup

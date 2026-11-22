@@ -45,12 +45,15 @@ struct MeetingActionsFile: Codable, Equatable {
     var language: String
     var createdAt: String
     var items: [ActionItem]
+    /// What the model was shown (MeetingActions.source): a new transcript or cleanup makes the
+    /// file stale. Absent in files from before it (their age is compared instead).
+    var source: CleanupSource? = nil
 
     enum CodingKeys: String, CodingKey {
         case schemaVersion = "schema_version"
         case model, language
         case createdAt = "created_at"
-        case items
+        case items, source
     }
 
     static func load(from directory: URL) -> MeetingActionsFile? {
@@ -133,15 +136,76 @@ enum ActionText {
 }
 
 enum ActionChecker {
-    /// The owners that are not names.
+    /// The owners that are not names (exactly these values).
     static let speakers = ["You", "Call", "unassigned"]
+    /// Owner values that are not anyone's name: such an owner becomes `unassigned`.
+    static let genericOwners: Set<String> = [
+        "me", "i", "we", "us", "you", "someone", "somebody", "everyone", "everybody", "team", "the team", "they",
+        "them", "he", "she", "all", "both", "nobody", "none", "null", "n/a", "unknown", "speaker", "other",
+    ]
+    /// A quote shorter than this says nothing about a task: at least 3 words in a spaced script,
+    /// 4 characters in Chinese, Japanese or Thai.
+    static let minQuoteWords = 3
+    static let minQuoteCharacters = 4
+    /// English function words that do not make a task's words appear in a turn.
+    static let stopwords: Set<String> = [
+        "the", "and", "for", "with", "that", "this", "from", "into", "onto", "about", "will", "would", "should",
+        "could", "can", "are", "was", "were", "has", "have", "had", "his", "her", "its", "our", "their", "your",
+        "you", "they", "them", "him", "she", "not", "but", "all", "any", "some", "then", "than", "also", "just",
+        "get", "got", "let", "lets", "out", "off", "over", "more", "make", "sure", "who", "what", "when", "how",
+        "why", "where", "which", "there", "here", "each", "next", "again", "back", "via", "per", "one",
+    ]
+
+    /// Whether most of the letters in `text` are Han, kana or Thai: it is then matched with the
+    /// spaces taken out, by characters.
+    static func spaceless(_ text: String) -> Bool {
+        let letters = text.filter(\.isLetter)
+        guard !letters.isEmpty else { return false }
+        return letters.filter { ActionText.isSpaceless(String($0)) }.count * 2 > letters.count
+    }
+
+    /// `needle` in `haystack` (both normalised): on word boundaries, or anywhere with the
+    /// spaces taken out for a spaceless item.
+    static func contains(_ haystack: String, _ needle: String, spaceless: Bool) -> Bool {
+        guard !needle.isEmpty else { return false }
+        if spaceless {
+            return haystack.replacingOccurrences(of: " ", with: "").contains(needle.replacingOccurrences(of: " ", with: ""))
+        }
+        return (" " + haystack + " ").contains(" " + needle + " ")
+    }
+
+    /// The quote is long enough to stand for a task.
+    static func longEnough(_ quote: String, spaceless: Bool) -> Bool {
+        spaceless
+            ? quote.replacingOccurrences(of: " ", with: "").count >= minQuoteCharacters
+            : quote.split(separator: " ").count >= minQuoteWords
+    }
+
+    /// Some content word of the task (not a stopword, 3 or more letters) is in the quote or its
+    /// turn (inflected forms count: "report" in "reports"); in a spaceless script some two
+    /// characters of the task are.
+    static func taskIsSupported(_ task: String, quote: String, turn: String, spaceless: Bool) -> Bool {
+        let places = [quote, turn].map { $0.replacingOccurrences(of: " ", with: "") }
+        if spaceless {
+            let chars = Array(task.replacingOccurrences(of: " ", with: ""))
+            guard chars.count >= 2 else { return false }
+            return (0..<(chars.count - 1)).contains { at in
+                let bigram = String(chars[at...(at + 1)])
+                return places.contains { $0.contains(bigram) }
+            }
+        }
+        let words = task.split(separator: " ").map(String.init)
+            .filter { $0.unicodeScalars.count >= 3 && !stopwords.contains($0) }
+        return words.contains { word in [quote, turn].contains { $0.contains(word) } }
+    }
 
     /// `turnTexts`: raw turn index -> the text the model was shown for it. Keeps the items whose
-    /// quote is in the turn they name, with a due that is in the quote (else nil) and an owner
-    /// that is `You`, `Call`, `unassigned` or a name said in some turn; same owner and task once.
+    /// quote (3 words or more, 4 characters in Chinese, Japanese or Thai) is in the turn they
+    /// name, on word boundaries, and whose task has a word in that quote or turn. A due not in
+    /// the quote becomes nil; an owner that is not `You`, `Call`, `unassigned` or a name said in
+    /// some turn becomes `unassigned`. Same owner and task once.
     static func verify(_ items: [ActionItem], turnTexts: [Int: String]) -> [ActionItem] {
-        let spaceless = turnTexts.values.contains(where: ActionText.isSpaceless)
-        func norm(_ text: String) -> String { ActionText.normalise(text, dropSpaces: spaceless) }
+        func norm(_ text: String) -> String { ActionText.normalise(text) }
         let turns = turnTexts.mapValues(norm)
         var kept: [ActionItem] = []
         var seen: [String: Int] = [:]
@@ -149,24 +213,19 @@ enum ActionChecker {
             item.task = item.task.trimmingCharacters(in: .whitespacesAndNewlines)
             item.quote = item.quote.trimmingCharacters(in: .whitespacesAndNewlines)
             let quote = norm(item.quote)
-            guard !quote.isEmpty, !norm(item.task).isEmpty, let turn = turns[item.turn], turn.contains(quote)
+            let task = norm(item.task)
+            guard let turn = turns[item.turn] else { continue }
+            let spaceless = spaceless(item.quote)
+            guard longEnough(quote, spaceless: spaceless), contains(turn, quote, spaceless: spaceless),
+                taskIsSupported(task, quote: quote, turn: turn, spaceless: spaceless || self.spaceless(item.task))
             else { continue }
-            if let due = item.due.map(norm), !due.isEmpty, quote.contains(due) {
+            if let due = item.due.map(norm), contains(quote, due, spaceless: spaceless || self.spaceless(item.due!)) {
                 item.due = item.due?.trimmingCharacters(in: .whitespacesAndNewlines)
             } else {
                 item.due = nil
             }
-            let owner = item.owner.trimmingCharacters(in: .whitespacesAndNewlines)
-            if let speaker = speakers.first(where: { $0.caseInsensitiveCompare(owner) == .orderedSame }) {
-                item.owner = speaker
-            } else if owner.isEmpty {
-                item.owner = "unassigned"
-            } else {
-                let name = norm(owner)
-                guard !name.isEmpty, turns.values.contains(where: { $0.contains(name) }) else { continue }
-                item.owner = owner
-            }
-            let key = norm(item.owner) + "\u{0}" + norm(item.task)
+            item.owner = owner(item.owner, turns: turns)
+            let key = norm(item.owner) + "\u{0}" + task
             if let at = seen[key] {
                 if kept[at].due == nil, let due = item.due { kept[at].due = due }
                 continue
@@ -175,6 +234,22 @@ enum ActionChecker {
             kept.append(item)
         }
         return kept
+    }
+
+    /// `You`, `Call`, `unassigned` exactly; a name said in some turn (a whole word, or within
+    /// one run of text in a spaceless script, two characters at least); else `unassigned`.
+    static func owner(_ raw: String, turns: [Int: String]) -> String {
+        let owner = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if speakers.contains(owner) { return owner }
+        let name = ActionText.normalise(owner)
+        guard !name.isEmpty, !genericOwners.contains(name) else { return "unassigned" }
+        let said: Bool
+        if spaceless(owner) {
+            said = name.count >= 2 && !name.contains(" ") && turns.values.contains { $0.contains(name) }
+        } else {
+            said = turns.values.contains { contains($0, name, spaceless: false) }
+        }
+        return said ? owner : "unassigned"
     }
 }
 
@@ -464,7 +539,7 @@ final class MeetingActions {
         guard currentID != id, !waiting.contains(where: { $0.lastPathComponent == id }) else { return }
         let output = outputDirectory(directory)
         guard let transcript = MeetingTranscript.load(from: output), !transcript.turns.isEmpty,
-            MeetingActionsFile.load(from: output) == nil
+            !Self.isCurrent(output: output, transcript: transcript)
         else { return }
         let existing = MeetingActionsProgress.load(from: output)
         let language = MeetingCleaner.language(of: directory)
@@ -564,6 +639,38 @@ final class MeetingActions {
         onFailed?(id)
     }
 
+    /// The identity of what the model is shown for the meeting in `output` (its transcript, and
+    /// its cleaned text when that is of this transcript).
+    static func source(transcript: MeetingTranscript, cleaned: CleanedTranscript?) -> CleanupSource {
+        CleanupSource(
+            MeetingTranscript(
+                model: "", createdAt: "",
+                turns: shownTurns(transcript, cleaned: cleaned).map {
+                    .init(startSeconds: Double($0.index), endSeconds: 0, speaker: $0.speaker, text: "\($0.index)\t\($0.text)")
+                }))
+    }
+
+    static func source(output: URL) -> CleanupSource? {
+        guard let transcript = MeetingTranscript.load(from: output) else { return nil }
+        return source(transcript: transcript, cleaned: CleanedTranscript.load(from: output))
+    }
+
+    /// actions.json is there and made from what the meeting has now. A file from before
+    /// `source` counts when the transcript is not newer than it.
+    static func isCurrent(output: URL, transcript: MeetingTranscript) -> Bool {
+        guard let file = MeetingActionsFile.load(from: output) else { return false }
+        if let made = file.source {
+            return made == source(transcript: transcript, cleaned: CleanedTranscript.load(from: output))
+        }
+        func modified(_ name: String) -> Date? {
+            (try? FileManager.default.attributesOfItem(atPath: output.appendingPathComponent(name).path))?[
+                .modificationDate] as? Date
+        }
+        guard let actions = modified(MeetingActionsFile.fileName), let words = modified(MeetingTranscript.fileName)
+        else { return false }
+        return words <= actions
+    }
+
     /// What the model is shown per raw turn: the cleaned text when the cleaned transcript is of
     /// this transcript (a dropped turn is not shown), else the raw text.
     static func shownTurns(_ transcript: MeetingTranscript, cleaned: CleanedTranscript?) -> [ActionWindowTurn] {
@@ -622,10 +729,7 @@ final class MeetingActions {
         }
         let shown = Self.shownTurns(transcript, cleaned: CleanedTranscript.load(from: output))
         let turnTexts = Dictionary(shown.map { ($0.index, $0.text) }, uniquingKeysWith: { first, _ in first })
-        let source = CleanupSource(
-            MeetingTranscript(
-                model: "", createdAt: "",
-                turns: shown.map { .init(startSeconds: Double($0.index), endSeconds: 0, speaker: $0.speaker, text: $0.text) }))
+        let source = Self.source(transcript: transcript, cleaned: CleanedTranscript.load(from: output))
         var progress = MeetingActionsProgress.load(from: output) ?? MeetingActionsProgress()
         if progress.source != source { progress = MeetingActionsProgress(source: source) }
         progress.error = nil
@@ -668,10 +772,19 @@ final class MeetingActions {
             }
         }
 
+        // A new transcript (a re-transcription) or cleanup came while the model worked: this
+        // result is of the old text. Dropped, and the meeting goes again on what it has now.
+        if Self.source(output: output) != source {
+            NSLog("phonon meeting actions: \(id) transcript changed during the job; again")
+            try? FileManager.default.removeItem(at: output.appendingPathComponent(MeetingActionsProgress.fileName))
+            done(id, job: nil)
+            enqueue(directory: directory)
+            return
+        }
         let all = progress.results.sorted { $0.window < $1.window }.flatMap(\.items)
         let file = MeetingActionsFile(
             model: runtime.label, language: language, createdAt: ISO8601DateFormatter().string(from: Date()),
-            items: ActionChecker.verify(all, turnTexts: turnTexts))
+            items: ActionChecker.verify(all, turnTexts: turnTexts), source: source)
         do {
             try file.save(to: output)
             try? FileManager.default.removeItem(at: output.appendingPathComponent(MeetingActionsProgress.fileName))
