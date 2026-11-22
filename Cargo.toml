@@ -4,6 +4,7 @@ members = [
     "crates/phonon-audio",
     "crates/phonon-cli",
     "crates/phonon-core",
+    "crates/phonon-fetch",
     "crates/phonon-gemma",
     "crates/phonon-hotkey",
     "crates/phonon-llm",

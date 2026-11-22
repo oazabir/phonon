@@ -5,45 +5,7 @@
 //! SHA-256 of the file. A changed upstream file fails verification instead of
 //! silently running something else.
 
-/// One file to fetch and check.
-#[derive(Debug, Clone, Copy)]
-pub struct Asset {
-    /// Where the file lands under the component directory.
-    pub name: &'static str,
-    pub url: &'static str,
-    pub sha256: &'static str,
-    pub bytes: u64,
-}
-
-/// How to unpack a downloaded archive.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Unpack {
-    /// Keep the file as it is.
-    None,
-    /// Expand the archive, then keep only the directory that holds the binaries.
-    /// `strip_to` is the path inside the archive that becomes the component root.
-    Archive { strip_to: &'static str },
-}
-
-/// A named group of files that lands in one directory.
-#[derive(Debug, Clone, Copy)]
-pub struct Component {
-    /// Directory name under the Phonon data root.
-    pub dir: &'static str,
-    /// Shown to the user while it downloads.
-    pub label: &'static str,
-    pub assets: &'static [Asset],
-    pub unpack: Unpack,
-    /// The file that must exist for the component to count as installed.
-    pub sentinel: &'static str,
-}
-
-impl Component {
-    /// Total bytes to download for this component.
-    pub fn download_bytes(&self) -> u64 {
-        self.assets.iter().map(|asset| asset.bytes).sum()
-    }
-}
+pub use phonon_fetch::{human_bytes, Asset, Component, Unpack};
 
 pub const SHERPA_VERSION: &str = "1.13.6";
 /// Same llama.cpp as the iPhone and Android builds; b10726 did not know the refiner's `lfm3` architecture.
@@ -201,22 +163,6 @@ pub const SUPERSEDED: &[&str] = &["models/parakeet-tdt-0.6b-v2-int8"];
 /// Total first-run download in bytes.
 pub fn total_bytes() -> u64 {
     ALL.iter().map(|c| c.download_bytes()).sum()
-}
-
-/// A human-sized description of a byte count.
-pub fn human_bytes(bytes: u64) -> String {
-    const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
-    let mut value = bytes as f64;
-    let mut unit = 0;
-    while value >= 1024.0 && unit < UNITS.len() - 1 {
-        value /= 1024.0;
-        unit += 1;
-    }
-    if unit == 0 {
-        format!("{bytes} B")
-    } else {
-        format!("{value:.1} {}", UNITS[unit])
-    }
 }
 
 #[cfg(test)]

@@ -2789,6 +2789,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "phonon-fetch"
+version = "1.0.0"
+dependencies = [
+ "anyhow",
+ "bzip2",
+ "flate2",
+ "lzma-rs",
+ "sha2",
+ "tar",
+ "ureq",
+ "zip",
+]
+
+[[package]]
 name = "phonon-gemma"
 version = "1.0.0"
 dependencies = [
@@ -2855,6 +2869,7 @@ dependencies = [
  "lzma-rs",
  "native-tls",
  "phonon-core",
+ "phonon-fetch",
  "phonon-hotkey",
  "phonon-llm",
  "serde",

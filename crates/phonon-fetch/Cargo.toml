@@ -1,0 +1,19 @@
+[package]
+name = "phonon-fetch"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Pinned downloads: fetch, verify (SHA-256), unpack and atomically install a component."
+
+[dependencies]
+anyhow.workspace = true
+# The 0.6 default is libbz2-rs-sys (pure Rust); do not enable bzip2-sys.
+bzip2 = "0.6"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+# .tar.xz backend bundles: pure Rust, about 15% smaller downloads than bzip2.
+lzma-rs = "0.3"
+sha2 = "0.10"
+tar = "0.4"
+# No TLS here: the caller passes in an agent that carries its own TLS configuration.
+ureq = { version = "2", default-features = false, features = ["json"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }
