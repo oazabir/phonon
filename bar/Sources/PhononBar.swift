@@ -2427,8 +2427,13 @@ final class AppController: NSObject, NSApplicationDelegate {
     /// only by the download sheet's button (`appStore.onDownloadGemma`).
     private let gemmaLink = GemmaModelLink()
     private var gemmaSync: AnyCancellable?
+    /// Meeting cleanup in other languages: completions on the engine's Gemma server.
+    private lazy var engineLlm = EngineLlmRuntime(
+        send: { [weak self] command in self?.engine.send(command) },
+        isReady: { [weak self] in self?.gemmaLink.state == .ready })
     private lazy var meetingCleaner = MeetingCleaner.live(
-        support: PhononDataPaths.supportDirectory())
+        support: PhononDataPaths.supportDirectory(), gemma: engineLlm,
+        gemmaReady: { [weak self] in self?.gemmaLink.state == .ready })
     private lazy var newMicrophones = NewMicrophoneController(store: appStore)
     private var meetingMenuItem: NSMenuItem?
     private let capsuleHover = CapsuleHoverWatch()
@@ -2522,6 +2527,8 @@ final class AppController: NSObject, NSApplicationDelegate {
         meetingTranscriber.gemmaReady = { [weak self] in self?.gemmaLink.state == .ready }
         gemmaLink.onStateChange = { [weak self] state in
             if state == .ready { self?.meetingTranscriber.gemmaStateChanged() }
+            // a Gemma cleanup waits while the model is not ready and goes on once it is
+            self?.meetingCleaner.gemmaStateChanged()
         }
         gemmaSync = gemmaLink.$state.combineLatest(gemmaLink.$message).sink { [weak self] state, message in
             self?.appStore.gemmaState = state
@@ -2992,6 +2999,9 @@ final class AppController: NSObject, NSApplicationDelegate {
         meetingTranscriber.setEngineReady(false)
         meetingCleaner.setEngineReady(false)
         gemmaLink.engineStopped()
+        // completions in flight will not be answered; the cleaner asks again once it is back
+        engineLlm.engineStopped()
+        meetingCleaner.gemmaStateChanged()
         appStore.engineReady = false
         appStore.engineMessage = "Engine restarting"
         streamActive = false
@@ -3226,6 +3236,8 @@ final class AppController: NSObject, NSApplicationDelegate {
             meetingTranscriber.handle(ev)
         case "gemma":
             gemmaLink.handle(ev)
+        case "llm_complete":
+            engineLlm.handle(ev)
         case "dictation":
             // the engine's meeting holds: meeting cleanup pauses while a dictation runs
             meetingCleaner.setDictationQuiet(ev["quiet"] as? Bool ?? false)

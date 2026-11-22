@@ -7,6 +7,12 @@ import Foundation
 /// meeting holds) or the engine is not up, and no chunk starts until it is quiet again. The
 /// runtime process lives only while a meeting is being cleaned. Logs carry meeting ids, counts
 /// and timings only, never what was said.
+///
+/// By the meeting's language (metadata.json): English meetings keep the adapter runtime, its
+/// prompt, checks and memory gate exactly as before; any other language is cleaned by Gemma
+/// in the engine (EngineLlmRuntime, the Gemma prompt and GemmaCleanupValidator). The engine
+/// owns Gemma's memory gate and dictation holds, so neither the adapter's memory gate nor the
+/// dictation pause applies to it; a Gemma meeting waits (queued) while the model is not ready.
 @MainActor
 final class MeetingCleaner {
     struct Environment {
@@ -17,6 +23,11 @@ final class MeetingCleaner {
         /// Downloads what is missing (runtime, adapter), finds the base model, and returns a
         /// runtime that is not started yet, plus the adapter's sha256 for the cleaned file.
         var makeRuntime: () async throws -> (runtime: MeetingCleanupRuntime, adapterSHA256: String)
+        /// The engine's Gemma runtime for meetings in other languages (one instance for the
+        /// app); nil: they are not cleaned.
+        var gemmaRuntime: (() -> MeetingCleanupRuntime)? = nil
+        /// The Gemma model is installed (`GemmaModelLink.state == .ready`).
+        var gemmaReady: () -> Bool = { false }
     }
 
     var onJobsChanged: (([String: MeetingCleanupJob]) -> Void)?
@@ -30,7 +41,11 @@ final class MeetingCleaner {
     }
     private let environment: Environment
     private var waiting: [URL] = []
+    /// Gemma meetings waiting for the model; `gemmaStateChanged()` lines them up again.
+    private var parked: [URL] = []
     private var currentID: String?
+    /// The running meeting's language code.
+    private var currentLanguage = MeetingLanguages.defaultCode
     private var task: Task<Void, Never>?
     private var runtime: MeetingCleanupRuntime?
     private var dictationQuiet = false
@@ -41,15 +56,40 @@ final class MeetingCleaner {
         self.environment = environment
     }
 
-    var isIdle: Bool { currentID == nil && waiting.isEmpty }
+    var isIdle: Bool { currentID == nil && waiting.isEmpty && parked.isEmpty }
     var isAvailable: Bool { environment.available() }
-    private var runnable: Bool { dictationQuiet && engineReady }
+    private var currentUsesGemma: Bool { currentLanguage != MeetingLanguages.defaultCode }
+    /// A Gemma meeting needs only the engine and the model: the engine holds its requests during
+    /// a dictation itself.
+    private var runnable: Bool {
+        currentUsesGemma ? engineReady && environment.gemmaReady() : dictationQuiet && engineReady
+    }
+
+    /// Whether a meeting in `language` can be cleaned on this Mac.
+    private func available(language: String) -> Bool {
+        guard language != MeetingLanguages.defaultCode else { return isAvailable }
+        return environment.gemmaRuntime != nil
+            && environment.physicalMemory() >= MeetingLanguages.gemmaMinimumMemory
+    }
+
+    /// The meeting's language from its metadata.json; English when there is none (a meeting from
+    /// before languages, or a check without metadata).
+    nonisolated static func language(of directory: URL) -> String {
+        guard
+            let data = try? Data(contentsOf: directory.appendingPathComponent("metadata.json")),
+            let metadata = try? JSONDecoder().decode(MeetingMetadata.self, from: data)
+        else { return MeetingLanguages.defaultCode }
+        return metadata.effectiveLanguage
+    }
 
     /// Clean the meeting in `directory` (its transcript was just written, the Notes button,
     /// or a resume), from its progress file when there is one.
     func enqueue(directory: URL) {
         let id = directory.lastPathComponent
-        guard currentID != id, !waiting.contains(where: { $0.lastPathComponent == id }), isAvailable else { return }
+        guard currentID != id, !waiting.contains(where: { $0.lastPathComponent == id }),
+            available(language: Self.language(of: directory))
+        else { return }
+        parked.removeAll { $0.lastPathComponent == id }
         let output = outputDirectory(directory)
         guard let transcript = MeetingTranscript.load(from: output), !transcript.turns.isEmpty else { return }
         if let cleaned = CleanedTranscript.load(from: output), cleaned.matches(transcript) { return }
@@ -88,6 +128,17 @@ final class MeetingCleaner {
         applyGate()
     }
 
+    /// The Gemma model's state changed: parked meetings go back in line once it is ready, and a
+    /// running Gemma meeting's next chunk may go (or must wait).
+    func gemmaStateChanged() {
+        if !parked.isEmpty, environment.gemmaReady() {
+            waiting = parked + waiting
+            parked = []
+        }
+        applyGate()
+        startNext()
+    }
+
     /// The app is quitting: stop the runtime; the progress file resumes it at the next launch.
     func shutdown() {
         task?.cancel()
@@ -96,6 +147,7 @@ final class MeetingCleaner {
         runtime?.stop()
         runtime = nil
         waiting.removeAll()
+        parked.removeAll()
         currentID = nil
         releaseWaiters()
     }
@@ -122,11 +174,21 @@ final class MeetingCleaner {
     }
 
     private func startNext() {
-        guard currentID == nil, !waiting.isEmpty else { return }
-        let directory = waiting.removeFirst()
-        currentID = directory.lastPathComponent
-        task = Task { [weak self] in
-            await self?.run(directory)
+        guard currentID == nil else { return }
+        while !waiting.isEmpty {
+            let directory = waiting.removeFirst()
+            let language = Self.language(of: directory)
+            if language != MeetingLanguages.defaultCode && !environment.gemmaReady() {
+                // stays queued; English meetings behind it go on
+                parked.append(directory)
+                continue
+            }
+            currentID = directory.lastPathComponent
+            currentLanguage = language
+            task = Task { [weak self] in
+                await self?.run(directory)
+            }
+            return
         }
     }
 
@@ -154,6 +216,7 @@ final class MeetingCleaner {
         _ chunk: CleanupChunk, runtime: MeetingCleanupRuntime, id: String, output: URL,
         progress: MeetingCleanupProgress
     ) async -> CleanupOutcome? {
+        if currentUsesGemma { return await gemmaAnswer(chunk, runtime: runtime) }
         for attempt in 0..<2 {
             await gate()
             if Task.isCancelled { return nil }
@@ -178,6 +241,30 @@ final class MeetingCleaner {
         return .rejected("runtime error")
     }
 
+    /// A Gemma chunk's answer, checked. An engine error is asked once more, then the chunk is
+    /// "runtime error" (it keeps its raw lines). An engine that stops mid-request is no failure:
+    /// the chunk waits for it and the model, and is asked again. Nil when cancelled.
+    private func gemmaAnswer(_ chunk: CleanupChunk, runtime: MeetingCleanupRuntime) async -> CleanupOutcome? {
+        let language = currentLanguage
+        var failures = 0
+        while true {
+            await gate()
+            if Task.isCancelled { return nil }
+            do {
+                let text = try await runtime.complete(
+                    system: MeetingCleanupPrompt.gemmaSystem(language: language), user: chunk.prompt,
+                    maxTokens: chunk.gemmaMaxTokens)
+                return GemmaCleanupValidator.check(chunk, output: text, language: language)
+            } catch EngineLlmError.engineStopped {
+                if Task.isCancelled { return nil }
+            } catch {
+                if Task.isCancelled { return nil }
+                failures += 1
+                if failures >= 2 { return .rejected("runtime error") }
+            }
+        }
+    }
+
     private func run(_ directory: URL) async {
         let id = directory.lastPathComponent
         let output = outputDirectory(directory)
@@ -189,7 +276,8 @@ final class MeetingCleaner {
         var progress = MeetingCleanupProgress.load(from: output) ?? MeetingCleanupProgress()
         if progress.source != source { progress = MeetingCleanupProgress(source: source) }
         progress.error = nil
-        if let refusal = MeetingCleanupMemory.refusal(
+        // The adapter runtime's gate; Gemma's memory is the engine's to gate.
+        if !currentUsesGemma, let refusal = MeetingCleanupMemory.refusal(
             physical: environment.physicalMemory(), available: environment.availableMemory())
         {
             NSLog("phonon meeting cleanup: \(id) skipped (memory)")
@@ -206,7 +294,11 @@ final class MeetingCleaner {
 
         let made: (runtime: MeetingCleanupRuntime, adapterSHA256: String)
         do {
-            made = try await environment.makeRuntime()
+            if currentUsesGemma, let gemma = environment.gemmaRuntime {
+                made = (gemma(), "")
+            } else {
+                made = try await environment.makeRuntime()
+            }
             if Task.isCancelled { return }
             runtime = made.runtime
             await gate()
@@ -218,7 +310,7 @@ final class MeetingCleaner {
             return fail(id, output: output, progress: progress, message: error.localizedDescription)
         }
         NSLog(
-            "phonon meeting cleanup: \(id) started (\(chunks.count) chunks, \(progress.results.count) done) "
+            "phonon meeting cleanup: \(id) started on \(made.runtime.label) (\(chunks.count) chunks, \(progress.results.count) done) "
                 + String(format: "after %.1f s", Date().timeIntervalSince(started)))
 
         let finished = Set(progress.results.map(\.chunk))
@@ -253,7 +345,7 @@ final class MeetingCleaner {
 
         let cleaned = CleanedTranscript.assemble(
             transcript: transcript, chunks: chunks, results: progress.results, runtime: made.runtime.label,
-            adapterSHA256: made.adapterSHA256)
+            adapterSHA256: made.adapterSHA256, language: currentLanguage)
         do {
             try cleaned.save(to: output)
             try? FileManager.default.removeItem(at: output.appendingPathComponent(MeetingCleanupProgress.fileName))
@@ -273,7 +365,11 @@ final class MeetingCleaner {
 extension MeetingCleaner {
     /// The app's cleaner: assets under Application Support/Phonon, the base model from the
     /// installed refiner or the pinned snapshot, llama-server as the runtime.
-    static func live(support: URL) -> MeetingCleaner {
+    /// `gemma`: the engine's runtime for meetings in other languages, `gemmaReady` its model's
+    /// state.
+    static func live(
+        support: URL, gemma: MeetingCleanupRuntime? = nil, gemmaReady: @escaping () -> Bool = { false }
+    ) -> MeetingCleaner {
         let downloader = PinnedDownloader(root: support)
         let adapter = MeetingCleanupManifest.adapter
         return MeetingCleaner(
@@ -300,7 +396,9 @@ extension MeetingCleaner {
                         adapterSHA256: adapter.asset.sha256, threads: LlamaServerRuntime.threads(),
                         pidFile: support.appendingPathComponent("runtime/meeting-cleanup.pid"))
                     return (LlamaServerRuntime(setup: setup), adapter.asset.sha256)
-                }))
+                },
+                gemmaRuntime: gemma.map { runtime in { runtime } },
+                gemmaReady: gemmaReady))
     }
 }
 

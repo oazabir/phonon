@@ -32,6 +32,15 @@ struct CleanupChunk: Equatable {
 
     /// The training generator's output cap: room for the cleaned lines and the TL;DR.
     var maxTokens: Int { Int(2 * Double(wordCount) * 1.4) + 96 }
+
+    /// The Gemma cleanup's output cap. Words are no measure for Chinese, Japanese or Thai (a
+    /// whole line can be one "word"), so it is at least 1.5 tokens per character of the lines'
+    /// text, which the cleaned lines (shorter than the raw ones) never need, and never under
+    /// the adapter's cap. At most 4096.
+    var gemmaMaxTokens: Int {
+        let characters = lines.reduce(0) { $0 + $1.text.count }
+        return min(4096, max(maxTokens, Int(1.5 * Double(characters)) + 96))
+    }
 }
 
 /// The meetings_v2 prompt (spec_v2.MEET_SYSTEM): the meeting system prompt plus the mode line.
@@ -42,6 +51,32 @@ enum MeetingCleanupPrompt {
         + "wording; then write one TL;DR line.\n"
         + "Writing mode: meeting (a speaker-labelled meeting transcript: keep every speaker line, "
         + "then one TL;DR line)."
+
+    /// The Gemma cleanup prompt (spec section 8), `{Language}` filled by `gemmaSystem`. No
+    /// TL;DR line: the adapter's always failed the attribution bar and was dropped.
+    static let gemmaTemplate =
+        "You clean one chunk of a speaker-labelled meeting transcript for meeting notes.\n"
+        + "Rules:\n"
+        + "- Keep every speaker line, in the same order, with its label exactly as given (Speaker 1, Speaker 2, ...).\n"
+        + "- Remove fillers, stutters, repeated words and false starts.\n"
+        + "- Fix words that were obviously misheard.\n"
+        + "- Add punctuation.\n"
+        + "- Keep the meeting's language and script: write in {Language}, in the same script as the input.\n"
+        + "- NEVER translate, not even a single word.\n"
+        + "- NEVER add content: no summary, no notes, no headings, nothing that was not said.\n"
+        + "Answer only the cleaned lines, one line per speaker line, in the same \"Speaker N: words\" format, "
+        + "and nothing else."
+
+    /// The Gemma prompt for a meeting language code ("auto": the language of the transcript).
+    static func gemmaSystem(language code: String) -> String {
+        let name: String
+        if code == MeetingLanguages.auto {
+            name = "the language of the transcript"
+        } else {
+            name = MeetingLanguages.language(code)?.name ?? code
+        }
+        return gemmaTemplate.replacingOccurrences(of: "{Language}", with: name)
+    }
 }
 
 /// How turns become chunks: the training chunker (meetings_v1 chunks.py) on the app's turns.
@@ -252,6 +287,12 @@ enum MeetingCleanupValidator {
     /// Same label, and a non-empty answer line of fillers only never stands for a line that held
     /// content (that line was dropped, not cleaned).
     static func canStandFor(_ answer: (label: String, text: String), _ input: CleanupLine) -> Bool {
+        canStandFor(answer, input, fillerOnly: fillerOnly)
+    }
+
+    static func canStandFor(
+        _ answer: (label: String, text: String), _ input: CleanupLine, fillerOnly: (String) -> Bool
+    ) -> Bool {
         guard answer.label == input.label else { return false }
         return !(!answer.text.isEmpty && fillerOnly(answer.text) && !fillerOnly(input.text))
     }
@@ -264,6 +305,14 @@ enum MeetingCleanupValidator {
     /// rejected: 3 of 6 (s1) and 4 of 8 (s2) eval2 fallbacks. Ties take the match over the skip
     /// from the end, as tests/meeting_cleanup_check.py does.
     static func align(_ input: [CleanupLine], _ answer: [(label: String, text: String)]) -> [Int]? {
+        align(input, answer, fillerOnly: fillerOnly, overlap: overlap)
+    }
+
+    /// The alignment with another language's fillers and words (the Gemma checks).
+    static func align(
+        _ input: [CleanupLine], _ answer: [(label: String, text: String)], fillerOnly: (String) -> Bool,
+        overlap: (String, String) -> Int
+    ) -> [Int]? {
         let n = input.count
         let m = answer.count
         let filler = input.map { fillerOnly($0.text) }
@@ -273,7 +322,7 @@ enum MeetingCleanupValidator {
             for j in 1...n { best[0][j] = filler[j - 1] ? best[0][j - 1] : nil }
         }
         func score(_ i: Int, _ j: Int) -> Int? {
-            guard canStandFor(answer[i - 1], input[j - 1]), let before = best[i - 1][j - 1] else { return nil }
+            guard canStandFor(answer[i - 1], input[j - 1], fillerOnly: fillerOnly), let before = best[i - 1][j - 1] else { return nil }
             return before + overlap(answer[i - 1].text, input[j - 1].text)
         }
         if m > 0, n > 0 {
@@ -305,6 +354,12 @@ enum MeetingCleanupValidator {
 
     /// Why no alignment exists, named by the greedy walk the check used before.
     static func structuralReason(_ input: [CleanupLine], _ answer: [(label: String, text: String)]) -> String {
+        structuralReason(input, answer, fillerOnly: fillerOnly)
+    }
+
+    static func structuralReason(
+        _ input: [CleanupLine], _ answer: [(label: String, text: String)], fillerOnly: (String) -> Bool
+    ) -> String {
         var answered: Set<Int> = []
         var next = 0
         for (label, _) in answer {
@@ -440,6 +495,9 @@ struct CleanedTranscript: Codable, Equatable {
     var chunks: Int
     var rawChunks: Int
     var turns: [Turn]
+    /// The meeting's language code ("en", "bn", "auto", ...); absent in files from before
+    /// meeting languages (all English).
+    var language: String?
 
     struct Turn: Codable, Equatable {
         /// nil when every part of the turn held only fillers and was dropped.
@@ -464,7 +522,7 @@ struct CleanedTranscript: Codable, Equatable {
         case createdAt = "created_at"
         case chunks
         case rawChunks = "raw_chunks"
-        case turns
+        case turns, language
     }
 
     static func load(from directory: URL) -> CleanedTranscript? {
@@ -485,7 +543,7 @@ struct CleanedTranscript: Codable, Equatable {
     /// for every line of a chunk that failed (or never got a result).
     static func assemble(
         transcript: MeetingTranscript, chunks: [CleanupChunk], results: [CleanupChunkResult],
-        runtime: String, adapterSHA256: String, createdAt: Date = Date()
+        runtime: String, adapterSHA256: String, language: String? = nil, createdAt: Date = Date()
     ) -> CleanedTranscript {
         var parts = [[(text: String?, cleaned: Bool)]](repeating: [], count: transcript.turns.count)
         let byChunk = Dictionary(results.map { ($0.chunk, $0) }, uniquingKeysWith: { _, last in last })
@@ -514,7 +572,7 @@ struct CleanedTranscript: Codable, Equatable {
         return CleanedTranscript(
             source: CleanupSource(transcript), runtime: runtime, adapterSHA256: adapterSHA256,
             createdAt: ISO8601DateFormatter().string(from: createdAt), chunks: chunks.count,
-            rawChunks: rawChunks, turns: turns)
+            rawChunks: rawChunks, turns: turns, language: language)
     }
 }
 
