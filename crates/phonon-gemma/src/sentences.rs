@@ -73,7 +73,10 @@ pub fn split(text: &str, clip_start_s: f64, clip_end_s: f64) -> Vec<TimedSentenc
 
 /// Marks that end a sentence. They stay on the sentence they end.
 fn is_mark(c: char) -> bool {
-    matches!(c, '।' | '॥' | '.' | '?' | '!' | '。' | '？' | '！' | '؟')
+    matches!(
+        c,
+        '।' | '॥' | '.' | '?' | '!' | '。' | '？' | '！' | '؟' | '۔'
+    )
 }
 
 #[cfg(test)]
@@ -140,6 +143,16 @@ mod tests {
             texts(&s),
             vec!["It costs 3.5 dollars.", "Meet at 10.30 sharp."]
         );
+    }
+
+    #[test]
+    fn urdu_full_stop_splits() {
+        let s = split("میں ٹھیک ہوں۔ آپ کیسے ہیں؟", 0.0, 8.0);
+        assert_eq!(texts(&s), vec!["میں ٹھیک ہوں۔", "آپ کیسے ہیں؟"]);
+        assert_eq!(s[0].start, 0.0);
+        assert_eq!(s[0].end, s[1].start);
+        assert!(s[0].end > 0.0 && s[0].end < 8.0);
+        assert_eq!(s[1].end, 8.0);
     }
 
     #[test]
