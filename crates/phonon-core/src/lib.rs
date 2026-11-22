@@ -25,6 +25,11 @@
 //!   — one span of a recorded meeting's track, run when no dictation is under way (meeting.rs).
 //!   `engine` defaults to parakeet; gemma needs a non-empty `language` and waits for the Gemma
 //!   host too; `mute` ranges (the track's own sample rate) are silenced before gemma hears them
+//!   {"cmd":"gemma_status"}  — answered by a `gemma` event
+//!   {"cmd":"gemma_fetch"}  — download the Gemma runtime and model (after the user agreed)
+//!   {"cmd":"gemma_release"}  — the bar is done with Gemma for now: stop its server
+//!   {"cmd":"llm_complete","id":"...","system":"...","user":"...","max_tokens":512}  — text only,
+//!   on the Gemma server, one at a time after any Gemma span before it, held while dictation runs
 //!   {"cmd":"dictation_end","id":"..."}  — a dictation ended with no WAV or stream to finish
 //!   (discarded, too short, the mic failed): releases the hold `prewarm` / `stream_start` took
 //!   {"cmd":"shutdown"}
@@ -32,6 +37,11 @@
 //! Events (stdout):
 //!   {"type":"meeting_span","id":"...","sentences":[{"start":0.5,"end":1.2,"text":"..."}],"quiet":false,
 //!    "audio_seconds":60,"seconds":0.4,"model":"..."}  — or {"type":"meeting_span","id":"...","error":"..."}
+//!   (from Gemma: `"model":"gemma-4-e2b-it-q4_0"`, `"language"`, and `"suspect":true` on a sentence
+//!   that failed the output guards twice)
+//!   {"type":"gemma","state":"absent|downloading|ready|loading|error|too_small","pct":0.4,
+//!    "bytes":3398849280,"msg":""}  — on `gemma_status` and whenever the state changes
+//!   {"type":"llm_complete","id":"...","text":"..."}  — or {"type":"llm_complete","id":"...","error":"..."}
 //!   {"type":"dictation","quiet":true}  — dictation stopped (true) or started (false) holding
 //!   meeting work back (meeting.rs holds); sent at the first poll and on every change
 //!   {"type":"stream","name":"asr|llm","state":"loading|ready|error","pct":0.5,"msg":"...","load_ms":123}
@@ -46,6 +56,7 @@
 pub mod app_context;
 pub mod data;
 pub mod edits;
+pub mod gemma;
 pub mod meeting;
 pub mod pairs;
 mod paths;
@@ -120,6 +131,15 @@ pub enum EngineEvent {
     DictationQuiet {
         quiet: bool,
     },
+    /// The Gemma host's state, `{"type":"gemma","state":..,"pct":..,"bytes":..,"msg":..}` (gemma.rs).
+    Gemma {
+        body: serde_json::Value,
+    },
+    /// An `llm_complete` answered: `{"type":"llm_complete","id","text"}` or `"error"`.
+    LlmComplete {
+        id: String,
+        result: Result<String, String>,
+    },
     Error {
         id: Option<String>,
         msg: String,
@@ -186,6 +206,8 @@ pub struct Engine {
     meeting_spans: meeting::MeetingSpans,
     /// Last dictation state sent to the bar (`{"type":"dictation","quiet":..}`).
     dictation_quiet: meeting::QuietWatch,
+    /// Gemma (gemma.rs): meeting spans in other languages and `llm_complete`, on a worker thread.
+    gemma: gemma::GemmaHost,
 }
 
 /// Words a recognizer must produce for a clip the energy gate called silent to go out anyway.
@@ -378,6 +400,7 @@ impl Engine {
             dictation: meeting::DictationActivity::default(),
             meeting_spans: meeting::MeetingSpans::default(),
             dictation_quiet: meeting::QuietWatch::default(),
+            gemma: gemma::GemmaHost::new(data::app_support_dir().unwrap_or_default()),
         })
     }
 
@@ -390,12 +413,21 @@ impl Engine {
     pub fn set_waker(&self, sender: mpsc::Sender<String>) {
         self.asr.set_waker(sender.clone());
         if let Some(polisher) = self.polisher.as_ref() {
-            polisher.set_waker(sender);
+            polisher.set_waker(sender.clone());
         }
+        self.gemma.set_waker(sender);
     }
 
     pub fn poll(&mut self) -> Vec<EngineEvent> {
         let mut out = std::mem::take(&mut self.pending_events);
+        for event in self.gemma.poll() {
+            if let gemma::GemmaEvent::Span { id, .. } = &event {
+                if !self.meeting_spans.finish(Some(id)) {
+                    continue;
+                }
+            }
+            out.push(event.into_engine_event());
+        }
         for event in self.asr.poll() {
             match event {
                 AsrEvent::Status { pct, msg } => out.push(EngineEvent::Stream {
@@ -889,10 +921,20 @@ impl Engine {
             .mirror("finishing", !self.finishing.is_empty(), now);
         self.dictation
             .mirror("polish", !self.polish_requests.is_empty(), now);
-        let idle = self.stacks_ready() && self.dictation.quiet(now);
-        let Some(request) = self.meeting_spans.next(idle, false) else {
+        let quiet = self.dictation.quiet(now);
+        // Gemma takes no new request while a dictation runs; one in flight finishes first.
+        self.gemma.set_paused(!quiet);
+        let gemma_idle = quiet && !self.gemma.busy();
+        let Some(request) = self
+            .meeting_spans
+            .next(self.stacks_ready() && quiet, gemma_idle)
+        else {
             return Vec::new();
         };
+        if let meeting::SpanEngine::Gemma { .. } = request.engine {
+            self.gemma.start_span(request);
+            return Vec::new();
+        }
         match self.asr.transcribe_span(
             &request.id,
             &request.chunks,
@@ -1395,6 +1437,7 @@ impl Engine {
     }
 
     pub fn shutdown(mut self) {
+        self.gemma.shutdown();
         self.asr.shutdown();
         if let Some(polisher) = self.polisher.as_mut() {
             polisher.shutdown();
@@ -1807,6 +1850,23 @@ pub fn run_engine_serve() -> Result<()> {
                             });
                         }
                     },
+                    "gemma_status" => emit(&eng.gemma.status_json()),
+                    "gemma_fetch" => eng.gemma.fetch(),
+                    "gemma_release" => eng.gemma.release(),
+                    "llm_complete" => {
+                        let text = |key: &str| {
+                            v.get(key)
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("")
+                                .to_string()
+                        };
+                        let max_tokens = v
+                            .get("max_tokens")
+                            .and_then(|x| x.as_u64())
+                            .map_or(512, |n| n.clamp(1, 8192) as u32);
+                        eng.gemma
+                            .complete(text("id"), text("system"), text("user"), max_tokens);
+                    }
                     "byok" => {
                         let endpoint = phonon_llm::byok::Endpoint::from_command(&v);
                         let on = endpoint.is_some();
@@ -1937,6 +1997,8 @@ fn emit_engine_event(ev: &EngineEvent) {
             "type": "dictation",
             "quiet": quiet,
         })),
+        EngineEvent::Gemma { body } => emit(body),
+        EngineEvent::LlmComplete { .. } => emit(&llm_complete_json(ev).unwrap_or_default()),
         EngineEvent::Error { id, msg } => emit(&json!({
             "type": "error",
             "id": id,
@@ -1979,6 +2041,17 @@ fn meeting_span_json(ev: &EngineEvent) -> Option<serde_json::Value> {
     out["type"] = json!("meeting_span");
     out["id"] = json!(id);
     Some(out)
+}
+
+/// `{"type":"llm_complete","id":..,"text":..}` (or `"error"`); None for any other event.
+fn llm_complete_json(ev: &EngineEvent) -> Option<serde_json::Value> {
+    let EngineEvent::LlmComplete { id, result } = ev else {
+        return None;
+    };
+    Some(match result {
+        Ok(text) => json!({"type": "llm_complete", "id": id, "text": text}),
+        Err(error) => json!({"type": "llm_complete", "id": id, "error": error}),
+    })
 }
 
 #[cfg(test)]

@@ -1,0 +1,1232 @@
+//! The Gemma host: meeting spans in languages Parakeet cannot do, and text completions
+//! (`llm_complete`), on one local `llama-server` serving Gemma 4 E2B (`phonon-gemma`).
+//!
+//! The engine's poll loop never waits on HTTP or on audio decoding: every job goes to one worker
+//! thread over a channel, and its answers come back over another that `poll()` drains. The worker
+//! runs one job at a time (spans and completions share the server), starts the server lazily on
+//! the first job that needs it (after the memory gate), pauses it (SIGSTOP) between requests
+//! while a dictation is under way, never in the middle of one, and stops it on `release`, after
+//! `IDLE_STOP` without a job, and when the host is shut down or dropped.
+//!
+//! Logs carry ids, counts and timings only: no prompt, transcript or completion text.
+
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use anyhow::{anyhow, bail, Context, Result};
+use phonon_gemma::clips::{blank, plan_clips, ClipOptions};
+use phonon_gemma::server::{self, GemmaServer};
+use phonon_gemma::{asr_prompt, assets, client, guard, language, sentences, Script, AUTO};
+use serde_json::{json, Value};
+
+use crate::meeting::{SpanEngine, SpanRequest};
+
+/// The model as a meeting transcript names it.
+pub const MODEL_LABEL: &str = "gemma-4-e2b-it-q4_0";
+/// Macs with less physical memory get no Gemma features (an "8 GB" Mac).
+pub const MIN_PHYSICAL_MEMORY: u64 = 12 << 30;
+/// The server starts only when about this much memory is available.
+pub const MIN_AVAILABLE_MEMORY: u64 = 4_500_000_000;
+/// How long a job waits for that memory before it fails with `NOT_ENOUGH_MEMORY`.
+pub const MEMORY_WAIT: Duration = Duration::from_secs(30 * 60);
+/// How often the memory gate looks again.
+const MEMORY_POLL: Duration = Duration::from_secs(1);
+/// The server stops after this long without a job.
+pub const IDLE_STOP: Duration = Duration::from_secs(5 * 60);
+pub const NOT_ENOUGH_MEMORY: &str = "Not enough free memory. Close some apps and tap Retry";
+pub const TOO_SMALL: &str = "Needs a Mac with 16 GB of memory";
+
+/// Clip audio: 16 kHz mono, 20 ms analysis frames, the speech gate of `phonon_gemma::clips`.
+const RATE: u32 = 16_000;
+const FRAME: usize = (RATE / 50) as usize;
+const GATE_DBFS: f32 = -50.0;
+/// `plan_clips` starts a clip at the first speech frame: about 150 ms either side keeps onsets
+/// and word ends, clamped to the span and never into a neighbouring clip.
+const PAD: usize = 2_400;
+/// A clip with fewer speech frames than this after blanking (a click, a breath) is not sent.
+const MIN_SPEECH_FRAMES: usize = 5;
+/// An internal pause of 0.5 s or more is cut to 0.2 s before sending (half at each side).
+const LONG_PAUSE_FRAMES: usize = 25;
+const KEEP_PAUSE_FRAMES: usize = 5;
+/// Longest span the host decodes (10 minutes at 48 kHz): a bar bug, not a real span.
+const MAX_SPAN_SAMPLES: i64 = 48_000 * 600;
+
+/// What the bar shows for Gemma (`{"type":"gemma","state":..}`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum GemmaState {
+    Absent,
+    Downloading(f32),
+    Ready,
+    Loading,
+    Error(String),
+    TooSmall,
+}
+
+impl GemmaState {
+    fn name(&self) -> &'static str {
+        match self {
+            GemmaState::Absent => "absent",
+            GemmaState::Downloading(_) => "downloading",
+            GemmaState::Ready => "ready",
+            GemmaState::Loading => "loading",
+            GemmaState::Error(_) => "error",
+            GemmaState::TooSmall => "too_small",
+        }
+    }
+}
+
+/// What `poll()` hands the engine.
+#[derive(Debug, Clone)]
+pub enum GemmaEvent {
+    /// `{"type":"gemma",...}`, ready to emit.
+    Status(Value),
+    /// A span answered: `sentences`, `quiet`, `audio_seconds`, `seconds`, `model`, or `error`.
+    Span { id: String, body: Value },
+    LlmComplete {
+        id: String,
+        result: Result<String, String>,
+    },
+}
+
+impl GemmaEvent {
+    pub fn into_engine_event(self) -> crate::EngineEvent {
+        match self {
+            GemmaEvent::Status(body) => crate::EngineEvent::Gemma { body },
+            GemmaEvent::Span { id, body } => crate::EngineEvent::MeetingSpan { id, body },
+            GemmaEvent::LlmComplete { id, result } => {
+                crate::EngineEvent::LlmComplete { id, result }
+            }
+        }
+    }
+}
+
+/// The memory gate's clock, injected so a test can wait 30 minutes at once.
+pub struct Clock {
+    pub now: Box<dyn Fn() -> Instant + Send>,
+    pub sleep: Box<dyn Fn(Duration) + Send>,
+}
+
+impl Clock {
+    pub fn real() -> Clock {
+        Clock {
+            now: Box::new(Instant::now),
+            sleep: Box::new(std::thread::sleep),
+        }
+    }
+}
+
+pub struct HostConfig {
+    /// None when unknown: then the Mac is not treated as too small.
+    pub physical_memory: Option<u64>,
+    /// Bytes the system can hand out now; None when unknown (the gate then lets the job run).
+    pub available_memory: Box<dyn Fn() -> Option<u64> + Send>,
+    pub clock: Clock,
+    /// None: a free port on 127.0.0.1 for each start.
+    pub port: Option<u16>,
+    pub ready_timeout: Duration,
+    pub request_timeout: Duration,
+    pub idle_stop: Duration,
+    /// Where the host's own log lines go (ids, counts and timings only).
+    pub log: Arc<dyn Fn(&str) + Send + Sync>,
+}
+
+impl HostConfig {
+    /// This Mac: its memory, the real clock, stderr (the engine log).
+    pub fn this_mac() -> HostConfig {
+        HostConfig {
+            physical_memory: crate::physical_memory_bytes(),
+            available_memory: Box::new(available_memory_bytes),
+            clock: Clock::real(),
+            port: None,
+            // Loading 3.2 GB from a cold disk.
+            ready_timeout: Duration::from_secs(180),
+            // One clip of at most 15 s, or one cleanup chunk.
+            request_timeout: Duration::from_secs(180),
+            idle_stop: IDLE_STOP,
+            log: Arc::new(|line: &str| eprintln!("phonon engine: gemma: {line}")),
+        }
+    }
+}
+
+enum Job {
+    Span(SpanRequest),
+    Complete {
+        id: String,
+        system: String,
+        user: String,
+        max_tokens: u32,
+    },
+    Fetch,
+    Release,
+}
+
+enum WorkerEvent {
+    /// A new host state; None: from the files on disk (ready or absent).
+    State {
+        state: Option<GemmaState>,
+        msg: String,
+    },
+    Span {
+        id: String,
+        body: Value,
+    },
+    Complete {
+        id: String,
+        result: Result<String, String>,
+    },
+    FetchDone,
+}
+
+/// State the host and its worker share.
+struct Shared {
+    paused: Mutex<bool>,
+    unpaused: Condvar,
+    stop: AtomicBool,
+    done: AtomicBool,
+    /// The running server's pid, 0 when none.
+    server_pid: AtomicU32,
+    /// Nudged (an empty line) whenever the worker queues an event: the serve loop's channel.
+    waker: Mutex<Option<mpsc::Sender<String>>>,
+}
+
+impl Shared {
+    fn stopping(&self) -> bool {
+        self.stop.load(Ordering::SeqCst)
+    }
+}
+
+pub struct GemmaHost {
+    root: PathBuf,
+    too_small: bool,
+    jobs: Option<mpsc::Sender<Job>>,
+    events: mpsc::Receiver<WorkerEvent>,
+    worker: Option<JoinHandle<()>>,
+    shared: Arc<Shared>,
+    /// Jobs sent to the worker and not yet answered.
+    outstanding: usize,
+    fetching: bool,
+    /// The state the worker last reported; None: from the files on disk.
+    state: Option<GemmaState>,
+    msg: String,
+    /// Answers decided without the worker (a Mac too small), for the next `poll`.
+    ready: Vec<GemmaEvent>,
+}
+
+impl GemmaHost {
+    /// The host for this Mac, with its Gemma files under `data_root` (Application Support/Phonon).
+    pub fn new(data_root: PathBuf) -> GemmaHost {
+        GemmaHost::with_config(data_root, HostConfig::this_mac())
+    }
+
+    pub fn with_config(data_root: PathBuf, config: HostConfig) -> GemmaHost {
+        let too_small = config
+            .physical_memory
+            .is_some_and(|bytes| bytes < MIN_PHYSICAL_MEMORY);
+        let shared = Arc::new(Shared {
+            paused: Mutex::new(false),
+            unpaused: Condvar::new(),
+            stop: AtomicBool::new(false),
+            done: AtomicBool::new(false),
+            server_pid: AtomicU32::new(0),
+            waker: Mutex::new(None),
+        });
+        let (jobs_tx, jobs_rx) = mpsc::channel();
+        let (events_tx, events_rx) = mpsc::channel();
+        let worker = Worker {
+            root: data_root.clone(),
+            config,
+            shared: Arc::clone(&shared),
+            events: events_tx,
+            server: None,
+            server_paused: false,
+            last_job: Instant::now(),
+        };
+        let handle = std::thread::Builder::new()
+            .name("phonon-gemma".into())
+            .spawn(move || worker.run(jobs_rx))
+            .ok();
+        GemmaHost {
+            root: data_root,
+            too_small,
+            jobs: handle.as_ref().map(|_| jobs_tx),
+            events: events_rx,
+            worker: handle,
+            shared,
+            outstanding: 0,
+            fetching: false,
+            state: None,
+            msg: String::new(),
+            ready: Vec::new(),
+        }
+    }
+
+    /// Have the worker nudge `sender` (an empty line) whenever it has an event for `poll`.
+    pub fn set_waker(&self, sender: mpsc::Sender<String>) {
+        *self.shared.waker.lock().unwrap() = Some(sender);
+    }
+
+    /// A job (span, completion or download) is with the worker.
+    pub fn busy(&self) -> bool {
+        self.outstanding > 0
+    }
+
+    /// Transcribe one meeting span on the worker: read its chunks, blank `mute`, plan clips,
+    /// one request per clip. Answered by a `GemmaEvent::Span` with the same id.
+    pub fn start_span(&mut self, request: SpanRequest) {
+        if self.too_small {
+            self.ready.push(GemmaEvent::Span {
+                id: request.id,
+                body: json!({ "error": TOO_SMALL }),
+            });
+            return;
+        }
+        let id = request.id.clone();
+        if !self.send(Job::Span(request)) {
+            self.ready.push(GemmaEvent::Span {
+                id,
+                body: json!({"error": "the meeting model worker is not running"}),
+            });
+        }
+    }
+
+    /// `llm_complete`: a text-only completion on the same server, after any job before it.
+    pub fn complete(&mut self, id: String, system: String, user: String, max_tokens: u32) {
+        if self.too_small {
+            self.ready.push(GemmaEvent::LlmComplete {
+                id,
+                result: Err(TOO_SMALL.into()),
+            });
+            return;
+        }
+        let job = Job::Complete {
+            id: id.clone(),
+            system,
+            user,
+            max_tokens,
+        };
+        if !self.send(job) {
+            self.ready.push(GemmaEvent::LlmComplete {
+                id,
+                result: Err("the meeting model worker is not running".into()),
+            });
+        }
+    }
+
+    pub fn status(&self) -> GemmaState {
+        if self.too_small {
+            return GemmaState::TooSmall;
+        }
+        match &self.state {
+            Some(state) => state.clone(),
+            None if assets::installed_paths(&self.root).is_some() => GemmaState::Ready,
+            None => GemmaState::Absent,
+        }
+    }
+
+    /// `{"type":"gemma","state":..,"pct":..,"bytes":..,"msg":..}` for the current state.
+    pub fn status_json(&self) -> Value {
+        let state = self.status();
+        let pct = match state {
+            GemmaState::Downloading(pct) => pct,
+            GemmaState::Ready => 1.0,
+            _ => 0.0,
+        };
+        let msg = match &state {
+            GemmaState::Error(msg) => msg.clone(),
+            GemmaState::TooSmall => TOO_SMALL.to_string(),
+            _ => self.msg.clone(),
+        };
+        json!({
+            "type": "gemma",
+            "state": state.name(),
+            "pct": (pct as f64 * 1000.0).round() / 1000.0,
+            "bytes": assets::total_download_bytes(),
+            "msg": msg,
+        })
+    }
+
+    /// Download whatever of the runtime and model is missing (after the user agreed), reporting
+    /// progress as `gemma` events. Never on a Mac too small for Gemma.
+    pub fn fetch(&mut self) {
+        if self.too_small || self.fetching {
+            self.ready.push(GemmaEvent::Status(self.status_json()));
+            return;
+        }
+        if self.send(Job::Fetch) {
+            self.fetching = true;
+        }
+    }
+
+    /// The bar is done with Gemma for now: stop the server (after any job already queued).
+    pub fn release(&mut self) {
+        if let Some(jobs) = &self.jobs {
+            let _ = jobs.send(Job::Release);
+        }
+    }
+
+    /// While a dictation is under way: no new request goes to the server, and it is paused
+    /// (SIGSTOP) once a request already in it has finished.
+    pub fn set_paused(&mut self, paused: bool) {
+        let mut flag = self.shared.paused.lock().unwrap();
+        if *flag != paused {
+            *flag = paused;
+            self.shared.unpaused.notify_all();
+        }
+    }
+
+    /// The running server's pid.
+    pub fn server_pid(&self) -> Option<u32> {
+        match self.shared.server_pid.load(Ordering::SeqCst) {
+            0 => None,
+            pid => Some(pid),
+        }
+    }
+
+    pub fn poll(&mut self) -> Vec<GemmaEvent> {
+        let mut out = std::mem::take(&mut self.ready);
+        while let Ok(event) = self.events.try_recv() {
+            match event {
+                WorkerEvent::State { state, msg } => {
+                    self.state = state;
+                    self.msg = msg;
+                    out.push(GemmaEvent::Status(self.status_json()));
+                }
+                WorkerEvent::Span { id, body } => {
+                    self.outstanding = self.outstanding.saturating_sub(1);
+                    out.push(GemmaEvent::Span { id, body });
+                }
+                WorkerEvent::Complete { id, result } => {
+                    self.outstanding = self.outstanding.saturating_sub(1);
+                    out.push(GemmaEvent::LlmComplete { id, result });
+                }
+                WorkerEvent::FetchDone => {
+                    self.outstanding = self.outstanding.saturating_sub(1);
+                    self.fetching = false;
+                }
+            }
+        }
+        out
+    }
+
+    /// Stop the worker and the server. A request in flight gets a few seconds to finish; then
+    /// the server is killed, which ends it. Also run on drop.
+    pub fn shutdown(&mut self) {
+        let Some(worker) = self.worker.take() else {
+            return;
+        };
+        self.shared.stop.store(true, Ordering::SeqCst);
+        {
+            let _paused = self.shared.paused.lock().unwrap();
+            self.shared.unpaused.notify_all();
+        }
+        self.jobs = None; // the worker's channel closes
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !self.shared.done.load(Ordering::SeqCst) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        #[cfg(unix)]
+        if !self.shared.done.load(Ordering::SeqCst) {
+            if let Some(pid) = self.server_pid() {
+                // Our own child, still owned by the worker: it reaps it once the request fails.
+                signal(pid, libc::SIGCONT);
+                signal(pid, libc::SIGKILL);
+            }
+        }
+        let _ = worker.join();
+    }
+
+    fn send(&mut self, job: Job) -> bool {
+        let sent = self
+            .jobs
+            .as_ref()
+            .is_some_and(|jobs| jobs.send(job).is_ok());
+        if sent {
+            self.outstanding += 1;
+        }
+        sent
+    }
+}
+
+impl Drop for GemmaHost {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+/// The worker thread: one job at a time, and the server it owns.
+struct Worker {
+    root: PathBuf,
+    config: HostConfig,
+    shared: Arc<Shared>,
+    events: mpsc::Sender<WorkerEvent>,
+    server: Option<GemmaServer>,
+    /// The server is SIGSTOPped (a dictation runs).
+    server_paused: bool,
+    last_job: Instant,
+}
+
+impl Worker {
+    fn run(mut self, jobs: mpsc::Receiver<Job>) {
+        while !self.shared.stopping() {
+            match jobs.recv_timeout(Duration::from_millis(200)) {
+                Ok(job) => {
+                    self.handle(job);
+                    self.last_job = Instant::now();
+                }
+                Err(RecvTimeoutError::Timeout) => self.idle_tick(),
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        self.stop_server("shutdown");
+        self.shared.done.store(true, Ordering::SeqCst);
+    }
+
+    fn log(&self, line: &str) {
+        (self.config.log)(line);
+    }
+
+    fn send(&self, event: WorkerEvent) {
+        let _ = self.events.send(event);
+        if let Some(waker) = self.shared.waker.lock().unwrap().as_ref() {
+            let _ = waker.send(String::new());
+        }
+    }
+
+    fn send_state(&self, state: Option<GemmaState>, msg: &str) {
+        self.send(WorkerEvent::State {
+            state,
+            msg: msg.to_string(),
+        });
+    }
+
+    fn handle(&mut self, job: Job) {
+        match job {
+            Job::Span(request) => {
+                let id = request.id.clone();
+                let started = Instant::now();
+                let body = match self.run_span(&request, started) {
+                    Ok(body) => body,
+                    Err(error) => {
+                        self.log(&format!(
+                            "span {id} failed after {} ms",
+                            started.elapsed().as_millis()
+                        ));
+                        json!({ "error": format!("{error:#}") })
+                    }
+                };
+                self.send(WorkerEvent::Span { id, body });
+            }
+            Job::Complete {
+                id,
+                system,
+                user,
+                max_tokens,
+            } => {
+                let started = Instant::now();
+                let result = self
+                    .ask(|base, timeout| {
+                        client::complete_text(base, &system, &user, max_tokens, timeout)
+                    })
+                    .map_err(|error| format!("{error:#}"));
+                self.log(&format!(
+                    "llm_complete {id}: {} in {} ms",
+                    match &result {
+                        Ok(text) => format!("{} chars", text.chars().count()),
+                        Err(_) => "failed".into(),
+                    },
+                    started.elapsed().as_millis()
+                ));
+                self.send(WorkerEvent::Complete { id, result });
+            }
+            Job::Fetch => {
+                self.fetch();
+                self.send(WorkerEvent::FetchDone);
+            }
+            Job::Release => self.stop_server("released"),
+        }
+    }
+
+    /// Between jobs: follow the dictation pause, and stop an idle server.
+    fn idle_tick(&mut self) {
+        let paused = *self.shared.paused.lock().unwrap();
+        if let Some(server) = &self.server {
+            if paused != self.server_paused {
+                server.set_paused(paused);
+                self.server_paused = paused;
+            }
+        }
+        if self.server.is_some() && self.last_job.elapsed() >= self.config.idle_stop {
+            self.stop_server("idle");
+        }
+    }
+
+    /// Wait while a dictation runs (the server paused meanwhile); resume the server after.
+    fn wait_unpaused(&mut self) -> Result<()> {
+        let shared = Arc::clone(&self.shared);
+        let mut paused = shared.paused.lock().unwrap();
+        while *paused && !shared.stopping() {
+            if let Some(server) = &self.server {
+                if !self.server_paused {
+                    server.set_paused(true);
+                    self.server_paused = true;
+                }
+            }
+            paused = shared
+                .unpaused
+                .wait_timeout(paused, Duration::from_millis(100))
+                .unwrap()
+                .0;
+        }
+        drop(paused);
+        if shared.stopping() {
+            bail!("the engine is shutting down");
+        }
+        if self.server_paused {
+            if let Some(server) = &self.server {
+                server.set_paused(false);
+            }
+            self.server_paused = false;
+        }
+        Ok(())
+    }
+
+    /// One request to the server: after any dictation, with the server started if need be.
+    fn ask(&mut self, request: impl FnOnce(&str, Duration) -> Result<String>) -> Result<String> {
+        self.wait_unpaused()?;
+        let base = self.ensure_server()?;
+        match request(&base, self.config.request_timeout) {
+            Ok(text) => Ok(text),
+            Err(error) => {
+                if let Some(server) = self.server.as_mut() {
+                    if !server.is_running() {
+                        self.log("llama-server exited during a request");
+                        self.forget_server();
+                    }
+                }
+                Err(error.context("meeting model request failed"))
+            }
+        }
+    }
+
+    fn pidfile(&self) -> PathBuf {
+        self.root.join("logs").join("gemma-server.pid")
+    }
+
+    /// The server's base URL, starting it when none runs: memory gate, a stale server from a
+    /// crashed run killed first, `/health`, then a check that our child is the one answering.
+    fn ensure_server(&mut self) -> Result<String> {
+        if let Some(server) = self.server.as_mut() {
+            if server.is_running() {
+                return Ok(server.base_url());
+            }
+            self.log("llama-server had exited; starting it again");
+            self.forget_server();
+        }
+        let paths = assets::installed_paths(&self.root)
+            .ok_or_else(|| anyhow!("The meeting model is not installed"))?;
+        self.memory_gate()?;
+        kill_stale_server(&self.pidfile(), &*self.config.log);
+        self.send_state(Some(GemmaState::Loading), "Starting the meeting model");
+        let started = Instant::now();
+        let port = match self.config.port {
+            Some(port) => port,
+            None => server::free_port()?,
+        };
+        let result =
+            GemmaServer::start(&paths, port, self.config.ready_timeout).and_then(|mut server| {
+                if server.is_running() {
+                    Ok(server)
+                } else {
+                    bail!(
+                        "llama-server exited right after it answered; see {}",
+                        paths.log.display()
+                    )
+                }
+            });
+        match result {
+            Ok(server) => {
+                let pid = server.pid().unwrap_or(0);
+                self.shared.server_pid.store(pid, Ordering::SeqCst);
+                if let Some(dir) = self.pidfile().parent() {
+                    let _ = std::fs::create_dir_all(dir);
+                }
+                let _ = std::fs::write(self.pidfile(), pid.to_string());
+                self.log(&format!(
+                    "server ready (pid {pid}) in {} ms",
+                    started.elapsed().as_millis()
+                ));
+                let base = server.base_url();
+                self.server = Some(server);
+                self.server_paused = false;
+                self.send_state(None, "");
+                Ok(base)
+            }
+            Err(error) => {
+                self.log(&format!(
+                    "server did not start after {} ms",
+                    started.elapsed().as_millis()
+                ));
+                let msg = format!("{error:#}");
+                self.send_state(Some(GemmaState::Error(msg)), "");
+                Err(error)
+            }
+        }
+    }
+
+    /// Wait until about `MIN_AVAILABLE_MEMORY` is free, for at most `MEMORY_WAIT`.
+    fn memory_gate(&mut self) -> Result<()> {
+        let clock = &self.config.clock;
+        let began = (clock.now)();
+        let mut waiting = false;
+        loop {
+            let available = (self.config.available_memory)();
+            if available.is_none_or(|bytes| bytes >= MIN_AVAILABLE_MEMORY) {
+                if waiting {
+                    self.log("memory is free; starting");
+                    self.send_state(None, "");
+                }
+                return Ok(());
+            }
+            if self.shared.stopping() {
+                bail!("the engine is shutting down");
+            }
+            if (clock.now)().saturating_duration_since(began) >= MEMORY_WAIT {
+                self.log("gave up waiting for memory");
+                self.send_state(None, "");
+                bail!(NOT_ENOUGH_MEMORY);
+            }
+            if !waiting {
+                waiting = true;
+                self.log(&format!(
+                    "waiting for memory ({} MB available)",
+                    available.unwrap_or(0) / 1_000_000
+                ));
+                self.send_state(Some(GemmaState::Loading), "Waiting for memory");
+            }
+            (clock.sleep)(MEMORY_POLL);
+        }
+    }
+
+    fn forget_server(&mut self) {
+        self.server = None;
+        self.server_paused = false;
+        self.shared.server_pid.store(0, Ordering::SeqCst);
+        let _ = std::fs::remove_file(self.pidfile());
+    }
+
+    fn stop_server(&mut self, reason: &str) {
+        let Some(mut server) = self.server.take() else {
+            return;
+        };
+        server.stop();
+        self.forget_server();
+        self.log(&format!("server stopped ({reason})"));
+        self.send_state(None, "");
+    }
+
+    fn run_span(&mut self, request: &SpanRequest, started: Instant) -> Result<Value> {
+        let code = match &request.engine {
+            SpanEngine::Gemma { language } => language.as_str(),
+            SpanEngine::Parakeet => AUTO,
+        };
+        let audio = SpanAudio::read(request)?;
+        let mut samples = audio.samples;
+        blank(&mut samples, &audio.mute);
+        let planned = plan_clips(&samples, &[], &ClipOptions::default());
+        let clips = prepare_clips(&samples, &planned);
+        let mut out = Vec::new();
+        let mut suspect_count = 0;
+        for clip in &clips {
+            let (text, suspect) = self.transcribe(clip, code)?;
+            let Some(text) = text else { continue };
+            let from = clip.start as f64 / RATE as f64;
+            let to = clip.end as f64 / RATE as f64;
+            for sentence in sentences::split(&text, from, to) {
+                let mut row = json!({
+                    "start": round3(sentence.start),
+                    "end": round3(sentence.end),
+                    "text": sentence.text,
+                });
+                if suspect {
+                    row["suspect"] = json!(true);
+                    suspect_count += 1;
+                }
+                out.push(row);
+            }
+        }
+        self.log(&format!(
+            "span {}: {} clips, {} sentences ({} suspect), {:.1} s of audio in {} ms",
+            request.id,
+            clips.len(),
+            out.len(),
+            suspect_count,
+            audio.seconds,
+            started.elapsed().as_millis()
+        ));
+        Ok(json!({
+            "sentences": out,
+            "quiet": clips.is_empty(),
+            "audio_seconds": audio.seconds,
+            "seconds": started.elapsed().as_secs_f64(),
+            "model": MODEL_LABEL,
+            "language": code,
+        }))
+    }
+
+    /// One clip's text and whether it is suspect: the guarded answer, or after a failed guard
+    /// one retry with the stricter prompt, else what `kept_after_failed_retry` keeps.
+    fn transcribe(&mut self, clip: &PreparedClip, code: &str) -> Result<(Option<String>, bool)> {
+        let script = language(code).map_or(Script::Latin, |l| l.script);
+        let clip_s = (clip.end - clip.start) as f32 / RATE as f32;
+        let max_tokens = ((clip_s * 12.0).ceil() as u32).max(1);
+        let wav = client::encode_wav_16k_mono(&clip.audio);
+        let prompt = asr_prompt(code);
+        let first = self.ask(|base, timeout| {
+            client::transcribe_clip(base, &wav, &prompt, max_tokens, timeout)
+        })?;
+        let first_verdict = guard::check(&first, script, clip_s);
+        if first_verdict.ok {
+            return Ok((Some(first_verdict.text), false));
+        }
+        let strict = strict_prompt(code);
+        let retry = self.ask(|base, timeout| {
+            client::transcribe_clip(base, &wav, &strict, max_tokens, timeout)
+        })?;
+        let retry_verdict = guard::check(&retry, script, clip_s);
+        if retry_verdict.ok {
+            return Ok((Some(retry_verdict.text), false));
+        }
+        let kept = kept_after_failed_retry(&first, &first_verdict)
+            .or_else(|| kept_after_failed_retry(&retry, &retry_verdict));
+        Ok((kept, true))
+    }
+
+    /// Download the runtime and the model where missing, with `downloading` progress.
+    fn fetch(&mut self) {
+        let components = [&assets::LLAMA_RUNTIME_MAC_ARM64, &assets::GEMMA_MODEL];
+        let needed: Vec<_> = components
+            .into_iter()
+            .filter(|component| !phonon_fetch::installed(component, &self.root))
+            .collect();
+        if needed.is_empty() {
+            self.send_state(None, "");
+            return;
+        }
+        let total: u64 = needed
+            .iter()
+            .map(|c| c.download_bytes())
+            .sum::<u64>()
+            .max(1);
+        let started = Instant::now();
+        self.log(&format!("downloading {} MB", total / 1_000_000));
+        self.send_state(Some(GemmaState::Downloading(0.0)), "");
+        let agent = download_agent(&*self.config.log);
+        let events = self.events.clone();
+        let shared = Arc::clone(&self.shared);
+        let (mut done_before, mut file, mut file_total, mut last_pct) = (0u64, "", 0u64, -1i64);
+        for component in needed {
+            let mut progress = |p: &phonon_fetch::Progress| {
+                if p.file != file {
+                    done_before += file_total;
+                    file = p.file;
+                }
+                file_total = p.total_bytes;
+                let fraction = ((done_before + p.done_bytes) as f64 / total as f64).min(1.0);
+                let pct = (fraction * 100.0) as i64;
+                if pct != last_pct {
+                    last_pct = pct;
+                    let _ = events.send(WorkerEvent::State {
+                        state: Some(GemmaState::Downloading(fraction as f32)),
+                        msg: p.line(),
+                    });
+                    if let Some(waker) = shared.waker.lock().unwrap().as_ref() {
+                        let _ = waker.send(String::new());
+                    }
+                }
+            };
+            if let Err(error) =
+                phonon_fetch::fetch_component(component, &self.root, &agent, &mut progress)
+            {
+                self.log(&format!(
+                    "download failed after {} s",
+                    started.elapsed().as_secs()
+                ));
+                self.send_state(
+                    Some(GemmaState::Error(format!("Download failed: {error:#}"))),
+                    "",
+                );
+                return;
+            }
+            done_before += file_total;
+            file_total = 0;
+            file = "";
+        }
+        self.log(&format!("downloaded in {} s", started.elapsed().as_secs()));
+        self.send_state(None, "");
+    }
+}
+
+/// What to keep when the retry also failed the guard: the first answer as it came (the guard's
+/// cut can turn "very very very very good" into "very"), except a loop whose cut text is
+/// non-empty, which keeps the cut. Nothing for an empty answer.
+fn kept_after_failed_retry(raw: &str, verdict: &guard::Verdict) -> Option<String> {
+    let text = if verdict.reason == Some(guard::Reason::Loop) && !verdict.text.is_empty() {
+        verdict.text.trim()
+    } else {
+        raw.trim()
+    };
+    (!text.is_empty()).then(|| text.to_string())
+}
+
+/// The retry prompt: the ASR prompt plus "Output only the transcript, in {Language} script, no
+/// translation." (Auto and unknown codes name no script.)
+fn strict_prompt(code: &str) -> String {
+    match language(code).filter(|l| l.code != AUTO) {
+        Some(l) => format!(
+            "{} Output only the transcript, in {} script, no translation.",
+            asr_prompt(code),
+            l.name
+        ),
+        None => format!(
+            "{} Output only the transcript, no translation.",
+            asr_prompt(code)
+        ),
+    }
+}
+
+fn round3(x: f64) -> f64 {
+    (x * 1000.0).round() / 1000.0
+}
+
+/// A span's audio at 16 kHz with its mute ranges converted to the same clock.
+struct SpanAudio {
+    samples: Vec<f32>,
+    mute: Vec<Range<usize>>,
+    /// The span's length on the track's own clock.
+    seconds: f64,
+}
+
+impl SpanAudio {
+    /// Track samples `start_sample..end_sample` from the chunk WAVs that cover them (as the
+    /// Parakeet sidecar's `read_span`: a stretch no chunk covers is silence), resampled to
+    /// 16 kHz, with the mute ranges (track samples, any bounds) clamped into the span and
+    /// converted by the same ratio.
+    fn read(request: &SpanRequest) -> Result<SpanAudio> {
+        let (start, end) = (request.start_sample, request.end_sample);
+        if end <= start {
+            bail!("empty span");
+        }
+        if end - start > MAX_SPAN_SAMPLES {
+            bail!("span is too long");
+        }
+        let len = (end - start) as usize;
+        let mut chunks: Vec<(i64, PathBuf)> = request
+            .chunks
+            .as_array()
+            .ok_or_else(|| anyhow!("meeting span chunks are not a list"))?
+            .iter()
+            .map(|chunk| {
+                let path = chunk["path"]
+                    .as_str()
+                    .ok_or_else(|| anyhow!("chunk without a path"))?;
+                let first = chunk["start_sample"].as_i64().unwrap_or(0);
+                Ok((first, PathBuf::from(path)))
+            })
+            .collect::<Result<_>>()?;
+        chunks.sort_by_key(|(first, _)| *first);
+        let mut track = vec![0.0f32; len];
+        let mut rate = None;
+        for (first, path) in &chunks {
+            let (chunk_rate, samples) = read_wav_mono(path)?;
+            if rate.is_some_and(|r| r != chunk_rate) {
+                bail!("meeting chunks disagree on the sample rate");
+            }
+            rate = Some(chunk_rate);
+            let lo = start.max(*first);
+            let hi = end.min(first.saturating_add(samples.len() as i64));
+            if hi <= lo {
+                continue;
+            }
+            let from = (lo - first) as usize;
+            let at = (lo - start) as usize;
+            let n = (hi - lo) as usize;
+            track[at..at + n].copy_from_slice(&samples[from..from + n]);
+        }
+        let rate = rate.ok_or_else(|| anyhow!("no chunk covers the span"))?;
+        let samples = resample_linear(&track, rate, RATE);
+        let out_len = samples.len();
+        let to_16k = |track_index: i64, round_up: bool| -> usize {
+            let scaled = track_index as u128 * RATE as u128;
+            let index = if round_up {
+                scaled.div_ceil(rate as u128)
+            } else {
+                scaled / rate as u128
+            };
+            (index as usize).min(out_len)
+        };
+        let mute = request
+            .mute
+            .iter()
+            .filter_map(|range| {
+                let from = range.start.saturating_sub(start).clamp(0, len as i64);
+                let to = range.end.saturating_sub(start).clamp(0, len as i64);
+                let (from, to) = (to_16k(from, false), to_16k(to, true));
+                (to > from).then_some(from..to)
+            })
+            .collect();
+        Ok(SpanAudio {
+            samples,
+            mute,
+            seconds: round3(len as f64 / rate as f64),
+        })
+    }
+}
+
+/// A 16-bit PCM WAV's rate and mono samples (channels averaged).
+fn read_wav_mono(path: &Path) -> Result<(u32, Vec<f32>)> {
+    let bytes = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
+    if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        bail!("{} is not a WAV file", path.display());
+    }
+    let (mut cursor, mut format, mut data) = (12usize, None, None);
+    while cursor + 8 <= bytes.len() {
+        let id = &bytes[cursor..cursor + 4];
+        let size = u32::from_le_bytes(bytes[cursor + 4..cursor + 8].try_into().unwrap()) as usize;
+        let body = cursor + 8;
+        let end = body.saturating_add(size).min(bytes.len());
+        if id == b"fmt " && end >= body + 16 {
+            let u16_at = |i: usize| u16::from_le_bytes([bytes[body + i], bytes[body + i + 1]]);
+            let rate = u32::from_le_bytes(bytes[body + 4..body + 8].try_into().unwrap());
+            format = Some((u16_at(0), u16_at(2), rate, u16_at(14)));
+        } else if id == b"data" {
+            data = Some(&bytes[body..end]);
+        }
+        cursor = body.saturating_add(size).saturating_add(size % 2);
+    }
+    let (kind, channels, rate, bits) =
+        format.ok_or_else(|| anyhow!("{} has no format chunk", path.display()))?;
+    if kind != 1 || bits != 16 || channels == 0 || rate == 0 {
+        bail!("meeting chunks must be 16-bit PCM");
+    }
+    let data = data.ok_or_else(|| anyhow!("{} has no data chunk", path.display()))?;
+    let channels = channels as usize;
+    let samples = data
+        .chunks_exact(2 * channels)
+        .map(|frame| {
+            frame
+                .chunks_exact(2)
+                .map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0)
+                .sum::<f32>()
+                / channels as f32
+        })
+        .collect();
+    Ok((rate, samples))
+}
+
+/// Linear resample, as the Parakeet sidecar's `resample_linear` (`np.interp` on a
+/// `duration * rate` grid).
+fn resample_linear(samples: &[f32], from: u32, to: u32) -> Vec<f32> {
+    if from == to || samples.is_empty() {
+        return samples.to_vec();
+    }
+    let n = (samples.len() as u64 * to as u64 / from as u64) as usize;
+    let last = samples.len() - 1;
+    (0..n)
+        .map(|i| {
+            let position = i as f64 * from as f64 / to as f64;
+            let at = position.floor() as usize;
+            if at >= last {
+                return samples[last];
+            }
+            let frac = (position - at as f64) as f32;
+            samples[at] + (samples[at + 1] - samples[at]) * frac
+        })
+        .collect()
+}
+
+/// One clip as sent: `start..end` on the span's 16 kHz clock, and its audio (long pauses cut).
+#[derive(Debug)]
+struct PreparedClip {
+    start: usize,
+    end: usize,
+    audio: Vec<f32>,
+}
+
+fn frame_is_speech(frame: &[f32]) -> bool {
+    let mean_sq = frame.iter().map(|x| x * x).sum::<f32>() / frame.len().max(1) as f32;
+    20.0 * mean_sq.sqrt().log10() > GATE_DBFS
+}
+
+/// The planned clips, each tightened to its last speech frame, padded by `PAD` either side
+/// (within the span and never into a neighbour), with long internal pauses cut; a clip with
+/// fewer than `MIN_SPEECH_FRAMES` speech frames is dropped.
+fn prepare_clips(samples: &[f32], planned: &[phonon_gemma::clips::Clip]) -> Vec<PreparedClip> {
+    let mut out = Vec::new();
+    let mut previous_end = 0usize;
+    for (i, clip) in planned.iter().enumerate() {
+        let frames: Vec<bool> = samples[clip.start..clip.end]
+            .chunks(FRAME)
+            .map(frame_is_speech)
+            .collect();
+        let speech = frames.iter().filter(|&&s| s).count();
+        let last = frames.iter().rposition(|&s| s).unwrap_or(0);
+        let tight_end = (clip.start + (last + 1) * FRAME).min(clip.end);
+        let next_start = planned.get(i + 1).map_or(samples.len(), |n| n.start);
+        let start = clip.start.saturating_sub(PAD).max(previous_end);
+        let end = (tight_end + PAD).min(next_start).min(samples.len());
+        previous_end = end;
+        if speech < MIN_SPEECH_FRAMES || end <= start {
+            continue;
+        }
+        out.push(PreparedClip {
+            start,
+            end,
+            audio: cut_long_pauses(&samples[start..end]),
+        });
+    }
+    out
+}
+
+/// Each run of `LONG_PAUSE_FRAMES` or more silent frames keeps only `KEEP_PAUSE_FRAMES` at
+/// each end.
+fn cut_long_pauses(audio: &[f32]) -> Vec<f32> {
+    let frames: Vec<&[f32]> = audio.chunks(FRAME).collect();
+    let silent: Vec<bool> = frames.iter().map(|f| !frame_is_speech(f)).collect();
+    let mut out = Vec::with_capacity(audio.len());
+    let mut i = 0;
+    while i < frames.len() {
+        if !silent[i] {
+            out.extend_from_slice(frames[i]);
+            i += 1;
+            continue;
+        }
+        let run_end = (i..frames.len())
+            .find(|&j| !silent[j])
+            .unwrap_or(frames.len());
+        let run = run_end - i;
+        if run >= LONG_PAUSE_FRAMES {
+            for frame in &frames[i..i + KEEP_PAUSE_FRAMES] {
+                out.extend_from_slice(frame);
+            }
+            for frame in &frames[run_end - KEEP_PAUSE_FRAMES..run_end] {
+                out.extend_from_slice(frame);
+            }
+        } else {
+            for frame in &frames[i..run_end] {
+                out.extend_from_slice(frame);
+            }
+        }
+        i = run_end;
+    }
+    out
+}
+
+/// The https agent for the downloads: the system's TLS (Security.framework), and
+/// `AgentBuilder::new()`, which reads no proxy settings from the environment.
+fn download_agent(log: &dyn Fn(&str)) -> ureq::Agent {
+    let mut builder = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(30))
+        .timeout_read(Duration::from_secs(60))
+        .user_agent(concat!("phonon/", env!("CARGO_PKG_VERSION")));
+    match native_tls::TlsConnector::new() {
+        Ok(connector) => builder = builder.tls_connector(Arc::new(connector)),
+        Err(_) => log("system TLS is unavailable"),
+    }
+    builder.build()
+}
+
+/// Kill a `llama-server` an earlier, crashed engine left running (its pid in `pidfile`), so
+/// two copies of the model never sit in memory. Only a process whose command line names
+/// `llama-server` is signalled; a pid since reused by anything else is left alone.
+fn kill_stale_server(pidfile: &Path, log: &dyn Fn(&str)) {
+    let Ok(text) = std::fs::read_to_string(pidfile) else {
+        return;
+    };
+    let _ = std::fs::remove_file(pidfile);
+    #[cfg(unix)]
+    {
+        let Ok(pid) = text.trim().parse::<u32>() else {
+            return;
+        };
+        if pid <= 1 || pid as i32 == std::process::id() as i32 || !process_exists(pid) {
+            return;
+        }
+        let command = std::process::Command::new("/bin/ps")
+            .args(["-o", "command=", "-p", &pid.to_string()])
+            .output()
+            .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+            .unwrap_or_default();
+        if !command.contains("llama-server") {
+            log(&format!(
+                "pidfile names pid {pid}, not a llama-server: left alone"
+            ));
+            return;
+        }
+        log(&format!(
+            "stopping llama-server pid {pid} left by an earlier run"
+        ));
+        signal(pid, libc::SIGCONT);
+        signal(pid, libc::SIGTERM);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while process_exists(pid) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        if process_exists(pid) {
+            signal(pid, libc::SIGKILL);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (text, log);
+}
+
+#[cfg(unix)]
+fn process_exists(pid: u32) -> bool {
+    // SAFETY: kill(2) with signal 0 only checks that the pid exists.
+    unsafe { libc::kill(pid as i32, 0) == 0 }
+}
+
+#[cfg(unix)]
+fn signal(pid: u32, sig: i32) {
+    // SAFETY: kill(2) has no memory effects; callers check what the pid is first.
+    unsafe {
+        libc::kill(pid as i32, sig);
+    }
+}
+
+/// Free, inactive, speculative and purgeable pages, as `MeetingCleanupMemory.availableBytes()`
+/// counts them in the bar: what the system can hand out now. None off macOS or on failure.
+pub fn available_memory_bytes() -> Option<u64> {
+    let out = std::process::Command::new("/usr/bin/vm_stat")
+        .output()
+        .ok()?;
+    parse_vm_stat(&String::from_utf8_lossy(&out.stdout))
+}
+
+fn parse_vm_stat(out: &str) -> Option<u64> {
+    let page: u64 = out
+        .split("page size of ")
+        .nth(1)?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()?;
+    let count = |label: &str| -> Option<u64> {
+        out.lines()
+            .find_map(|line| line.trim().strip_prefix(label))
+            .and_then(|rest| rest.trim().trim_end_matches('.').parse().ok())
+    };
+    let pages = count("Pages free:")?
+        + count("Pages inactive:")?
+        + count("Pages speculative:")?
+        + count("Pages purgeable:").unwrap_or(0);
+    Some(pages * page)
+}
+
+#[cfg(test)]
+#[path = "gemma_tests.rs"]
+mod tests;

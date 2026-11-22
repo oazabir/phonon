@@ -10,8 +10,20 @@ unexpected_cfgs = { level = "warn", check-cfg = ["cfg(phonon_bundle)"] }
 
 [dependencies]
 anyhow.workspace = true
+# The Gemma downloads are https: native-tls is Security.framework on macOS (as in phonon-win).
+native-tls = "0.2"
 phonon-asr = { path = "../phonon-asr" }
 phonon-audio = { path = "../phonon-audio" }
+phonon-fetch = { path = "../phonon-fetch" }
+phonon-gemma = { path = "../phonon-gemma" }
 phonon-llm = { path = "../phonon-llm" }
 serde.workspace = true
 serde_json.workspace = true
+ureq = { version = "2", default-features = false, features = ["json", "native-tls"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+base64 = "0.22"
+phonon-gemma = { path = "../phonon-gemma", features = ["test-support"] }

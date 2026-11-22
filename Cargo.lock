@@ -2781,11 +2781,17 @@ name = "phonon-core"
 version = "1.0.0"
 dependencies = [
  "anyhow",
+ "base64",
+ "libc",
+ "native-tls",
  "phonon-asr",
  "phonon-audio",
+ "phonon-fetch",
+ "phonon-gemma",
  "phonon-llm",
  "serde",
  "serde_json",
+ "ureq",
 ]
 
 [[package]]

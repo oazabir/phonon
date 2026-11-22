@@ -92,6 +92,19 @@ impl GemmaServer {
         self.child.as_ref().map(Child::id)
     }
 
+    /// True while the child runs. An exited child is reaped here and the handle forgets it, so
+    /// a caller can re-check after `/health` answered (another process could hold the port).
+    pub fn is_running(&mut self) -> bool {
+        match self.child.as_mut().map(Child::try_wait) {
+            Some(Ok(None)) => true,
+            Some(_) => {
+                self.child = None;
+                false
+            }
+            None => false,
+        }
+    }
+
     /// Freezes (SIGSTOP) or resumes (SIGCONT) the server so it takes no CPU or GPU while paused.
     /// A no-op off unix, and when the child is gone.
     pub fn set_paused(&self, paused: bool) {
@@ -268,6 +281,29 @@ mod tests {
         assert!(alive(pid));
         drop(server);
         assert!(!alive(pid), "llama-server must not outlive its handle");
+    }
+
+    #[test]
+    fn is_running_notices_a_child_that_died() {
+        let dir = scratch("running");
+        let fake = FakeHttp::with_content("x");
+        let p = paths(fake_llama_server_script(&dir), &dir);
+        let mut server = GemmaServer::start(&p, fake.port(), Duration::from_secs(10)).unwrap();
+        assert!(server.is_running());
+        let pid = server.pid().unwrap();
+        unsafe {
+            libc::kill(pid as i32, libc::SIGKILL);
+        }
+        let wait = Instant::now();
+        while server.is_running() {
+            assert!(
+                wait.elapsed() < Duration::from_secs(5),
+                "never noticed the exit"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(server.pid(), None, "reaped and forgotten");
+        server.stop(); // nothing left to stop
     }
 
     #[test]
