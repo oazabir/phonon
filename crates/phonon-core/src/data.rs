@@ -656,8 +656,24 @@ impl SettingsFile {
     }
 }
 
+/// Phonon's data folder: `~/Library/Application Support/Phonon`, or `PHONON_DATA_ROOT` when it is
+/// set (a developer check runs a real engine on a scratch folder, away from the user's data; the
+/// sidecars honour the same variable, sidecar/cache_gc.py).
 pub fn app_support_dir() -> Result<PathBuf> {
-    let home = std::env::var_os("HOME").context("HOME is not set")?;
+    data_root(
+        std::env::var_os("PHONON_DATA_ROOT"),
+        std::env::var_os("HOME"),
+    )
+}
+
+fn data_root(
+    overridden: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+) -> Result<PathBuf> {
+    if let Some(root) = overridden.filter(|root| !root.is_empty()) {
+        return Ok(PathBuf::from(root));
+    }
+    let home = home.context("HOME is not set")?;
     Ok(PathBuf::from(home)
         .join("Library")
         .join("Application Support")
@@ -1327,9 +1343,28 @@ mod local_refiner_tests {
 #[cfg(test)]
 mod tests {
     use super::{
-        extract_transcript_payload, safe_polish_output, DictionaryEntry, DictionaryFile,
+        data_root, extract_transcript_payload, safe_polish_output, DictionaryEntry, DictionaryFile,
         SettingsFile,
     };
+    use std::path::PathBuf;
+
+    #[test]
+    fn the_data_root_is_application_support_unless_overridden() {
+        let home = Some("/Users/someone".into());
+        assert_eq!(
+            data_root(None, home.clone()).unwrap(),
+            PathBuf::from("/Users/someone/Library/Application Support/Phonon")
+        );
+        assert_eq!(
+            data_root(Some("".into()), home.clone()).unwrap(),
+            PathBuf::from("/Users/someone/Library/Application Support/Phonon")
+        );
+        assert_eq!(
+            data_root(Some("/tmp/check-root".into()), home).unwrap(),
+            PathBuf::from("/tmp/check-root")
+        );
+        assert!(data_root(None, None).is_err());
+    }
 
     fn entry(phrase: &str, replacement: Option<&str>) -> DictionaryEntry {
         DictionaryEntry {

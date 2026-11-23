@@ -177,3 +177,14 @@ def test_does_nothing_without_the_pinned_snapshot(tmp_path):
     assert prune_revisions(REPO, "main", {OLD}, str(tmp_path)) == ([], 0)
     assert prune_revisions("Org/missing", NEW, {OLD}, str(tmp_path)) == ([], 0)
     assert prune_revisions(REPO, NEW, {NEW}, str(tmp_path)) == ([], 0)
+
+
+def test_the_data_folder_follows_phonon_data_root(monkeypatch, tmp_path):
+    from sidecar.cache_gc import phonon_data_dir
+
+    monkeypatch.setenv("PHONON_DATA_ROOT", str(tmp_path))
+    assert phonon_data_dir() == str(tmp_path)
+    monkeypatch.setenv("PHONON_DATA_ROOT", "")
+    monkeypatch.setenv("HOME", "/Users/someone")
+    monkeypatch.setattr("sys.platform", "darwin")
+    assert phonon_data_dir() == "/Users/someone/Library/Application Support/Phonon"

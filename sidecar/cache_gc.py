@@ -27,7 +27,11 @@ MANIFEST_NAME = "model-cache.json"
 
 def phonon_data_dir() -> str | None:
     """Phonon's data folder, the one the engine and the app use
-    (phonon-core `app_support_dir`). The sidecars run on macOS only."""
+    (phonon-core `app_support_dir`): PHONON_DATA_ROOT when it is set (a developer check on a
+    scratch folder). The sidecars run on macOS only."""
+    root = os.environ.get("PHONON_DATA_ROOT")
+    if root:
+        return root
     if sys.platform != "darwin":
         return None
     home = os.environ.get("HOME")

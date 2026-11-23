@@ -256,6 +256,9 @@ fn a_span_runs_one_request_per_clip_and_shifts_times_into_span_seconds() {
     assert_eq!(sentences[0]["text"], "আমি ভালো আছি।");
     assert_eq!(sentences[1]["text"], "তুমি কেমন আছো?");
     assert!(sentences.iter().all(|s| s.get("suspect").is_none()));
+    assert_eq!(body["clips"], 2);
+    assert_eq!(body["retried"], 0);
+    assert_eq!(body["retry_reasons"], serde_json::json!({}));
     assert!(sentences
         .windows(2)
         .all(|w| w[0]["end"].as_f64() <= w[1]["start"].as_f64()));
@@ -307,6 +310,10 @@ fn a_looping_answer_is_retried_once_then_flagged_suspect() {
     assert_eq!(sentences.len(), 1, "{body}");
     assert_eq!(sentences[0]["text"], "আমি", "a loop keeps its cut text");
     assert_eq!(sentences[0]["suspect"], true);
+    // counts only: one clip, asked again because it looped
+    assert_eq!(body["clips"], 1);
+    assert_eq!(body["retried"], 1);
+    assert_eq!(body["retry_reasons"], serde_json::json!({"loop": 1}));
 }
 
 #[test]
@@ -1000,6 +1007,21 @@ fn vm_stat_available_counts_free_inactive_speculative_and_purgeable() {
         Some((4553 + 194_448 + 18_858 + 7) * 16_384)
     );
     assert_eq!(parse_vm_stat("garbage"), None);
+}
+
+#[test]
+fn only_an_explicit_off_turns_the_memory_gate_off() {
+    assert!(memory_gate_off(Some("off")));
+    for value in [
+        None,
+        Some(""),
+        Some("0"),
+        Some("false"),
+        Some("OFF"),
+        Some("on"),
+    ] {
+        assert!(!memory_gate_off(value), "{value:?}");
+    }
 }
 
 #[test]

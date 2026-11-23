@@ -147,10 +147,17 @@ pub type FetchFn = fn(
 
 impl HostConfig {
     /// This Mac: its memory, the real clock, stderr (the engine log).
+    /// `PHONON_GEMMA_MEMORY_GATE=off` (a developer measurement on a busy Mac, never set by the
+    /// app) treats the available memory as unknown, so the gate lets every job run.
     pub fn this_mac() -> HostConfig {
+        let gate_off = memory_gate_off(std::env::var("PHONON_GEMMA_MEMORY_GATE").ok().as_deref());
         HostConfig {
             physical_memory: crate::physical_memory_bytes(),
-            available_memory: Box::new(available_memory_bytes),
+            available_memory: if gate_off {
+                Box::new(|| None)
+            } else {
+                Box::new(available_memory_bytes)
+            },
             clock: Clock::real(),
             port: None,
             // Loading 3.2 GB from a cold disk.
@@ -888,8 +895,13 @@ impl Worker {
         let clips = prepare_clips(&samples, &planned);
         let mut out = Vec::new();
         let mut suspect_count = 0;
+        // Clips whose first answer failed a guard (and were asked again), by the guard's reason.
+        let mut retried: std::collections::BTreeMap<&'static str, u32> = Default::default();
         for clip in &clips {
-            let (text, suspect) = self.transcribe(clip, code)?;
+            let (text, suspect, retry) = self.transcribe(clip, code)?;
+            if let Some(reason) = retry {
+                *retried.entry(reason_name(reason)).or_default() += 1;
+            }
             let Some(text) = text else { continue };
             let from = clip.start as f64 / RATE as f64;
             let to = clip.end as f64 / RATE as f64;
@@ -907,9 +919,10 @@ impl Worker {
             }
         }
         self.log(&format!(
-            "span {}: {} clips, {} sentences ({} suspect), {:.1} s of audio in {} ms",
+            "span {}: {} clips ({} retried), {} sentences ({} suspect), {:.1} s of audio in {} ms",
             request.id,
             clips.len(),
+            retried.values().sum::<u32>(),
             out.len(),
             suspect_count,
             audio.seconds,
@@ -922,12 +935,20 @@ impl Worker {
             "seconds": started.elapsed().as_secs_f64(),
             "model": MODEL_LABEL,
             "language": code,
+            "clips": clips.len(),
+            "retried": retried.values().sum::<u32>(),
+            "retry_reasons": retried,
         }))
     }
 
-    /// One clip's text and whether it is suspect: the guarded answer, or after a failed guard
-    /// one retry with the stricter prompt, else what `kept_after_failed_retry` keeps.
-    fn transcribe(&mut self, clip: &PreparedClip, code: &str) -> Result<(Option<String>, bool)> {
+    /// One clip's text, whether it is suspect, and why its first answer was asked again (None:
+    /// it passed): the guarded answer, or after a failed guard one retry with the stricter
+    /// prompt, else what `kept_after_failed_retry` keeps.
+    fn transcribe(
+        &mut self,
+        clip: &PreparedClip,
+        code: &str,
+    ) -> Result<(Option<String>, bool, Option<guard::Reason>)> {
         let script = language(code).map_or(Script::Latin, |l| l.script);
         let clip_s = (clip.end - clip.start) as f32 / RATE as f32;
         let max_tokens = ((clip_s * 12.0).ceil() as u32).max(1);
@@ -938,19 +959,20 @@ impl Worker {
         })?;
         let first_verdict = guard::check(&first, script, clip_s);
         if first_verdict.ok {
-            return Ok((Some(first_verdict.text), false));
+            return Ok((Some(first_verdict.text), false, None));
         }
+        let reason = first_verdict.reason;
         let strict = strict_prompt(code);
         let retry = self.ask(|base, timeout| {
             client::transcribe_clip(base, &wav, &strict, max_tokens, timeout)
         })?;
         let retry_verdict = guard::check(&retry, script, clip_s);
         if retry_verdict.ok {
-            return Ok((Some(retry_verdict.text), false));
+            return Ok((Some(retry_verdict.text), false, reason));
         }
         let kept = kept_after_failed_retry(&first, &first_verdict)
             .or_else(|| kept_after_failed_retry(&retry, &retry_verdict));
-        Ok((kept, true))
+        Ok((kept, true, reason))
     }
 
     /// Download the runtime and the model where missing, with `downloading` progress.
@@ -1013,6 +1035,16 @@ impl Worker {
         }
         self.log(&format!("downloaded in {} s", started.elapsed().as_secs()));
         self.send_state(None, "");
+    }
+}
+
+/// A guard reason as a span answer counts it (`retry_reasons`).
+fn reason_name(reason: guard::Reason) -> &'static str {
+    match reason {
+        guard::Reason::Loop => "loop",
+        guard::Reason::WrongScript => "wrong_script",
+        guard::Reason::OverCap => "over_cap",
+        guard::Reason::Empty => "empty",
     }
 }
 
@@ -1377,6 +1409,11 @@ pub fn available_memory_bytes() -> Option<u64> {
         .output()
         .ok()?;
     parse_vm_stat(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// `PHONON_GEMMA_MEMORY_GATE`: only the exact value `off` turns the gate off.
+fn memory_gate_off(value: Option<&str>) -> bool {
+    value == Some("off")
 }
 
 fn parse_vm_stat(out: &str) -> Option<u64> {
