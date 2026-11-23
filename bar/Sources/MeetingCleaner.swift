@@ -46,6 +46,7 @@ final class MeetingCleaner {
     /// Gemma meetings waiting for the model; `gemmaStateChanged()` lines them up again.
     private var parked: [URL] = []
     private var currentID: String?
+    private var currentDirectory: URL?
     /// The running meeting's language code.
     private var currentLanguage = MeetingLanguages.defaultCode
     /// The engine's last refusal in the running Gemma meeting (its own words).
@@ -64,9 +65,51 @@ final class MeetingCleaner {
     var isAvailable: Bool { environment.available() }
     private var currentUsesGemma: Bool { currentLanguage != MeetingLanguages.defaultCode }
     /// A Gemma meeting needs only the engine and the model: the engine holds its requests during
-    /// a dictation itself.
+    /// a dictation itself. Nothing runs while the user paused the processing.
     private var runnable: Bool {
-        currentUsesGemma ? engineReady && environment.gemmaReady() : dictationQuiet && engineReady
+        guard !isPaused else { return false }
+        return currentUsesGemma ? engineReady && environment.gemmaReady() : dictationQuiet && engineReady
+    }
+
+    /// The user paused the processing (the progress panel): no chunk starts (the adapter runtime
+    /// is SIGSTOPped as during a dictation), and a Gemma chunk that comes back "released" is
+    /// asked again at Resume, counting as no failure.
+    var isPaused = false {
+        didSet { if isPaused != oldValue { applyGate() } }
+    }
+
+    /// Stop: the meeting's cleanup is cancelled for now, with nothing handed on to the action
+    /// step. Its progress file keeps the chunks done and gets the user-stopped marker, so
+    /// `resumePending` leaves it; the Notes button cleans it again from there.
+    func stop(meetingID id: String) {
+        if currentID == id {
+            task?.cancel()
+            task = nil
+            runtime?.setPaused(false)
+            runtime?.stop()
+            runtime = nil
+            if let directory = currentDirectory { markStopped(directory) }
+            NSLog("phonon meeting cleanup: \(id) stopped by the user")
+            currentID = nil
+            currentDirectory = nil
+            jobs[id] = nil
+            releaseWaiters()  // the cancelled task leaves its gate
+            startNext()
+            return
+        }
+        let lined = (waiting + parked).first { $0.lastPathComponent == id }
+        waiting.removeAll { $0.lastPathComponent == id }
+        parked.removeAll { $0.lastPathComponent == id }
+        guard let directory = lined else { return }
+        markStopped(directory)
+        jobs[id] = nil
+    }
+
+    private func markStopped(_ directory: URL) {
+        let output = outputDirectory(directory)
+        var progress = MeetingCleanupProgress.load(from: output) ?? MeetingCleanupProgress()
+        progress.error = MeetingProcessingText.stopped
+        try? progress.save(to: output)
     }
 
     /// Whether a meeting in `language` can be cleaned on this Mac.
@@ -191,6 +234,7 @@ final class MeetingCleaner {
                 continue
             }
             currentID = directory.lastPathComponent
+            currentDirectory = directory
             currentLanguage = language
             task = Task { [weak self] in
                 await self?.run(directory)
@@ -204,6 +248,7 @@ final class MeetingCleaner {
         runtime = nil
         jobs[id] = job
         currentID = nil
+        currentDirectory = nil
         task = nil
         startNext()
         if case .failed = job { onFailed?(id) }
@@ -265,6 +310,9 @@ final class MeetingCleaner {
                 return GemmaCleanupValidator.check(chunk, output: text, language: language)
             } catch EngineLlmError.engineStopped {
                 if Task.isCancelled { return nil }
+            } catch EngineLlmError.engine(let message) where message == MeetingProcessingText.released && isPaused {
+                // the user's Pause unloaded the model under this chunk: asked again at Resume
+                if Task.isCancelled { return nil }
             } catch {
                 if Task.isCancelled { return nil }
                 if case EngineLlmError.engine(let message) = error {
@@ -279,6 +327,8 @@ final class MeetingCleaner {
     }
 
     private func run(_ directory: URL) async {
+        // stopped before this task began: its progress file already holds the marker
+        if Task.isCancelled { return }
         let id = directory.lastPathComponent
         let output = outputDirectory(directory)
         let started = Date()
@@ -331,7 +381,8 @@ final class MeetingCleaner {
         let finished = Set(progress.results.map(\.chunk))
         for chunk in chunks where !finished.contains(chunk.index) {
             let chunkStarted = Date()
-            guard var outcome = await answer(chunk, runtime: made.runtime, id: id, output: output, progress: progress)
+            guard var outcome = await answer(chunk, runtime: made.runtime, id: id, output: output, progress: progress),
+                !Task.isCancelled
             else { return }
             var retried: String?
             // Second pass (GOAL N13): a rejected answer is asked again as two halves, each
@@ -341,7 +392,8 @@ final class MeetingCleaner {
             {
                 guard
                     let first = await answer(halves.0, runtime: made.runtime, id: id, output: output, progress: progress),
-                    let second = await answer(halves.1, runtime: made.runtime, id: id, output: output, progress: progress)
+                    let second = await answer(halves.1, runtime: made.runtime, id: id, output: output, progress: progress),
+                    !Task.isCancelled
                 else { return }
                 retried = reason
                 outcome = CleanupOutcome.combine(first, second, halves: halves, original: reason, chunk: chunk)

@@ -519,6 +519,7 @@ final class MeetingActions {
     private var waiting: [URL] = []
     private var parked: [URL] = []
     private var currentID: String?
+    private var currentDirectory: URL?
     private var task: Task<Void, Never>?
     private var engineReady = false
     private var gateWaiters: [CheckedContinuation<Void, Never>] = []
@@ -529,7 +530,44 @@ final class MeetingActions {
     }
 
     var isIdle: Bool { currentID == nil && waiting.isEmpty && parked.isEmpty }
-    private var runnable: Bool { engineReady && gemmaReady() }
+    private var runnable: Bool { !isPaused && engineReady && gemmaReady() }
+
+    /// The user paused the processing (the progress panel): no window starts, and a window that
+    /// comes back "released" is asked again at Resume, counting as no failure.
+    var isPaused = false {
+        didSet { if isPaused != oldValue { applyGate() } }
+    }
+
+    /// Stop: the meeting's action-item job is cancelled for now. Its progress file keeps the
+    /// windows done and gets the user-stopped marker, so `resumePending` leaves it; the Notes
+    /// button runs it again from there.
+    func stop(meetingID id: String) {
+        if currentID == id {
+            task?.cancel()
+            task = nil
+            if let directory = currentDirectory { markStopped(directory) }
+            NSLog("phonon meeting actions: \(id) stopped by the user")
+            currentID = nil
+            currentDirectory = nil
+            jobs[id] = nil
+            releaseWaiters()  // the cancelled task leaves its gate
+            startNext()
+            return
+        }
+        let lined = (waiting + parked).first { $0.lastPathComponent == id }
+        waiting.removeAll { $0.lastPathComponent == id }
+        parked.removeAll { $0.lastPathComponent == id }
+        guard let directory = lined else { return }
+        markStopped(directory)
+        jobs[id] = nil
+    }
+
+    private func markStopped(_ directory: URL) {
+        let output = outputDirectory(directory)
+        var progress = MeetingActionsProgress.load(from: output) ?? MeetingActionsProgress()
+        progress.error = MeetingProcessingText.stopped
+        try? progress.save(to: output)
+    }
 
     /// Find the action items of the meeting in `directory` (after its cleanup, a resume, or a
     /// Notes button). Nothing when it has them already or has no turns. An English meeting is
@@ -618,6 +656,7 @@ final class MeetingActions {
                 continue
             }
             currentID = directory.lastPathComponent
+            currentDirectory = directory
             task = Task { [weak self] in await self?.run(directory) }
             return
         }
@@ -626,6 +665,7 @@ final class MeetingActions {
     private func done(_ id: String, job: MeetingActionsJob?) {
         jobs[id] = job
         currentID = nil
+        currentDirectory = nil
         task = nil
         startNext()
     }
@@ -709,6 +749,9 @@ final class MeetingActions {
                 if Task.isCancelled { return nil }
             } catch EngineLlmError.notReady {
                 if Task.isCancelled { return nil }
+            } catch EngineLlmError.engine(let message) where message == MeetingProcessingText.released && isPaused {
+                // the user's Pause unloaded the model under this window: asked again at Resume
+                if Task.isCancelled { return nil }
             } catch EngineLlmError.engine(let message) {
                 return Task.isCancelled ? nil : .failed(message)
             } catch {
@@ -718,6 +761,8 @@ final class MeetingActions {
     }
 
     private func run(_ directory: URL) async {
+        // stopped before this task began: its progress file already holds the marker
+        if Task.isCancelled { return }
         let id = directory.lastPathComponent
         let output = outputDirectory(directory)
         let started = Date()

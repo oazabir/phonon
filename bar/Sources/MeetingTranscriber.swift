@@ -68,6 +68,53 @@ final class MeetingTranscriber {
 
     var isIdle: Bool { current == nil && waiting.isEmpty && parked.isEmpty }
 
+    /// The user paused the processing (the progress panel): no span is sent and no meeting
+    /// starts; a span in flight that comes back "released" is put back. Clearing it sends the
+    /// span at the saved cursor.
+    var isPaused = false {
+        didSet {
+            guard isPaused != oldValue, !isPaused else { return }
+            if current == nil { startNext() } else { sendNextSpan() }
+        }
+    }
+
+    /// Stop: the meeting's remaining transcription is cancelled for now. Its progress file keeps
+    /// the cursor and gets the user-stopped marker (`MeetingProcessingText.stopped` as its
+    /// error), so `resumePending` leaves it and Notes offers Transcribe, which goes on from the
+    /// cursor. A queued or parked meeting is taken out of line the same way. A re-transcription
+    /// ends as a failed one does: the old transcript stays and the staged run is dropped.
+    func stop(meetingID id: String) {
+        if let job = current, job.id == id {
+            var progress = job.progress
+            progress.error = MeetingProcessingText.stopped
+            if replacing.contains(id) {
+                endReplacement(job.directory)
+            } else {
+                try? progress.save(to: job.output)
+            }
+            NSLog("phonon meeting transcript: \(id) stopped by the user after \(job.spans) spans")
+            current = nil
+            jobs[id] = nil
+            startNext()
+            return
+        }
+        let lined = (waiting + parked).first { $0.lastPathComponent == id }
+        waiting.removeAll { $0.lastPathComponent == id }
+        parked.removeAll { $0.lastPathComponent == id }
+        guard let directory = lined else { return }
+        if replacing.contains(id) {
+            endReplacement(directory)
+        } else {
+            let output = outputDirectory(directory)
+            var progress = MeetingTranscriptProgress.load(from: output) ?? MeetingTranscriptProgress()
+            progress.error = MeetingProcessingText.stopped
+            try? FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
+            try? progress.save(to: output)
+        }
+        NSLog("phonon meeting transcript: \(id) taken out of line by the user")
+        jobs[id] = nil
+    }
+
     /// Transcribe the meeting in `directory` (after its recording stopped, or from the Notes
     /// button), resuming from its progress file when there is one.
     ///
@@ -147,7 +194,7 @@ final class MeetingTranscriber {
     }
 
     private func startNext() {
-        guard current == nil, !waiting.isEmpty else { return }
+        guard current == nil, !isPaused, !waiting.isEmpty else { return }
         let directory = waiting.removeFirst()
         let id = directory.lastPathComponent
         let output = output(for: directory)
@@ -219,6 +266,11 @@ final class MeetingTranscriber {
                 track: track, chunks: chunks(track, of: job.metadata),
                 cursor: job.progress[track].cursor, rate: job.metadata.sampleRate)
             {
+                // paused: the span goes at Resume, from this cursor
+                guard !isPaused else {
+                    current = job
+                    return
+                }
                 let spanID = "\(job.id):\(track.rawValue):\(span.startSample)"
                 job.inFlight = (spanID, span)
                 current = job
@@ -260,6 +312,12 @@ final class MeetingTranscriber {
         else { return }
         job.inFlight = nil
         if let error = ev["error"] as? String {
+            if isPaused && error == MeetingProcessingText.released {
+                // the user's Pause unloaded the model under this span: it goes again at Resume
+                NSLog("phonon meeting transcript: \(job.id) span put back (paused)")
+                current = job
+                return
+            }
             fail(job, message: error)
             return
         }

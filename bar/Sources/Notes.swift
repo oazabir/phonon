@@ -585,7 +585,7 @@ struct NoteDetail: View {
         case .recording:
             Text("Recording. The transcript is made when the meeting ends.")
                 .foregroundStyle(EmberTheme.mute)
-        case .notTranscribed, .failed:
+        case .notTranscribed, .failed, .stopped:
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 12) {
                     Button("Transcribe", action: onTranscribe)
@@ -594,7 +594,9 @@ struct NoteDetail: View {
                     MeetingLanguageMenu(title: "Transcribe in…", onPick: onTranscribeIn)
                     Text("No transcript yet.").foregroundStyle(EmberTheme.mute)
                 }
-                if case .failed(let message) = transcript {
+                if transcript == .stopped {
+                    Text(MeetingProcessingText.stopped).font(.system(size: 12.5)).foregroundStyle(EmberTheme.mute)
+                } else if case .failed(let message) = transcript {
                     Text("The last try stopped: \(message)")
                         .font(.system(size: 12.5))
                         .foregroundStyle(EmberTheme.warm)

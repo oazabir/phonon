@@ -346,6 +346,9 @@ enum NoteTranscriptState: Equatable {
     case recording
     /// Never transcribed (a meeting from before transcripts, or one never started).
     case notTranscribed
+    /// The user stopped it from the progress panel ("do it later"): Transcribe goes on from its
+    /// cursor.
+    case stopped
     case failed(String)
 
     static func resolve(
@@ -359,7 +362,9 @@ enum NoteTranscriptState: Equatable {
         case .waitingForModel: return .waitingForModel
         case .running(let progress): return .transcribing(progress: progress)
         case .failed(let message): return .failed(message)
-        case nil: return savedError.map { .failed($0) } ?? .notTranscribed
+        case nil:
+            if savedError == MeetingProcessingText.stopped { return .stopped }
+            return savedError.map { .failed($0) } ?? .notTranscribed
         }
     }
 }

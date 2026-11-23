@@ -31,6 +31,12 @@ final class GemmaModelLink: ObservableObject {
     @Published private(set) var state: GemmaState = .unknown
     /// The engine's last note with the state ("Waiting for memory", an error's text).
     @Published private(set) var message = ""
+    /// The engine's memory reading while a Gemma job waits or runs (its `memory` object); nil
+    /// when the last status carried none (the host is idle) or the engine is gone.
+    @Published private(set) var memory: GemmaMemory?
+    /// When `memory` came.
+    private(set) var memoryAt: Date?
+    var now: () -> Date = Date.init
     /// Sends a command to the engine.
     var send: (([String: Any]) -> Void)?
     /// The state changed to a different one (a download's progress step counts).
@@ -60,12 +66,17 @@ final class GemmaModelLink: ObservableObject {
     /// The engine went away: nothing is known until it is back and asked again.
     func engineStopped() {
         message = ""
+        memory = nil
+        memoryAt = nil
         state = .unknown
     }
 
     func handle(_ event: [String: Any]) {
         guard let parsed = Self.parse(event) else { return }
         message = parsed.message
+        let reading = GemmaMemory.parse(event["memory"])
+        if reading != memory { memory = reading }
+        memoryAt = reading == nil ? nil : now()
         guard parsed.state != state else { return }
         state = parsed.state
         onStateChange?(parsed.state)

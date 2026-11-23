@@ -2438,6 +2438,12 @@ final class AppController: NSObject, NSApplicationDelegate {
     /// Action items and follow-ups after cleanup, on the same Gemma runtime.
     private lazy var meetingActions = MeetingActions(
         runtime: engineLlm, gemmaReady: { [weak self] in self?.gemmaLink.state == .ready })
+    /// The floating progress panel's state and its Pause, Resume and Stop (spec section 16).
+    private lazy var meetingProcessing = MeetingProcessingController(
+        transcriber: meetingTranscriber, cleaner: meetingCleaner, actions: meetingActions, link: gemmaLink,
+        monitor: MemoryPressureMonitor(),
+        describe: MeetingProcessingController.describe(meetings: appStore.meetingsDirectory))
+    private var meetingProgressPanel: MeetingProgressPanelController?
     private lazy var newMicrophones = NewMicrophoneController(store: appStore)
     private var meetingMenuItem: NSMenuItem?
     private let capsuleHover = CapsuleHoverWatch()
@@ -2546,12 +2552,23 @@ final class AppController: NSObject, NSApplicationDelegate {
         PromptTester.shared.isReady = { [weak self] in self?.enginesReady == true }
         meetingTranscriber.onJobsChanged = { [weak self] jobs in
             self?.appStore.meetingTranscription = jobs
+            self?.meetingProcessing.refresh()
         }
         appStore.meetingCleanupAvailable = meetingCleaner.isAvailable
-        meetingCleaner.onJobsChanged = { [weak self] jobs in self?.appStore.meetingCleanup = jobs }
+        meetingCleaner.onJobsChanged = { [weak self] jobs in
+            self?.appStore.meetingCleanup = jobs
+            self?.meetingProcessing.refresh()
+        }
         // Notes shows the action-items job; the file itself is reloaded by the pipeline's
         // `changed` when a job finishes or stops.
-        meetingActions.onJobsChanged = { [weak self] jobs in self?.appStore.actionJobs = jobs }
+        meetingActions.onJobsChanged = { [weak self] jobs in
+            self?.appStore.actionJobs = jobs
+            self?.meetingProcessing.refresh()
+        }
+        // The progress panel, top-right while a meeting is processed; Stop leaves the meeting
+        // in Notes with its marker, so Notes reloads.
+        meetingProcessing.onStopped = { [weak self] _ in self?.appStore.loadMeetings() }
+        meetingProgressPanel = MeetingProgressPanelController(controller: meetingProcessing, link: gemmaLink)
         appStore.onFindActions = { [weak self] directory in self?.meetingActions.enqueue(directory: directory) }
         // A finished transcript is then cleaned in the background, on the CPU, dictation first.
         MeetingPipeline.connect(
@@ -3013,6 +3030,7 @@ final class AppController: NSObject, NSApplicationDelegate {
         meetingCleaner.setEngineReady(false)
         meetingActions.setEngineReady(false)
         gemmaLink.engineStopped()
+        meetingProcessing.refresh()
         // completions in flight will not be answered; the cleaner asks again once it is back
         engineLlm.engineStopped()
         meetingCleaner.gemmaStateChanged()
@@ -3252,11 +3270,14 @@ final class AppController: NSObject, NSApplicationDelegate {
             meetingTranscriber.handle(ev)
         case "gemma":
             gemmaLink.handle(ev)
+            meetingProcessing.refresh()
         case "llm_complete":
             engineLlm.handle(ev)
         case "dictation":
             // the engine's meeting holds: meeting cleanup pauses while a dictation runs
             meetingCleaner.setDictationQuiet(ev["quiet"] as? Bool ?? false)
+            // and the progress panel says "Waiting while you dictate"
+            meetingProcessing.setDictationQuiet(ev["quiet"] as? Bool ?? false)
         case "error":
             let msg = ev["msg"] as? String ?? "error"
             if PromptTester.shared.handleError(id: ev["id"] as? String, message: msg) { return }
