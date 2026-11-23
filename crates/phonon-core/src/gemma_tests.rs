@@ -1603,3 +1603,148 @@ fn sigterm_kills_the_server_of_an_engine_within_a_second() {
     drop(host);
     assert!(!alive(again));
 }
+
+#[test]
+fn a_release_answers_the_gemma_spans_still_queued_in_the_engine() {
+    use crate::meeting::MeetingSpans;
+    let root = installed_root("release-queued");
+    let fake = FakeHttp::with_content("ঠিক আছে।");
+    let mut host = GemmaHost::with_config(root.clone(), config(&fake));
+    let chunks = chunks_of(&root, SR, &tone(2.0, 0.5, 220.0, SR), &[]);
+    let mut spans = MeetingSpans::default();
+    spans.push(gemma_span("held", chunks.clone(), 0, 2 * SR as i64, vec![]));
+    let parakeet = SpanRequest {
+        id: "parakeet".into(),
+        engine: SpanEngine::Parakeet,
+        ..gemma_span("parakeet", chunks, 0, 2 * SR as i64, vec![])
+    };
+    spans.push(parakeet);
+    // a dictation holds both back (the engine's pump: neither engine idle)
+    assert!(spans.next(false, false).is_none());
+    let answered = host.release_queued(&mut spans);
+    assert_eq!(answered.len(), 1);
+    match &answered[0] {
+        GemmaEvent::Span { id, body } => {
+            assert_eq!(id, "held");
+            assert_eq!(body["error"], RELEASED);
+        }
+        other => panic!("{other:?}"),
+    }
+    // the hold ends: only the Parakeet span is left, and no server is spawned
+    assert_eq!(
+        spans.next(true, true).map(|r| r.id),
+        Some("parakeet".into())
+    );
+    assert!(spans.finish(Some("parakeet")));
+    assert!(spans.next(true, true).is_none());
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(host
+        .poll()
+        .iter()
+        .all(|e| !matches!(e, GemmaEvent::Span { .. })));
+    assert_eq!(host.server_pid(), None, "the model never loads again");
+    assert!(fake.bodies().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_failed_server_start_fails_its_job_and_the_next_job_starts_the_server() {
+    let root = installed_root("startfail");
+    let runtime = root.join(assets::LLAMA_RUNTIME_MAC_ARM64.dir);
+    phonon_gemma::testing::fake_llama_server_failing_as_server(&runtime);
+    let fake = FakeHttp::with_content("ok");
+    fake.set_ready(false); // only the child's exit ends the start
+    let mut host = GemmaHost::with_config(root.clone(), config(&fake));
+    host.complete("a".into(), "s".into(), "u".into(), 8);
+    let error = completion(&mut host, "a").unwrap_err();
+    assert!(error.contains("exited before it was ready"), "{error}");
+    assert_eq!(host.status_json()["state"], "ready", "no sticky error");
+    assert_eq!(host.server_pid(), None);
+    fake.set_ready(true);
+    fake_llama_server_script(&runtime);
+    host.complete("b".into(), "s".into(), "u".into(), 8);
+    assert_eq!(completion(&mut host, "b"), Ok("ok".into()));
+    assert!(
+        host.server_pid().is_some(),
+        "the next job started the server"
+    );
+    assert_eq!(host.status_json()["state"], "ready");
+}
+
+#[test]
+fn a_panic_after_the_pid_publish_leaves_no_stale_pid_or_pidfile() {
+    let root = installed_root("panic-pid");
+    let fake = FakeHttp::with_content("ok");
+    fake.set_ready(false);
+    lock(&test_hooks::PANIC_AFTER_PID).push(root.clone());
+    let mut host = GemmaHost::with_config(root.clone(), config(&fake));
+    host.complete("a".into(), "s".into(), "u".into(), 8);
+    assert_eq!(completion(&mut host, "a"), Err(WORKER_FAILED.to_string()));
+    assert_eq!(host.server_pid(), None);
+    assert!(!root.join("logs/gemma-server.pid").exists());
+    lock(&test_hooks::PANIC_AFTER_PID).retain(|r| r != &root);
+}
+
+#[cfg(unix)]
+#[test]
+fn an_idle_host_wakes_up_on_no_timer() {
+    let root = installed_root("wakeups");
+    let fake = FakeHttp::with_content("ok");
+    let mut host = GemmaHost::with_config(root, config(&fake));
+    assert!(host.sampler.is_some());
+    std::thread::sleep(Duration::from_millis(1_000));
+    assert_eq!(host.shared.wakeups.load(Ordering::SeqCst), 0, "never used");
+    // a job runs (the sampler and the worker tick), then the server is released
+    host.complete("a".into(), "s".into(), "u".into(), 8);
+    completion(&mut host, "a").unwrap();
+    host.release();
+    wait_until(Duration::from_secs(5), || host.server_pid().is_none());
+    std::thread::sleep(Duration::from_millis(300));
+    let after = host.shared.wakeups.load(Ordering::SeqCst);
+    std::thread::sleep(Duration::from_millis(1_000));
+    assert_eq!(
+        host.shared.wakeups.load(Ordering::SeqCst),
+        after,
+        "idle again: no wake-ups"
+    );
+    let started = Instant::now();
+    drop(host);
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "a parked sampler still stops"
+    );
+}
+
+#[test]
+fn the_memory_gate_switch_logs_one_line_when_set() {
+    assert_eq!(memory_gate_notice(None), None);
+    let off = memory_gate_notice(Some("off")).unwrap();
+    assert_eq!(off.lines().count(), 1);
+    assert!(off.contains("off"), "{off}");
+    let fake = memory_gate_notice(Some("fake")).unwrap();
+    assert_eq!(fake.lines().count(), 1);
+    assert!(fake.contains("fake"), "{fake}");
+    assert_ne!(off, fake);
+    let other = memory_gate_notice(Some("ram=1")).unwrap();
+    assert!(!other.contains("ram=1"), "no values: {other}");
+}
+
+#[test]
+fn a_host_with_an_empty_data_root_is_unavailable_and_writes_nothing() {
+    let fake = FakeHttp::with_content("ok");
+    let mut host = GemmaHost::with_config(PathBuf::new(), config(&fake));
+    assert!(
+        host.worker.is_none() && host.sampler.is_none(),
+        "nothing runs"
+    );
+    let status = host.status_json();
+    assert_eq!(status["state"], "error");
+    assert_eq!(status["msg"], NO_DATA_ROOT);
+    host.fetch();
+    host.complete("a".into(), "s".into(), "u".into(), 8);
+    assert_eq!(completion(&mut host, "a"), Err(NO_DATA_ROOT.to_string()));
+    let relative = GemmaHost::with_config(PathBuf::from("Phonon"), config(&fake));
+    assert_eq!(relative.status_json()["state"], "error");
+    assert!(!Path::new("logs/gemma-server.pid").exists());
+    assert!(fake.bodies().is_empty());
+}

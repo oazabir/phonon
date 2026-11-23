@@ -1855,7 +1855,11 @@ pub fn run_engine_serve() -> Result<()> {
                     },
                     "gemma_status" => emit(&eng.gemma.status_json()),
                     "gemma_fetch" => eng.gemma.fetch(),
-                    "gemma_release" => eng.gemma.release(),
+                    "gemma_release" => {
+                        for ev in eng.gemma.release_queued(&mut eng.meeting_spans) {
+                            emit_engine_event(&ev.into_engine_event());
+                        }
+                    }
                     "llm_complete" => {
                         let text = |key: &str| {
                             v.get(key)

@@ -67,6 +67,9 @@ pub fn not_enough_memory(have: u64) -> String {
     )
 }
 pub const TOO_SMALL: &str = "Needs a Mac with 16 GB of memory";
+/// The state message of a host with no usable data root (`HOME` unset): no worker, no files.
+pub const NO_DATA_ROOT: &str =
+    "The meeting model is unavailable: Phonon could not find its Application Support folder";
 /// The answer of every job a `gemma_release` cut short (in flight or still queued): the bar
 /// puts the item back while its user paused or stopped the processing (spec section 16).
 pub const RELEASED: &str = "meeting model released";
@@ -193,6 +196,11 @@ impl HostConfig {
     /// check so a test can change it); a missing key is an unreadable input.
     pub fn this_mac() -> HostConfig {
         let mode = std::env::var("PHONON_GEMMA_MEMORY_GATE").ok();
+        let log: Arc<dyn Fn(&str) + Send + Sync> =
+            Arc::new(|line: &str| eprintln!("phonon engine: gemma: {line}"));
+        if let Some(notice) = memory_gate_notice(mode.as_deref()) {
+            log(&notice);
+        }
         let gate_off = memory_gate_off(mode.as_deref());
         let fake = mode.as_deref() == Some("fake");
         let fake_read = |key: &'static str| {
@@ -230,7 +238,7 @@ impl HostConfig {
             // One clip of at most 15 s, or one cleanup chunk.
             request_timeout: Duration::from_secs(180),
             idle_stop: IDLE_STOP,
-            log: Arc::new(|line: &str| eprintln!("phonon engine: gemma: {line}")),
+            log,
             fetch: phonon_fetch::fetch_component,
         }
     }
@@ -380,7 +388,12 @@ struct Shared {
     /// Memory readings, for the worker's gate and the host's status sampler.
     probe: Mutex<MemoryProbe>,
     /// A job is with the worker (waiting for memory or running): the sampler reports memory.
+    /// Changed only through `set_busy`, which wakes the parked sampler.
     busy: AtomicBool,
+    busy_gate: Mutex<()>,
+    busy_changed: Condvar,
+    /// Timed wake-ups of the worker and the sampler (an idle host has none).
+    wakeups: AtomicU64,
     paused: Mutex<bool>,
     unpaused: Condvar,
     stop: AtomicBool,
@@ -396,6 +409,31 @@ struct Shared {
 impl Shared {
     fn stopping(&self) -> bool {
         self.stop.load(Ordering::SeqCst)
+    }
+
+    fn set_busy(&self, busy: bool) {
+        let _gate = lock(&self.busy_gate);
+        self.busy.store(busy, Ordering::SeqCst);
+        self.busy_changed.notify_all();
+    }
+
+    /// Stop the worker's and the sampler's loops (a parked sampler wakes for it).
+    fn request_stop(&self) {
+        let _gate = lock(&self.busy_gate);
+        self.stop.store(true, Ordering::SeqCst);
+        self.busy_changed.notify_all();
+    }
+
+    /// Park until a job is with the worker or the host stops; true when busy.
+    fn wait_busy(&self) -> bool {
+        let mut gate = lock(&self.busy_gate);
+        while !self.busy.load(Ordering::SeqCst) && !self.stopping() {
+            gate = self
+                .busy_changed
+                .wait(gate)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        !self.stopping()
     }
 }
 
@@ -429,6 +467,9 @@ const WORKER_FAILED: &str = "the meeting model stopped unexpectedly; tap Retry";
 pub struct GemmaHost {
     root: PathBuf,
     too_small: bool,
+    /// The data root is not an absolute path (no home folder): every path under it would be
+    /// relative to the working directory, so the host runs nothing and writes nothing.
+    no_root: bool,
     /// Each job with the release epoch it was sent in.
     jobs: Option<mpsc::Sender<(Job, u64)>>,
     events: mpsc::Receiver<WorkerEvent>,
@@ -461,6 +502,10 @@ impl GemmaHost {
         let too_small = config
             .physical_memory
             .is_some_and(|bytes| bytes < MIN_PHYSICAL_MEMORY);
+        let no_root = !data_root.is_absolute();
+        if no_root {
+            (config.log)("no data root (HOME unset?): the meeting model is unavailable");
+        }
         let probe = MemoryProbe {
             available: std::mem::replace(&mut config.available_memory, Box::new(|| None)),
             pressure: std::mem::replace(&mut config.memory_pressure, Box::new(|| None)),
@@ -471,6 +516,9 @@ impl GemmaHost {
         let shared = Arc::new(Shared {
             probe: Mutex::new(probe),
             busy: AtomicBool::new(false),
+            busy_gate: Mutex::new(()),
+            busy_changed: Condvar::new(),
+            wakeups: AtomicU64::new(0),
             paused: Mutex::new(false),
             unpaused: Condvar::new(),
             stop: AtomicBool::new(false),
@@ -494,10 +542,14 @@ impl GemmaHost {
             last_job: Instant::now(),
             epoch: 0,
         };
-        let handle = std::thread::Builder::new()
-            .name("phonon-gemma".into())
-            .spawn(move || worker.run(jobs_rx))
-            .ok();
+        let handle = if no_root {
+            None
+        } else {
+            std::thread::Builder::new()
+                .name("phonon-gemma".into())
+                .spawn(move || worker.run(jobs_rx))
+                .ok()
+        };
         // the sampler reports for the worker's jobs: none without a worker
         let sampler = {
             let shared = Arc::clone(&shared);
@@ -513,6 +565,7 @@ impl GemmaHost {
         GemmaHost {
             root: data_root,
             too_small,
+            no_root,
             jobs: handle.as_ref().map(|_| jobs_tx),
             events: events_rx,
             worker: handle,
@@ -541,10 +594,10 @@ impl GemmaHost {
     /// Transcribe one meeting span on the worker: read its chunks, blank `mute`, plan clips,
     /// one request per clip. Answered by a `GemmaEvent::Span` with the same id.
     pub fn start_span(&mut self, request: SpanRequest) {
-        if self.too_small {
+        if let Some(error) = self.refusal() {
             self.ready.push(GemmaEvent::Span {
                 id: request.id,
-                body: json!({ "error": TOO_SMALL }),
+                body: json!({ "error": error }),
             });
             return;
         }
@@ -559,10 +612,10 @@ impl GemmaHost {
 
     /// `llm_complete`: a text-only completion on the same server, after any job before it.
     pub fn complete(&mut self, id: String, system: String, user: String, max_tokens: u32) {
-        if self.too_small {
+        if let Some(error) = self.refusal() {
             self.ready.push(GemmaEvent::LlmComplete {
                 id,
-                result: Err(TOO_SMALL.into()),
+                result: Err(error.into()),
             });
             return;
         }
@@ -580,9 +633,23 @@ impl GemmaHost {
         }
     }
 
+    /// Why this host takes no job at all (a Mac too small, no data root).
+    fn refusal(&self) -> Option<&'static str> {
+        if self.too_small {
+            Some(TOO_SMALL)
+        } else if self.no_root {
+            Some(NO_DATA_ROOT)
+        } else {
+            None
+        }
+    }
+
     pub fn status(&self) -> GemmaState {
         if self.too_small {
             return GemmaState::TooSmall;
+        }
+        if self.no_root {
+            return GemmaState::Error(NO_DATA_ROOT.into());
         }
         match &self.state {
             Some(state) => state.clone(),
@@ -622,7 +689,7 @@ impl GemmaHost {
     /// Download whatever of the runtime and model is missing (after the user agreed), reporting
     /// progress as `gemma` events. Never on a Mac too small for Gemma.
     pub fn fetch(&mut self) {
-        if self.too_small || self.outstanding.contains(&Pending::Fetch) {
+        if self.refusal().is_some() || self.outstanding.contains(&Pending::Fetch) {
             self.ready.push(GemmaEvent::Status(self.status_json()));
             return;
         }
@@ -638,6 +705,21 @@ impl GemmaHost {
         if let Some(jobs) = &self.jobs {
             let _ = jobs.send((Job::Release, epoch));
         }
+    }
+
+    /// `gemma_release` from the bar: `release`, and every Gemma span still queued in the engine
+    /// (held back by a dictation, or behind a busy host) is answered `RELEASED` too, so none
+    /// starts the model again after the hold ends.
+    pub fn release_queued(&mut self, spans: &mut crate::meeting::MeetingSpans) -> Vec<GemmaEvent> {
+        self.release();
+        spans
+            .drain_gemma()
+            .into_iter()
+            .map(|request| GemmaEvent::Span {
+                id: request.id,
+                body: json!({ "error": RELEASED }),
+            })
+            .collect()
     }
 
     /// While a dictation is under way: no new request goes to the server, and it is paused
@@ -674,7 +756,7 @@ impl GemmaHost {
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => {
                     // the worker is gone: so is the sampler's reason to run
-                    self.shared.stop.store(true, Ordering::SeqCst);
+                    self.shared.request_stop();
                     if self.jobs.take().is_some() {
                         (self.log)("worker thread ended; failing the jobs it owed");
                     }
@@ -708,9 +790,7 @@ impl GemmaHost {
         if let Some(at) = self.outstanding.iter().position(|p| p == pending) {
             self.outstanding.remove(at);
         }
-        self.shared
-            .busy
-            .store(!self.outstanding.is_empty(), Ordering::SeqCst);
+        self.shared.set_busy(!self.outstanding.is_empty());
         if self.outstanding.is_empty() {
             self.memory = None;
         }
@@ -721,8 +801,9 @@ impl GemmaHost {
     /// then the server is killed, which ends it; a download still running then is left to the
     /// process exit (its staged file is safe to abandon). Also run on drop.
     pub fn shutdown(&mut self) {
-        // set first, on every path: it also ends the memory sampler (within its 100 ms step)
-        self.shared.stop.store(true, Ordering::SeqCst);
+        // set first, on every path: it also ends the memory sampler (parked, or within its
+        // 100 ms step)
+        self.shared.request_stop();
         if let Some(sampler) = self.sampler.take() {
             let _ = sampler.join();
         }
@@ -741,16 +822,16 @@ impl GemmaHost {
             }
             worker.is_finished()
         };
-        let mut done = finished(&worker, Duration::from_secs(5));
+        let done = finished(&worker, Duration::from_secs(5));
         #[cfg(unix)]
-        if !done {
+        let done = done || {
             if let Some(pid) = self.server_pid() {
                 // Our own child, still owned by the worker: it reaps it once the request fails.
                 signal(pid, libc::SIGCONT);
                 signal(pid, libc::SIGKILL);
             }
-            done = finished(&worker, Duration::from_secs(1));
-        }
+            finished(&worker, Duration::from_secs(1))
+        };
         if done {
             let _ = worker.join();
         } else {
@@ -767,21 +848,26 @@ impl GemmaHost {
             .is_some_and(|jobs| jobs.send((job, epoch)).is_ok());
         if sent {
             self.outstanding.extend(pending);
-            self.shared
-                .busy
-                .store(!self.outstanding.is_empty(), Ordering::SeqCst);
+            self.shared.set_busy(!self.outstanding.is_empty());
         }
         sent
     }
 }
 
 /// The sampler thread: while a job is with the worker, one memory reading every
-/// `MEMORY_REPORT` (and at once when a job arrives) for the host's status; ends with the host.
+/// `MEMORY_REPORT` (and at once when a job arrives) for the host's status; parked while the
+/// host is idle; ends with the host.
 fn sample_memory(shared: &Shared, readings: &mpsc::Sender<MemoryReading>) {
     let step = Duration::from_millis(100);
     let mut since = MEMORY_REPORT;
     let mut was_busy = false;
     while !shared.stopping() {
+        if !shared.busy.load(Ordering::SeqCst) {
+            was_busy = false;
+            if !shared.wait_busy() {
+                return;
+            }
+        }
         let busy = shared.busy.load(Ordering::SeqCst);
         if busy && (since >= MEMORY_REPORT || !was_busy) {
             let reading = lock(&shared.probe).read();
@@ -795,6 +881,7 @@ fn sample_memory(shared: &Shared, readings: &mpsc::Sender<MemoryReading>) {
         }
         was_busy = busy;
         std::thread::sleep(step);
+        shared.wakeups.fetch_add(1, Ordering::SeqCst);
         since += step;
     }
 }
@@ -842,7 +929,13 @@ impl Worker {
         // stop it now, not at the next Gemma job.
         self.kill_stale();
         while !self.shared.stopping() {
-            match jobs.recv_timeout(Duration::from_millis(200)) {
+            // With no server there is nothing to follow or stop between jobs: block.
+            let next = if self.server.is_none() {
+                jobs.recv().map_err(|_| RecvTimeoutError::Disconnected)
+            } else {
+                jobs.recv_timeout(Duration::from_millis(200))
+            };
+            match next {
                 Ok((job, epoch)) => {
                     #[cfg(test)]
                     test_hooks::check(&job, test_hooks::Point::Worker);
@@ -861,7 +954,10 @@ impl Worker {
                     }
                     self.last_job = Instant::now();
                 }
-                Err(RecvTimeoutError::Timeout) => self.idle_tick(),
+                Err(RecvTimeoutError::Timeout) => {
+                    self.shared.wakeups.fetch_add(1, Ordering::SeqCst);
+                    self.idle_tick();
+                }
                 Err(RecvTimeoutError::Disconnected) => break,
             }
         }
@@ -890,7 +986,11 @@ impl Worker {
             }
             None => {}
         }
-        if self.server_paused {
+        if self.server.is_none() {
+            // a panic between the pid publish and `self.server = Some` (the child itself was
+            // dropped, so stopped, on the way out): no stale pid or pidfile may outlive it
+            self.forget_server();
+        } else if self.server_paused {
             self.stop_server("after a failed job");
         }
     }
@@ -1138,6 +1238,8 @@ impl Worker {
             let _ = std::fs::create_dir_all(dir);
         }
         let _ = std::fs::write(self.pidfile(), format!("{pid} {port}\n"));
+        #[cfg(test)]
+        test_hooks::after_pid_publish(&self.root);
         let shared = Arc::clone(&self.shared);
         let epoch = self.epoch;
         let ready = server
@@ -1176,12 +1278,15 @@ impl Worker {
         Ok(Some(base))
     }
 
+    /// A start failure belongs to the job that asked (its answer carries `error`): the host
+    /// goes back to the files on disk (`ready`), so the next job tries again. Only a failed
+    /// download leaves a sticky `error` state.
     fn start_failed(&self, error: anyhow::Error, started: Instant) -> anyhow::Error {
         self.log(&format!(
             "server did not start after {} ms",
             started.elapsed().as_millis()
         ));
-        self.send_state(Some(GemmaState::Error(format!("{error:#}"))), "");
+        self.send_state(None, "");
         error
     }
 
@@ -1752,6 +1857,7 @@ fn kill_stale_server(pidfile: &Path, server: &Path, log: &dyn Fn(&str)) {
 }
 
 /// `command` (a `ps -o command=` line) names `server` as a whole path and carries `--port <port>`.
+#[cfg(any(unix, test))]
 fn runs_our_server(command: &str, server: &Path, port: u16) -> bool {
     let path = server.to_string_lossy();
     let names_path = !path.is_empty()
@@ -1931,6 +2037,17 @@ fn parse_pressure_level(out: &str) -> Option<u32> {
     out.trim().parse().ok()
 }
 
+/// The one line the engine logs at start when `PHONON_GEMMA_MEMORY_GATE` is set (a developer
+/// switch the bar's environment passes through): the mode word only, never the fake readings.
+fn memory_gate_notice(value: Option<&str>) -> Option<String> {
+    Some(match value? {
+        "off" => "PHONON_GEMMA_MEMORY_GATE=off: the memory gate is off".to_string(),
+        "fake" => "PHONON_GEMMA_MEMORY_GATE=fake: the memory gate reads PHONON_GEMMA_FAKE_MEMORY"
+            .to_string(),
+        _ => "PHONON_GEMMA_MEMORY_GATE is set to an unknown mode: the gate stays on".to_string(),
+    })
+}
+
 /// `PHONON_GEMMA_MEMORY_GATE`: only the exact value `off` turns the gate off.
 fn memory_gate_off(value: Option<&str>) -> bool {
     value == Some("off")
@@ -1985,6 +2102,14 @@ mod test_hooks {
     }
 
     pub static PANICS: Mutex<Vec<(String, Point)>> = Mutex::new(Vec::new());
+    /// Data roots whose server start panics right after the pid is published.
+    pub static PANIC_AFTER_PID: Mutex<Vec<std::path::PathBuf>> = Mutex::new(Vec::new());
+
+    pub fn after_pid_publish(root: &std::path::Path) {
+        if lock(&PANIC_AFTER_PID).iter().any(|r| r == root) {
+            panic!("test hook: server start panics after the pid publish");
+        }
+    }
 
     pub fn check(job: &Job, point: Point) {
         let id = match job {

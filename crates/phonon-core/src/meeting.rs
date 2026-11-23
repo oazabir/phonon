@@ -252,6 +252,16 @@ impl MeetingSpans {
         false
     }
 
+    /// Take every queued Gemma span out of the queue (the one in flight stays: it is with the
+    /// Gemma host, which answers it).
+    pub fn drain_gemma(&mut self) -> Vec<SpanRequest> {
+        let (gemma, rest) = std::mem::take(&mut self.queue)
+            .into_iter()
+            .partition(|queued| matches!(queued.engine, SpanEngine::Gemma { .. }));
+        self.queue = rest;
+        gemma.into()
+    }
+
     pub fn in_flight(&self) -> Option<&str> {
         self.in_flight.as_deref()
     }
