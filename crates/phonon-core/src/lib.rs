@@ -1687,6 +1687,8 @@ pub fn run_engine_serve() -> Result<()> {
     // The bar appends this process's stderr to ~/Library/Logs/Phonon/engine.log; the
     // sidecars' stderr goes there too, labeled, so a failure leaves evidence.
     phonon_asr::pass_stderr_through(true);
+    // A quit's SIGTERM must not leave the Gemma server (3.4 GB) running without us.
+    gemma::install_exit_signal_handlers();
     eprintln!(
         "phonon engine {} (pid {}) starting",
         env!("CARGO_PKG_VERSION"),

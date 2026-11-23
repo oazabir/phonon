@@ -1133,6 +1133,7 @@ impl Worker {
         // Recorded before the model loads, so a crash or a shutdown during the load can find it.
         let pid = server.pid().unwrap_or(0);
         self.shared.server_pid.store(pid, Ordering::SeqCst);
+        publish_server_pid(&EXIT_SIGNAL_SERVER_PID, pid);
         if let Some(dir) = self.pidfile().parent() {
             let _ = std::fs::create_dir_all(dir);
         }
@@ -1243,7 +1244,8 @@ impl Worker {
     fn forget_server(&mut self) {
         self.server = None;
         self.server_paused = false;
-        self.shared.server_pid.store(0, Ordering::SeqCst);
+        let pid = self.shared.server_pid.swap(0, Ordering::SeqCst);
+        clear_server_pid(&EXIT_SIGNAL_SERVER_PID, pid);
         let _ = std::fs::remove_file(self.pidfile());
     }
 
@@ -1776,6 +1778,71 @@ fn signal(pid: u32, sig: i32) {
     // SAFETY: kill(2) has no memory effects; callers check what the pid is first.
     unsafe {
         libc::kill(pid as i32, sig);
+    }
+}
+
+/// The running server's pid for the engine's exit-signal handler, 0 when none: an engine killed
+/// by SIGTERM (the bar's quit) never runs `GemmaHost::shutdown`, and `llama-server` (stdin
+/// null) does not watch its parent, so without this it outlives the engine with its 3.4 GB,
+/// frozen if a dictation had paused it. Published where `Shared::server_pid` is.
+static EXIT_SIGNAL_SERVER_PID: AtomicU32 = AtomicU32::new(0);
+
+fn publish_server_pid(slot: &AtomicU32, pid: u32) {
+    if pid != 0 {
+        slot.store(pid, Ordering::SeqCst);
+    }
+}
+
+/// Clears `slot` only while it still names `pid`: another host's server is left published.
+fn clear_server_pid(slot: &AtomicU32, pid: u32) {
+    if pid != 0 {
+        let _ = slot.compare_exchange(pid, 0, Ordering::SeqCst, Ordering::SeqCst);
+    }
+}
+
+/// What the exit-signal handler sends a published pid: SIGCONT (a server a dictation paused is
+/// resumed first, as every stop here does), then SIGKILL. Nothing for no pid, pid 1, or a pid
+/// that would read as a process group.
+#[cfg(unix)]
+fn exit_signals(pid: u32) -> &'static [libc::c_int] {
+    if pid <= 1 || pid > i32::MAX as u32 {
+        &[]
+    } else {
+        &[libc::SIGCONT, libc::SIGKILL]
+    }
+}
+
+/// SIGTERM, SIGINT or SIGHUP to the engine: kill the published server, then die of the signal
+/// as before. Only async-signal-safe work: an atomic load, kill(2), signal(2), raise(3).
+#[cfg(unix)]
+extern "C" fn on_exit_signal(sig: libc::c_int) {
+    let pid = EXIT_SIGNAL_SERVER_PID.load(Ordering::SeqCst);
+    for &each in exit_signals(pid) {
+        // SAFETY: kill(2) is async-signal-safe and touches no memory of ours.
+        unsafe {
+            libc::kill(pid as libc::pid_t, each);
+        }
+    }
+    // SAFETY: both are async-signal-safe; the default action ends the process.
+    unsafe {
+        libc::signal(sig, libc::SIG_DFL);
+        libc::raise(sig);
+    }
+}
+
+/// For `phonon engine`: on SIGTERM, SIGINT and SIGHUP, kill the Gemma server before the
+/// engine dies. A no-op off unix.
+pub fn install_exit_signal_handlers() {
+    #[cfg(unix)]
+    for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+        // SAFETY: a zeroed sigaction with an empty mask and our extern "C" handler is valid.
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = on_exit_signal as extern "C" fn(libc::c_int) as usize;
+            libc::sigemptyset(&mut action.sa_mask);
+            action.sa_flags = 0;
+            libc::sigaction(sig, &action, std::ptr::null_mut());
+        }
     }
 }
 

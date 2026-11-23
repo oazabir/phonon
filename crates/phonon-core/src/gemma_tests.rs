@@ -7,6 +7,12 @@ use std::sync::atomic::{AtomicBool, AtomicUsize};
 
 const SR: usize = 16_000;
 
+/// The longest a test waits for anything that execs the fake `llama-server`: macOS assesses a
+/// new executable on its first exec (0.5 s, over 7 s while other test binaries write theirs).
+/// The fake is written once per test process (`phonon_gemma::testing`), so only the first exec
+/// pays; this is an upper bound, never a measure.
+const FIRST_EXEC: Duration = Duration::from_secs(60);
+
 fn scratch(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("phonon-core-gemma-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -128,7 +134,7 @@ fn wait_for(
 fn span_body(host: &mut GemmaHost, id: &str) -> Value {
     let events = wait_for(
         host,
-        Duration::from_secs(20),
+        FIRST_EXEC,
         |e| matches!(e, GemmaEvent::Span { id: got, .. } if got == id),
     );
     match events.into_iter().last().unwrap() {
@@ -140,7 +146,7 @@ fn span_body(host: &mut GemmaHost, id: &str) -> Value {
 fn completion(host: &mut GemmaHost, id: &str) -> Result<String, String> {
     let events = wait_for(
         host,
-        Duration::from_secs(20),
+        FIRST_EXEC,
         |e| matches!(e, GemmaEvent::LlmComplete { id: got, .. } if got == id),
     );
     match events.into_iter().last().unwrap() {
@@ -593,7 +599,7 @@ fn dictation_pauses_the_server_and_a_request_in_flight_still_finishes() {
     let mut host = GemmaHost::with_config(root, config(&fake));
     host.complete("a".into(), "s".into(), "u".into(), 8);
     host.complete("b".into(), "s".into(), "u".into(), 8);
-    wait_until(Duration::from_secs(10), || fake.bodies().len() == 1);
+    wait_until(FIRST_EXEC, || fake.bodies().len() == 1);
     // A dictation starts while `a` is in the server.
     host.set_paused(true);
     assert_eq!(
@@ -900,7 +906,7 @@ fn shutdown_during_a_slow_server_start_kills_the_child() {
     let mut host = GemmaHost::with_config(root.clone(), cfg);
     host.complete("a".into(), "s".into(), "u".into(), 8);
     let mut pid = None;
-    wait_until(Duration::from_secs(5), || {
+    wait_until(FIRST_EXEC, || {
         pid = host.server_pid();
         pid.is_some()
     });
@@ -1320,7 +1326,7 @@ fn release_aborts_a_request_in_flight_and_answers_it_released() {
     host.complete("a".into(), "s".into(), "u".into(), 8);
     let chunks = chunks_of(&root, SR, &tone(2.0, 0.5, 220.0, SR), &[]);
     host.start_span(gemma_span("queued-span", chunks, 0, 2 * SR as i64, vec![]));
-    wait_until(Duration::from_secs(10), || fake.bodies().len() == 1);
+    wait_until(FIRST_EXEC, || fake.bodies().len() == 1);
     let pid = host.server_pid().expect("server running with `a` in it");
     let started = Instant::now();
     host.release();
@@ -1384,7 +1390,7 @@ fn a_job_after_a_release_starts_the_server_again() {
     let fake = FakeHttp::stalling(Duration::from_millis(1_500));
     let mut host = GemmaHost::with_config(root, config(&fake));
     host.complete("a".into(), "s".into(), "u".into(), 8);
-    wait_until(Duration::from_secs(10), || fake.bodies().len() == 1);
+    wait_until(FIRST_EXEC, || fake.bodies().len() == 1);
     let pid = host.server_pid().unwrap();
     host.release();
     assert_eq!(
@@ -1491,4 +1497,109 @@ fn no_memory_sampler_runs_without_a_worker_and_shutdown_stops_it() {
     assert!(host.shared.stopping());
     assert!(host.sampler.is_none(), "joined at shutdown");
     assert!(started.elapsed() < Duration::from_secs(2));
+}
+
+// MARK: final wave (C1, I4, I5, M2, M1, M3, M8)
+
+#[cfg(unix)]
+#[test]
+fn the_exit_signal_handler_kills_only_a_published_pid() {
+    assert_eq!(exit_signals(0), &[] as &[libc::c_int]);
+    assert_eq!(exit_signals(1), &[] as &[libc::c_int]);
+    assert_eq!(
+        exit_signals(u32::MAX),
+        &[] as &[libc::c_int],
+        "never a group"
+    );
+    assert_eq!(exit_signals(4242), &[libc::SIGCONT, libc::SIGKILL]);
+    let slot = AtomicU32::new(0);
+    publish_server_pid(&slot, 0);
+    assert_eq!(slot.load(Ordering::SeqCst), 0);
+    publish_server_pid(&slot, 4242);
+    assert_eq!(slot.load(Ordering::SeqCst), 4242);
+    clear_server_pid(&slot, 777);
+    assert_eq!(
+        slot.load(Ordering::SeqCst),
+        4242,
+        "another server's stop leaves it"
+    );
+    clear_server_pid(&slot, 4242);
+    assert_eq!(slot.load(Ordering::SeqCst), 0);
+}
+
+/// Run only by `sigterm_kills_the_server_of_an_engine_within_a_second`, in a child process: a
+/// host with a running (then paused) fake server, as an engine with Gemma loaded.
+#[cfg(unix)]
+#[test]
+#[ignore = "helper process for sigterm_kills_the_server_of_an_engine_within_a_second"]
+fn sigterm_helper_process() {
+    let Ok(root) = std::env::var("PHONON_TEST_SIGTERM_ROOT") else {
+        return;
+    };
+    let root = PathBuf::from(root);
+    install_exit_signal_handlers();
+    let fake = FakeHttp::with_content("ok");
+    let mut host = GemmaHost::with_config(root.clone(), config(&fake));
+    host.complete("a".into(), "s".into(), "u".into(), 8);
+    completion(&mut host, "a").unwrap();
+    let pid = host.server_pid().unwrap();
+    host.set_paused(true); // a dictation: the server is SIGSTOPped
+    std::fs::write(root.join("helper.pid"), pid.to_string()).unwrap();
+    std::thread::sleep(Duration::from_secs(60));
+}
+
+#[cfg(unix)]
+#[test]
+fn sigterm_kills_the_server_of_an_engine_within_a_second() {
+    use std::os::unix::process::ExitStatusExt;
+    let root = installed_root("sigterm");
+    let mut helper = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "gemma::tests::sigterm_helper_process",
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("PHONON_TEST_SIGTERM_ROOT", &root)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let _helper_guard = KillOnDrop(helper.id());
+    let pid_path = root.join("helper.pid");
+    wait_until(FIRST_EXEC, || {
+        std::fs::read_to_string(&pid_path).is_ok_and(|t| t.parse::<u32>().is_ok())
+    });
+    let pid: u32 = std::fs::read_to_string(&pid_path).unwrap().parse().unwrap();
+    let _server_guard = KillOnDrop(pid);
+    wait_until(Duration::from_secs(5), || ps_state(pid).starts_with('T'));
+    let pidfile = root.join("logs/gemma-server.pid");
+    assert!(pidfile.exists());
+
+    let sent = Instant::now();
+    unsafe {
+        libc::kill(helper.id() as i32, libc::SIGTERM);
+    }
+    let status = helper.wait().unwrap();
+    assert_eq!(status.signal(), Some(libc::SIGTERM), "dies of the signal");
+    wait_until(Duration::from_secs(1), || !alive(pid));
+    assert!(
+        sent.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        sent.elapsed()
+    );
+
+    // The pidfile stays (the handler only signals); the next start's stale check clears it
+    // without signalling anything.
+    assert!(pidfile.exists());
+    let fake = FakeHttp::with_content("ok");
+    let mut host = GemmaHost::with_config(root.clone(), config(&fake));
+    wait_until(Duration::from_secs(5), || !pidfile.exists());
+    host.complete("b".into(), "s".into(), "u".into(), 8);
+    assert_eq!(completion(&mut host, "b"), Ok("ok".into()));
+    let again = host.server_pid().unwrap();
+    assert_ne!(again, pid);
+    drop(host);
+    assert!(!alive(again));
 }

@@ -86,6 +86,64 @@ final class EngineClientTests: XCTestCase {
         XCTAssertEqual(exits, 0)  // a requested shutdown is not an engine loss
     }
 
+    /// Quit frees the meeting model first: `gemma_release`, then `shutdown`, end of input, and a
+    /// wait for the engine to exit on its own (here `cat` records the lines and exits at EOF).
+    func testQuitSendsGemmaReleaseBeforeShutdownAndWaitsForTheExit() throws {
+        let record = logURL.deletingPathExtension().appendingPathExtension("sent")
+        defer { try? FileManager.default.removeItem(at: record) }
+        let client = EngineClient()
+        client.executable = "/bin/sh"
+        client.arguments = ["-c", "cat > \"$0\"", record.path]
+        client.logURL = logURL
+        try client.start()
+        let pid = try XCTUnwrap(client.processIdentifier)
+        let started = Date()
+        client.shutdown()
+        XCTAssertLessThan(Date().timeIntervalSince(started), 0.9, "an engine that exits is not killed")
+        let lines = try String(contentsOf: record, encoding: .utf8)
+            .split(separator: "\n").map(String.init)
+        XCTAssertEqual(lines, ["{\"cmd\":\"gemma_release\"}", "{\"cmd\":\"shutdown\"}"])
+        XCTAssertFalse(Self.isRunning(pid), "exited on its own")
+    }
+
+    /// An engine that does not exit within the grace is terminated after it, with the release
+    /// already sent.
+    func testQuitTerminatesAnEngineThatOutstaysTheGrace() throws {
+        let record = logURL.deletingPathExtension().appendingPathExtension("sent")
+        defer { try? FileManager.default.removeItem(at: record) }
+        let client = EngineClient()
+        client.executable = "/bin/sh"
+        client.arguments = ["-c", "cat > \"$0\"; sleep 30", record.path]
+        client.logURL = logURL
+        try client.start()
+        let pid = try XCTUnwrap(client.processIdentifier)
+        let started = Date()
+        client.shutdown()
+        let took = Date().timeIntervalSince(started)
+        XCTAssertGreaterThanOrEqual(took, EngineClient.shutdownGrace - 0.05)
+        XCTAssertLessThan(took, EngineClient.shutdownGrace + 1.0)
+        let lines = try String(contentsOf: record, encoding: .utf8)
+            .split(separator: "\n").map(String.init)
+        XCTAssertEqual(lines.first, "{\"cmd\":\"gemma_release\"}")
+        let gone = Date().addingTimeInterval(3)
+        while Self.isRunning(pid) && Date() < gone { usleep(20_000) }
+        XCTAssertFalse(Self.isRunning(pid), "terminated after the grace")
+    }
+
+    /// The pid runs (not gone, not a zombie waiting to be reaped).
+    private static func isRunning(_ pid: Int32) -> Bool {
+        let ps = Process()
+        ps.executableURL = URL(fileURLWithPath: "/bin/ps")
+        ps.arguments = ["-o", "stat=", "-p", String(pid)]
+        let pipe = Pipe()
+        ps.standardOutput = pipe
+        try? ps.run()
+        ps.waitUntilExit()
+        let state = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return !state.isEmpty && !state.hasPrefix("Z")
+    }
+
     func testEngineStderrGoesToTheLog() throws {
         let client = EngineClient()
         client.executable = "/bin/sh"

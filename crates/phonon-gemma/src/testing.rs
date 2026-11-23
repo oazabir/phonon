@@ -6,7 +6,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 /// How the fake answers `POST /v1/chat/completions`.
@@ -179,6 +179,66 @@ fn respond(out: &mut TcpStream, status: u16, body: &str) -> std::io::Result<()> 
     Ok(())
 }
 
+/// The fake scripts, each written once per test process. macOS assesses every new executable
+/// file on its first exec (about 0.5 s, and over 7 s while other test binaries write theirs), so
+/// a test links the one copy into its own directory instead of writing a new file: a hard link
+/// is the same file, already assessed.
+#[derive(Clone, Copy)]
+enum Fake {
+    Server,
+    Failing,
+    Stubborn,
+}
+
+impl Fake {
+    fn body(self) -> &'static str {
+        match self {
+            Fake::Server => {
+                "if [ \"$1\" = \"--version\" ]; then echo 'version: fake'; exit 0; fi\n\
+                 exec sleep 600"
+            }
+            Fake::Failing => "echo 'error: failed to load model' >&2\nexit 1",
+            Fake::Stubborn => "trap '' TERM\ntouch \"$0.armed\"\nexec sleep 600",
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Fake::Server => "llama-server",
+            Fake::Failing => "llama-server-failing",
+            Fake::Stubborn => "llama-server-stubborn",
+        }
+    }
+
+    /// The one copy of this script for the whole test process.
+    fn original(self) -> &'static Path {
+        static SERVER: OnceLock<PathBuf> = OnceLock::new();
+        static FAILING: OnceLock<PathBuf> = OnceLock::new();
+        static STUBBORN: OnceLock<PathBuf> = OnceLock::new();
+        let cell = match self {
+            Fake::Server => &SERVER,
+            Fake::Failing => &FAILING,
+            Fake::Stubborn => &STUBBORN,
+        };
+        cell.get_or_init(|| {
+            let dir = std::env::temp_dir()
+                .join(format!("phonon-gemma-fake-scripts-{}", std::process::id()));
+            write_script(&dir, self.name(), self.body())
+        })
+    }
+
+    /// `dir/<name>`: a hard link to the one copy (a fresh copy where linking fails).
+    fn install(self, dir: &Path) -> PathBuf {
+        std::fs::create_dir_all(dir).expect("create script dir");
+        let path = dir.join(self.name());
+        let _ = std::fs::remove_file(&path);
+        if std::fs::hard_link(self.original(), &path).is_err() {
+            return write_script(dir, self.name(), self.body());
+        }
+        path
+    }
+}
+
 #[cfg(unix)]
 fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
@@ -200,28 +260,32 @@ fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
 /// A fake `llama-server` that answers `--version` and otherwise stays alive (as the same pid,
 /// via `exec`) until it is signalled.
 pub fn fake_llama_server_script(dir: &Path) -> PathBuf {
-    write_script(
-        dir,
-        "llama-server",
-        "if [ \"$1\" = \"--version\" ]; then echo 'version: fake'; exit 0; fi\nexec sleep 600",
-    )
+    Fake::Server.install(dir)
 }
 
 /// A fake `llama-server` that prints an error and exits 1 at once (a bad model path, say).
+/// Named `llama-server-failing`; `fake_llama_server_failing_as_server` puts it where a data root's
+/// `llama-server` goes.
 pub fn fake_llama_server_failing_script(dir: &Path) -> PathBuf {
-    write_script(
-        dir,
-        "llama-server-failing",
-        "echo 'error: failed to load model' >&2\nexit 1",
-    )
+    Fake::Failing.install(dir)
+}
+
+/// The failing fake under the name `llama-server` in `dir` (replacing what is there).
+pub fn fake_llama_server_failing_as_server(dir: &Path) -> PathBuf {
+    let failing = Fake::Failing.original();
+    std::fs::create_dir_all(dir).expect("create script dir");
+    let path = dir.join(Fake::Server.name());
+    let _ = std::fs::remove_file(&path);
+    if std::fs::hard_link(failing, &path).is_err() {
+        return write_script(dir, Fake::Server.name(), Fake::Failing.body());
+    }
+    path
 }
 
 /// A fake `llama-server` that ignores SIGTERM, so only SIGKILL stops it. Once SIGTERM is
 /// ignored it creates `<script path>.armed`, so a test can wait for that before stopping it.
 pub fn fake_llama_server_stubborn_script(dir: &Path) -> PathBuf {
-    write_script(
-        dir,
-        "llama-server-stubborn",
-        "trap '' TERM\ntouch \"$0.armed\"\nexec sleep 600",
-    )
+    let path = Fake::Stubborn.install(dir);
+    let _ = std::fs::remove_file(format!("{}.armed", path.display()));
+    path
 }

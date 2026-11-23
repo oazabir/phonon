@@ -266,11 +266,13 @@ mod tests {
         let dir = scratch("failfast");
         let p = paths(fake_llama_server_failing_script(&dir), &dir);
         let started = Instant::now();
-        let err = GemmaServer::start(&p, free_port().unwrap(), Duration::from_secs(30))
+        // A first exec can take seconds while macOS assesses a new executable: the bound is
+        // far under the timeout, not a measure of the exec.
+        let err = GemmaServer::start(&p, free_port().unwrap(), Duration::from_secs(120))
             .err()
             .expect("start must fail");
         assert!(
-            started.elapsed() < Duration::from_secs(5),
+            started.elapsed() < Duration::from_secs(60),
             "must not wait out the timeout"
         );
         let msg = err.to_string();
@@ -362,7 +364,7 @@ mod tests {
         let wait = Instant::now();
         while !armed.exists() {
             assert!(
-                wait.elapsed() < Duration::from_secs(5),
+                wait.elapsed() < Duration::from_secs(60),
                 "script never ignored SIGTERM"
             );
             std::thread::sleep(Duration::from_millis(10));

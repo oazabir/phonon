@@ -1460,8 +1460,13 @@ final class EngineClient {
         onExit?()
     }
 
-    /// Stop writing first, then let the engine go: one shutdown line, end of input, and
-    /// terminate. Safe to call twice (quit and applicationWillTerminate both do).
+    /// How long a quit waits for the engine to exit on its own before terminating it.
+    static let shutdownGrace: TimeInterval = 1.0
+
+    /// Stop writing first, then let the engine go: `gemma_release` (the meeting model's server
+    /// stops with its 3.4 GB), one shutdown line, end of input, up to `shutdownGrace` for the
+    /// engine to exit, then terminate (the engine's SIGTERM handler still kills the server).
+    /// Safe to call twice (quit and applicationWillTerminate both do).
     func shutdown() {
         guard !shuttingDown else { return }
         let input = stdin
@@ -1469,12 +1474,19 @@ final class EngineClient {
         onExit = nil
         stdin = nil
         if let input {
-            try? input.write(contentsOf: Data("{\"cmd\":\"shutdown\"}\n".utf8))
+            try? input.write(
+                contentsOf: Data("{\"cmd\":\"gemma_release\"}\n{\"cmd\":\"shutdown\"}\n".utf8))
             try? input.close()
         }
         readSource?.cancel()
         readSource = nil
-        process?.terminate()
+        if let process {
+            let deadline = Date().addingTimeInterval(Self.shutdownGrace)
+            while process.isRunning && Date() < deadline {
+                usleep(10_000)
+            }
+            if process.isRunning { process.terminate() }
+        }
         process = nil
     }
 }
