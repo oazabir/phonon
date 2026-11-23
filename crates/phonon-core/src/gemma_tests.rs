@@ -1338,13 +1338,20 @@ fn release_aborts_a_request_in_flight_and_answers_it_released() {
         }
         answers.len() == 2
     });
-    assert!(started.elapsed() < Duration::from_secs(6), "{:?}", started.elapsed());
+    assert!(
+        started.elapsed() < Duration::from_secs(6),
+        "{:?}",
+        started.elapsed()
+    );
     answers.sort();
     assert_eq!(
         answers,
         [
             ("a".to_string(), "meeting model released".to_string()),
-            ("queued-span".to_string(), "meeting model released".to_string()),
+            (
+                "queued-span".to_string(),
+                "meeting model released".to_string()
+            ),
         ]
     );
     wait_until(Duration::from_secs(6), || {
@@ -1355,8 +1362,15 @@ fn release_aborts_a_request_in_flight_and_answers_it_released() {
         "{:?}",
         started.elapsed()
     );
-    assert!(!root.join("logs/gemma-server.pid").exists(), "no child left");
-    assert_eq!(fake.bodies().len(), 1, "the queued span never reached the server");
+    assert!(
+        !root.join("logs/gemma-server.pid").exists(),
+        "no child left"
+    );
+    assert_eq!(
+        fake.bodies().len(),
+        1,
+        "the queued span never reached the server"
+    );
     assert!(!host.busy());
     let started = Instant::now();
     drop(host);
@@ -1448,7 +1462,10 @@ fn the_status_has_no_memory_object_when_the_host_is_idle() {
         "a reading while the job was with the worker: {events:?}"
     );
     assert!(!host.busy());
-    assert!(host.status_json().get("memory").is_none(), "idle: no memory");
+    assert!(
+        host.status_json().get("memory").is_none(),
+        "idle: no memory"
+    );
     // later status events (a release, a state change) carry none either
     host.release();
     std::thread::sleep(Duration::from_millis(300));
@@ -1464,7 +1481,10 @@ fn no_memory_sampler_runs_without_a_worker_and_shutdown_stops_it() {
     let root = installed_root("sampler");
     let fake = FakeHttp::with_content("ok");
     let host = GemmaHost::with_config(root, config(&fake));
-    assert!(host.sampler.is_some(), "the worker started, so the sampler did");
+    assert!(
+        host.sampler.is_some(),
+        "the worker started, so the sampler did"
+    );
     let mut host = host;
     let started = Instant::now();
     host.shutdown();
