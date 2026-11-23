@@ -413,7 +413,7 @@ Transcripts (bar/Sources/MeetingTranscript.swift, MeetingTranscriber.swift; engi
   meeting waits for the button, which resumes from the saved cursor. An engine restart re-sends the span in flight.
 - Output: transcript.json `{"schema_version":1,"model","created_at","turns":[{"start_seconds","end_seconds",
   "speaker":"me"|"call","text"}]}`. Sentences of both tracks go onto the shared timeline by their offsets, in time
-  order; consecutive sentences of one speaker make one turn. Raw Parakeet text (the dictionary's in-decode boosting
+  order; consecutive sentences of one speaker make one turn. (English) Raw Parakeet text (the dictionary's in-decode boosting
   applies on Metal), no correction model (the cleaned copy is a separate file, below). Everyone on the call is "call": no diarization yet. On speakers
   the call can leak into "me".
 - Dictations during the call (GOAL N9) are left out of "me": the bar records each dictation's capture, from the mic
@@ -439,7 +439,7 @@ Transcripts (bar/Sources/MeetingTranscript.swift, MeetingTranscriber.swift; engi
 Cleanup (bar/Sources/MeetingCleanup.swift, MeetingCleaner.swift, MeetingCleanupRuntime.swift; engine `meeting.rs`
 `QuietWatch`), all on the Mac:
 
-- What: the meetings_v2 MB s1 adapter (GGUF LoRA, q8_0, 26,231,616 bytes, sha256 3401c8b51232…, published in
+- What (English): the meetings_v2 MB s1 adapter (GGUF LoRA, q8_0, 26,231,616 bytes, sha256 3401c8b51232…, published in
   Infatoshi/phonon-refiner-1.7b at commit 33da4bc; same tensors as the training export) on the shipped
   correction model (Q4_K_S-e4, sha256 0439996bda58…, the pinned refiner revision) removes fillers, stutters and
   false starts and fixes misrecognitions, keeping every speaker line in order. Blind judging preferred it to the
@@ -450,8 +450,8 @@ Cleanup (bar/Sources/MeetingCleanup.swift, MeetingCleaner.swift, MeetingCleanupR
   transcript.partial.json, so a quit between the two is handed off at the next launch: a partial file beside a
   finished transcript.json means exactly that. Notes shows the raw transcript as soon as it is written, with
   "Cleaning up… N%" above it. Notes has a Clean up button for a transcript without
-  a cleanup (one from before cleanup existed, or one whose last try stopped). Only when the adapter is installed or
-  downloadable; until it is published, only a verified copy under models/meeting-cleanup/ enables it. One meeting
+  a cleanup (one from before cleanup existed, or one whose last try stopped). (English) Only when the adapter is
+  installed or downloadable; until it is published, only a verified copy under models/meeting-cleanup/ enables it. One meeting
   at a time.
 - Chunks, as training cut them (meetings_v1 chunks.py): "You" and "Call" become "Speaker 1/2" by first appearance
   in the meeting; a turn over 120 words is split at its first sentence end from 120 words on, or at 160; a chunk
@@ -532,7 +532,9 @@ sections 1-16; crates `phonon-gemma` and `phonon-fetch`, bar `MeetingLanguages`,
   and the old cleaned copy is removed (action items are found again for the new text).
 - The list: 43 rows in `crates/phonon-gemma/data/languages.json`, the one source (Rust reads it; the bar's
   `MeetingLanguageTable.swift` is generated from it by `scripts/gen_languages_swift.sh`). Each row has code, name,
-  engine (`parakeet` or `gemma`), script, `verified`, optional `aliases` and `prompt_name`. English is first and
+  engine (`parakeet` or `gemma`), script, `verified`, optional `aliases`, `prompt_name` (the name the ASR prompt
+  uses) and `asr_prompt` (the whole ASR prompt instead of the English template; zh has one written in Simplified
+  Chinese, and the retry appends its sentence to it). English is first and
   the only `parakeet` row; the last row is Auto, shown as "Detect for me". Only English and Bengali are
   `verified`; every other row is shown with a "beta" tag. The picker is searchable (names, codes, aliases). A
   language that proves unusable is removed by editing the JSON.
@@ -547,8 +549,9 @@ sections 1-16; crates `phonon-gemma` and `phonon-fetch`, bar `MeetingLanguages`,
   15 s; at the quietest frame within 2 s of 10 s), drops a clip with no 20 ms frame above -50 dBFS or under 5
   speech frames, pads each clip 150 ms, cuts a pause of 0.5 s or more to 0.2 s, and sends one request per clip to
   `llama-server` (OpenAI-style `input_audio`, temperature 0, `max_tokens` = clip seconds x 12, thinking off).
-  Guards (`guard.rs`) on every answer: a repeated 3-6 word run 4 or more times (or a counting run, or one
-  character repeated) is a loop and cut at the first repeat; output over the cap; wrong script (under 50% of
+  Guards (`guard.rs`) on every answer: a run of 1 to 6 words repeated 4 or more times back to back, a counting
+  run of 5 or more numbers, or (in scripts written without spaces) a unit of 1 to 12 characters repeated 4 or
+  more times is a loop and cut at the first repeat (a counting run is dropped whole); output over the cap; wrong script (under 50% of
   the letters in the language's script); an empty answer; letters of scripts the language does not use are
   removed. A clip that fails is asked once more with "Output only the transcript, in <script> script, no
   translation." and, if it fails again, is kept as it came (the cut text only for a loop) with `"suspect":true` on
@@ -573,8 +576,8 @@ sections 1-16; crates `phonon-gemma` and `phonon-fetch`, bar `MeetingLanguages`,
 - Memory gate (`memory_gate_decision`, checked before every server start, including a restart after a
   release; never during a request): start only when the memory pressure is not critical, reclaimable RAM
   (free + inactive + purgeable) is at least 1.0 GB, and RAM plus effective swap is at least 3.6 GB (effective
-  swap = `vm.swapusage` free + min(4 GiB, max(0, free disk - 5 GiB))). A reading that cannot be taken fails
-  closed (wait). The job re-checks every second; after 30 minutes it fails with "Not enough free memory and swap to
+  swap = `vm.swapusage` free + min(4 GiB, max(0, free disk - 5 GiB))). An unreadable pressure or RAM reading
+  waits (fails closed); an unreadable swap or disk figure counts as 0. The job re-checks every second; after 30 minutes it fails with "Not enough free memory and swap to
   load the language model (needs about 3.6 GB, has about X.X GB). Close some apps and tap Retry." and the audio
   stays. The `gemma` event carries a `memory` object while a job waits or runs (every 2 s):
   `{"level":"normal|warning|critical","reclaimable_bytes","swap_free_bytes","disk_free_bytes","need_bytes",
@@ -614,7 +617,11 @@ sections 1-16; crates `phonon-gemma` and `phonon-fetch`, bar `MeetingLanguages`,
   stage, a progress bar (indeterminate while waiting), "+N queued", and a memory line sampled every 2 s: pressure
   and reclaimable memory give "Memory is fine. No slowdown expected.", "Memory is getting tight. Other apps may
   feel slower. Pause to free memory." or "Memory is very tight. Expect slowdowns. Pause or stop to free memory."
-  (and "Memory is fine. No slowdown from this." while no model is loaded). Pause stops sending work and sends
+  (and "Memory is fine. No slowdown from this." while no model is loaded). Reclaimable memory under the bar
+  reads as very tight: with the model loaded (a job running) the bar is the 1.0 GB hard floor, since the
+  model's own memory is already taken; only while a job waits to load is it the 3.6 GB load need. A meeting
+  that only waits for a model that is absent, failed, unknown or too small for this Mac shows no panel (Notes
+  shows it waiting, with the Download button). Pause stops sending work and sends
   `gemma_release`; the item the release cuts short is put back (the error `meeting model released` is a pause, not
   a failure) and sent again on Resume, from the saved cursor, through the memory gate again. Stop ends that
   meeting's processing for now: its progress files keep a user-stopped marker so nothing restarts at launch, and
@@ -642,10 +649,12 @@ sections 1-16; crates `phonon-gemma` and `phonon-fetch`, bar `MeetingLanguages`,
   macOS (Swift) only, and Windows and Linux have no meeting capture.
 - Gates (report of 2026-11-23; counts and timings only, nothing private in the repository): on the owner's call
   (about 6.4 minutes, code-switched Bangla and English, a silent microphone track) the Bengali share of letters
-  is 89.3% (gate 90%), speed 0.14-0.16 of the audio length plus 4-11 s to load, 4-15 clips retried per run;
+  is 89.3%, which misses the 90% gate, speed 0.14-0.16 of the audio length plus 4-11 s to load, 4-15 clips retried per run;
   `gemma_release` frees the server in 0.3-0.4 s; the server log held no transcript or prompt text. Spoken
   fixtures made with macOS `say` (10 sentences each): Spanish word error 4.0%, Hindi 13.3%, Arabic 2.7%, Bengali
-  28.2%, Japanese character error 2.5%, Chinese 26.7% (Mainland speech answered partly in Traditional characters).
+  28.2%, Japanese character error 2.5%, Chinese 6.1% with the prompt written in Chinese (26.7% with the English
+  template naming Simplified Chinese, which answered Mainland speech mostly in Traditional characters: 26
+  Traditional-only and 10 Simplified forms of 35 characters that differ, 0 and 36 with the Chinese prompt).
   Not measured: Bangla word error (needs hand-corrected clips), the owner's comparison of cleaned chunks, English
   meetings live, the app-level dictation latency on a quiet Mac. Procedure and the 10 clips to correct:
   tests/gemma_fixtures/README.md.

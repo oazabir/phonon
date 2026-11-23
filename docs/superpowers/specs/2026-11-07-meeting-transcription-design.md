@@ -384,7 +384,7 @@ script and by reading. Parakeet v3 produced no Bangla; Whisper large-v3-turbo in
 LFM3-Audio-2B (4-bit): Bengali is not among its languages, output romanised or in other scripts, 3 clips
 looped; Gemma 4 E2B (section 11.9): 87% to 89%. Gemma 4 E2B Q4_0 on llama.cpp was chosen (owner, 2026-11-17)
 and is built: `2026-11-17-gemma-meeting-languages-design.md`. Measured later through the real engine with the
-pinned llama.cpp b12132 (2026-11-23, 16 GB M3): 89.3% Bengali-script letters over the whole call (95.6% if
+pinned llama.cpp b12132 (2026-11-23, 16 GB M3): 89.3% Bengali-script letters over the whole call (95.6% in the first run if
 the sentences the guards flagged are left out; the 90% gate is missed by 0.7 points on a code-switched
 call), speed 0.14 to 0.16 of the audio length plus 4 to 11 s to load, silence sends nothing. Bangla word
 error is still unmeasured (it needs about 10 clips corrected by hand). The other languages in the picker are

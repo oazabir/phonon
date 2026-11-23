@@ -294,7 +294,8 @@ A new `MeetingActions.swift` (orchestration) after cleanup; the model call goes 
   ```
 - **First use of a language that needs Gemma:** a sheet "Transcribing Bengali needs a 3.3 GB language model
   on this Mac. Download now? [Download] [Use English]" with the size and progress; nothing is fetched
-  without the click. Calls that start by themselves with Gemma missing record normally and queue the
+  without the click. (Final wave: "Use English" only for a sheet a language pick opened, before a download;
+  Esc and Close, "Hide" while downloading, close it with no settings change and the download goes on.) Calls that start by themselves with Gemma missing record normally and queue the
   transcript until the model is installed, with Notes saying so.
 - **Small Macs [my call, from the builder check].** A Mac with under 12 GB of physical memory (that is, 8 GB)
   does not get the Gemma features: the picker lists the other languages greyed out with one line, "Needs a
@@ -409,7 +410,9 @@ user can free the memory at any moment.
 
 **Design (my calls where the owner left them open)**
 - **When it shows:** while any meeting is being transcribed, cleaned up or searched for action items, or is
-  waiting for the model or for memory. Not for dictation. It appears when the first job starts and hides a few
+  waiting for the model (downloading or loading) or for memory; not for a meeting that only waits for a model
+  that is absent, failed, unknown or too small for this Mac (nothing is progressing; Notes shows it waiting with
+  the Download button). Not for dictation. It appears when the first job starts and hides a few
   seconds after the last one finishes ("Done"), or stays with the error text and a dismiss button on failure.
   With several meetings queued it shows the current one and "+N queued".
 - **Where and how:** a small non-activating panel (never takes focus or the keyboard), top-right of the main
@@ -423,8 +426,11 @@ user can free the memory at any moment.
   normal, 2 warning, 4 critical) plus reclaimable memory:
   - normal and enough free memory: "Memory is fine. No slowdown expected."
   - warning: "Memory is getting tight. Other apps may feel slower. Pause to free memory."
-  - critical (or less reclaimable memory than the model needs): "Memory is very tight. Expect slowdowns. Pause
-    or stop to free memory."
+  - critical (or reclaimable memory under the bar): "Memory is very tight. Expect slowdowns. Pause or stop to
+    free memory." The bar (controller ruling, 2026-11-23): while the model is loaded (a job running) it is the
+    1.0 GB hard floor, because the model's own memory is already taken and reclaimable memory then naturally
+    sits under the 3.6 GB load need (1.87-3.58 GB measured during runs on a 16 GB Mac); only while a job waits
+    to load is it the 3.6 GB load need.
   - when the model is not loaded (paused, waiting, or text stages finished): "Memory is fine. No slowdown
     from this." while pressure is normal.
 - **Pause:** stops sending new work (the transcriber stops sending spans, the cleaner and the action step stop
