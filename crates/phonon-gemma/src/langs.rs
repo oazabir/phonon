@@ -39,6 +39,9 @@ pub enum Script {
 pub struct Language {
     pub code: &'static str,
     pub name: &'static str,
+    /// The name the ASR prompts use: `prompt_name` in the JSON when present (zh: "Simplified
+    /// Chinese", asking for Simplified characters), else `name`.
+    pub prompt_name: &'static str,
     pub engine: Engine,
     pub script: Script,
     pub verified: bool,
@@ -50,6 +53,8 @@ pub struct Language {
 struct Row {
     code: String,
     name: String,
+    #[serde(default)]
+    prompt_name: Option<String>,
     engine: Engine,
     script: Script,
     verified: bool,
@@ -70,11 +75,18 @@ pub fn languages() -> &'static [Language] {
         rows.into_iter()
             .map(|r| Language {
                 code: leak(r.code),
+                prompt_name: leak(r.prompt_name.unwrap_or_else(|| r.name.clone())),
                 name: leak(r.name),
                 engine: r.engine,
                 script: r.script,
                 verified: r.verified,
-                aliases: Box::leak(r.aliases.into_iter().map(leak).collect::<Vec<_>>().into_boxed_slice()),
+                aliases: Box::leak(
+                    r.aliases
+                        .into_iter()
+                        .map(leak)
+                        .collect::<Vec<_>>()
+                        .into_boxed_slice(),
+                ),
             })
             .collect()
     })
@@ -115,7 +127,11 @@ mod tests {
 
     #[test]
     fn only_english_and_bengali_are_verified() {
-        let verified: Vec<_> = languages().iter().filter(|l| l.verified).map(|l| l.code).collect();
+        let verified: Vec<_> = languages()
+            .iter()
+            .filter(|l| l.verified)
+            .map(|l| l.code)
+            .collect();
         assert_eq!(verified, ["en", "bn"]);
     }
 

@@ -344,7 +344,7 @@ final class MeetingCleaner {
                     let second = await answer(halves.1, runtime: made.runtime, id: id, output: output, progress: progress)
                 else { return }
                 retried = reason
-                outcome = CleanupOutcome.combine(first, second, halves: halves, original: reason)
+                outcome = CleanupOutcome.combine(first, second, halves: halves, original: reason, chunk: chunk)
             }
             let result = CleanupChunkResult(
                 chunk: chunk.index, outcome: outcome,

@@ -153,6 +153,11 @@ final class MeetingTranscriptTests: XCTestCase {
         // silence: nothing kept, on to the next minute
         XCTAssertEqual(MeetingSpanPlanner.advance(span, sentences: [], rate: 1_000).cursor, span.endSample)
 
+        // a Gemma span gives nothing back: all kept, on to the span's end
+        let gemma = MeetingSpanPlanner.advance(span, sentences: heard, rate: 1_000, giveBack: false)
+        XCTAssertEqual(gemma.kept.map(\.text), ["Kept.", "Also kept.", "Cut off at"])
+        XCTAssertEqual(gemma.cursor, span.endSample)
+
         // the last span of a run keeps everything
         let end = try XCTUnwrap(
             MeetingSpanPlanner.next(track: .mic, chunks: chunks(20), cursor: 60_000, rate: 1_000))

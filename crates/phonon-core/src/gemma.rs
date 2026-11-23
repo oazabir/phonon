@@ -30,8 +30,14 @@ use crate::meeting::{SpanEngine, SpanRequest};
 pub const MODEL_LABEL: &str = "gemma-4-e2b-it-q4_0";
 /// Macs with less physical memory get no Gemma features (an "8 GB" Mac).
 pub const MIN_PHYSICAL_MEMORY: u64 = 12 << 30;
-/// The server starts only when about this much memory is available.
-pub const MIN_AVAILABLE_MEMORY: u64 = 4_500_000_000;
+/// The server starts only when this much memory is available (free, inactive, speculative and
+/// purgeable pages: what macOS hands out without paging). Measured 2026-11-23 on a 16 GB M3:
+/// llama-server peaked at 2.3-3.4 GB resident over a 6.5 minute call (3,409 MB the most), so
+/// 3.5 GB covers the measured peak.
+pub const MIN_AVAILABLE_MEMORY: u64 = 3_500_000_000;
+/// `kern.memorystatus_vm_pressure_level` when macOS reports no memory pressure (2 is warn, 4
+/// critical): a job also waits while the level is anything else.
+pub const PRESSURE_NORMAL: u32 = 1;
 /// How long a job waits for that memory before it fails with `NOT_ENOUGH_MEMORY`.
 pub const MEMORY_WAIT: Duration = Duration::from_secs(30 * 60);
 /// How often the memory gate looks again.
@@ -125,6 +131,9 @@ pub struct HostConfig {
     pub physical_memory: Option<u64>,
     /// Bytes the system can hand out now; None when unknown (the gate then lets the job run).
     pub available_memory: Box<dyn Fn() -> Option<u64> + Send>,
+    /// The memory-pressure level (`PRESSURE_NORMAL` when there is none); None when unknown (the
+    /// gate then goes by the available bytes alone).
+    pub memory_pressure: Box<dyn Fn() -> Option<u32> + Send>,
     pub clock: Clock,
     /// None: a free port on 127.0.0.1 for each start.
     pub port: Option<u16>,
@@ -148,7 +157,8 @@ pub type FetchFn = fn(
 impl HostConfig {
     /// This Mac: its memory, the real clock, stderr (the engine log).
     /// `PHONON_GEMMA_MEMORY_GATE=off` (a developer measurement on a busy Mac, never set by the
-    /// app) treats the available memory as unknown, so the gate lets every job run.
+    /// app) treats the available memory and the pressure as unknown, so the gate lets every job
+    /// run.
     pub fn this_mac() -> HostConfig {
         let gate_off = memory_gate_off(std::env::var("PHONON_GEMMA_MEMORY_GATE").ok().as_deref());
         HostConfig {
@@ -157,6 +167,11 @@ impl HostConfig {
                 Box::new(|| None)
             } else {
                 Box::new(available_memory_bytes)
+            },
+            memory_pressure: if gate_off {
+                Box::new(|| None)
+            } else {
+                Box::new(memory_pressure_level)
             },
             clock: Clock::real(),
             port: None,
@@ -832,14 +847,16 @@ impl Worker {
         error
     }
 
-    /// Wait until about `MIN_AVAILABLE_MEMORY` is free, for at most `MEMORY_WAIT`.
+    /// Wait until `MIN_AVAILABLE_MEMORY` is free and macOS reports no memory pressure, for at
+    /// most `MEMORY_WAIT`, looking again every `MEMORY_POLL`.
     fn memory_gate(&mut self) -> Result<()> {
         let clock = &self.config.clock;
         let began = (clock.now)();
         let mut waiting = false;
         loop {
             let available = (self.config.available_memory)();
-            if available.is_none_or(|bytes| bytes >= MIN_AVAILABLE_MEMORY) {
+            let pressure = (self.config.memory_pressure)();
+            if memory_gate_open(available, pressure) {
                 if waiting {
                     self.log("memory is free; starting");
                     self.send_state(None, "");
@@ -857,8 +874,9 @@ impl Worker {
             if !waiting {
                 waiting = true;
                 self.log(&format!(
-                    "waiting for memory ({} MB available)",
-                    available.unwrap_or(0) / 1_000_000
+                    "waiting for memory ({} MB available, pressure level {})",
+                    available.unwrap_or(0) / 1_000_000,
+                    pressure.map_or("unknown".to_string(), |level| level.to_string())
                 ));
                 self.send_state(Some(GemmaState::Loading), "Waiting for memory");
             }
@@ -1067,7 +1085,7 @@ fn strict_prompt(code: &str) -> String {
         Some(l) => format!(
             "{} Output only the transcript, in {} script, no translation.",
             asr_prompt(code),
-            l.name
+            l.prompt_name
         ),
         None => format!(
             "{} Output only the transcript, no translation.",
@@ -1409,6 +1427,27 @@ pub fn available_memory_bytes() -> Option<u64> {
         .output()
         .ok()?;
     parse_vm_stat(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// Whether a job may start the server: enough available memory (unknown counts as enough) and
+/// no memory pressure (an unknown level counts as none).
+fn memory_gate_open(available: Option<u64>, pressure: Option<u32>) -> bool {
+    available.is_none_or(|bytes| bytes >= MIN_AVAILABLE_MEMORY)
+        && pressure.is_none_or(|level| level == PRESSURE_NORMAL)
+}
+
+/// macOS's memory-pressure level (`sysctl -n kern.memorystatus_vm_pressure_level`): 1 normal,
+/// 2 warn, 4 critical. None when it cannot be read.
+pub fn memory_pressure_level() -> Option<u32> {
+    let out = std::process::Command::new("/usr/sbin/sysctl")
+        .args(["-n", "kern.memorystatus_vm_pressure_level"])
+        .output()
+        .ok()?;
+    parse_pressure_level(&String::from_utf8_lossy(&out.stdout))
+}
+
+fn parse_pressure_level(out: &str) -> Option<u32> {
+    out.trim().parse().ok()
 }
 
 /// `PHONON_GEMMA_MEMORY_GATE`: only the exact value `off` turns the gate off.

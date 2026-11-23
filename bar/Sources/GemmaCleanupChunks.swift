@@ -208,8 +208,18 @@ extension MeetingCleanupChunker {
         return halves(chunk, budget: budget(language: language, text: chunk.lines.map(\.text).joined(separator: "\n")))
     }
 
-    /// Two chunks cut at the line boundary nearest half the units. Nil for a one-line chunk.
+    /// Two chunks cut at the line boundary nearest half the units. A one-line chunk (a long turn
+    /// of a call whose mic was silent) has its line cut in two (`splitLine`); nil when the line
+    /// cannot be cut (one word).
     static func halves(_ chunk: CleanupChunk, budget: Budget) -> (CleanupChunk, CleanupChunk)? {
+        if chunk.lines.count == 1 {
+            let line = chunk.lines[0]
+            guard let (first, second) = splitLine(line.text, budget) else { return nil }
+            return (
+                CleanupChunk(index: chunk.index, lines: [CleanupLine(turn: line.turn, label: line.label, text: first)]),
+                CleanupChunk(index: chunk.index, lines: [CleanupLine(turn: line.turn, label: line.label, text: second)])
+            )
+        }
         guard chunk.lines.count >= 2 else { return nil }
         let counts = chunk.lines.map { units($0.text, budget) }
         let total = counts.reduce(0, +)
@@ -228,5 +238,54 @@ extension MeetingCleanupChunker {
             CleanupChunk(index: chunk.index, lines: Array(chunk.lines[..<best])),
             CleanupChunk(index: chunk.index, lines: Array(chunk.lines[best...]))
         )
+    }
+
+    /// One line's text cut in two near the middle of its units: after the sentence end nearest
+    /// the middle, else at the space nearest it, else (Chinese, Japanese, Thai with no space or
+    /// sentence end) at the middle character. The first part keeps the space it was cut at, so
+    /// `first + second == text` exactly. Nil when either part would hold no content (one word,
+    /// one character).
+    static func splitLine(_ text: String, _ budget: Budget) -> (String, String)? {
+        let chars = Array(text)
+        guard chars.count >= 2 else { return nil }
+        // content units before each cut position 0...chars.count
+        var before = [0]
+        var words = 0
+        var inWord = false
+        for character in chars {
+            if budget.characters {
+                before.append(before.last! + (CleanupRecall.isContent(character) ? 1 : 0))
+            } else {
+                if !character.isWhitespace && !inWord { words += 1 }
+                inWord = !character.isWhitespace
+                before.append(words)
+            }
+        }
+        let total = before.last!
+        guard total >= 2 else { return nil }
+        func valid(_ cut: Int) -> Bool { cut > 0 && cut < chars.count && before[cut] > 0 && before[cut] < total }
+        func distance(_ cut: Int) -> Int { abs(2 * before[cut] - total) }
+        func nearest(_ cuts: [Int]) -> Int? { cuts.filter(valid).min { distance($0) < distance($1) } }
+        // after a sentence end (and its closers and the space after it)
+        var sentenceCuts: [Int] = []
+        var spaceCuts: [Int] = []
+        for index in chars.indices {
+            if chars[index].isWhitespace {
+                spaceCuts.append(index + 1)
+            }
+            if gemmaSentenceEnds.contains(chars[index]) {
+                var cut = index + 1
+                while cut < chars.count, closers.contains(chars[cut]) { cut += 1 }
+                while cut < chars.count, chars[cut].isWhitespace { cut += 1 }
+                sentenceCuts.append(cut)
+            }
+        }
+        let middle: [Int] = budget.characters ? [(1...chars.count - 1).min { distance($0) < distance($1) }!] : []
+        guard let cut = nearest(sentenceCuts) ?? nearest(spaceCuts) ?? nearest(middle) else { return nil }
+        // a cut inside a run of spaces moves past it, so no part begins with a space
+        var end = cut
+        while end < chars.count, chars[end].isWhitespace { end += 1 }
+        guard valid(end) || end == cut else { return nil }
+        return (String(chars[..<end]), String(chars[end...]))
     }
 }

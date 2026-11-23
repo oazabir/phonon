@@ -174,9 +174,18 @@ enum CleanupOutcome: Equatable {
 
     /// A rejected chunk's two halves, each checked by itself, as one outcome for the chunk: both
     /// cleaned is cleaned, both rejected keeps the first answer's reason, one of each is mixed.
+    ///
+    /// When the halves came from one line cut in two (`chunk` has one line fewer than the halves
+    /// together), the two parts of that line are joined again so the outcome has one entry per
+    /// line of `chunk`: both parts cleaned, their cleaned texts (with a space when the cut was at
+    /// one); either part rejected, the whole line keeps its raw text.
     static func combine(
-        _ first: CleanupOutcome, _ second: CleanupOutcome, halves: (CleanupChunk, CleanupChunk), original: String
+        _ first: CleanupOutcome, _ second: CleanupOutcome, halves: (CleanupChunk, CleanupChunk), original: String,
+        chunk: CleanupChunk? = nil
     ) -> CleanupOutcome {
+        if let chunk, chunk.lines.count == halves.0.lines.count + halves.1.lines.count - 1 {
+            return combineSplitLine(first, second, halves: halves, original: original, chunk: chunk)
+        }
         switch (first, second) {
         case (.cleaned(let a), .cleaned(let b)):
             return .cleaned(a + b)
@@ -187,6 +196,41 @@ enum CleanupOutcome: Equatable {
             return .mixed(halves.0.lines.map { Optional($0.text) } + b, raw: Array(0..<halves.0.lines.count), reason: why)
         default:
             return .rejected(original)
+        }
+    }
+
+    private static func combineSplitLine(
+        _ first: CleanupOutcome, _ second: CleanupOutcome, halves: (CleanupChunk, CleanupChunk), original: String,
+        chunk: CleanupChunk
+    ) -> CleanupOutcome {
+        let at = halves.0.lines.count - 1  // the line that was cut, in `chunk`
+        let separator = halves.0.lines[at].text.last?.isWhitespace == true ? " " : ""
+        func lines(_ outcome: CleanupOutcome) -> [String?]? {
+            if case .cleaned(let lines) = outcome { return lines }
+            return nil
+        }
+        switch (lines(first), lines(second)) {
+        case (let a?, let b?):
+            let parts = [a[at], b[0]].compactMap { $0?.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+            let joined: String? = parts.isEmpty ? nil : parts.joined(separator: separator)
+            return .cleaned(Array(a[..<at]) + [joined] + Array(b.dropFirst()))
+        default:
+            // a part failed: the cut line (and the rest of the failed half) keeps its raw text
+            let reason: String
+            if case .rejected(let why) = first { reason = why } else if case .rejected(let why) = second {
+                reason = why
+            } else { reason = original }
+            guard lines(first) != nil || lines(second) != nil else { return .rejected(original) }
+            var out = chunk.lines.map { Optional($0.text) }
+            var raw: [Int] = []
+            if let a = lines(first) {
+                for i in 0..<at { out[i] = a[i] }
+                raw = Array(at..<chunk.lines.count)
+            } else if let b = lines(second) {
+                for i in 1..<b.count { out[at + i] = b[i] }
+                raw = Array(0...at)
+            }
+            return .mixed(out, raw: raw, reason: reason)
         }
     }
 }

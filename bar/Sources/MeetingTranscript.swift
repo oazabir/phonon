@@ -265,14 +265,18 @@ enum MeetingSpanPlanner {
     }
 
     /// The sentences to keep from a span's answer (in track seconds) and the cursor after it.
+    /// `giveBack` false (Gemma spans: their sentence times are shares of a clip by character
+    /// count, so the last sentence nearly always "ends at the cut", and re-sending it re-ran 6 of
+    /// 6 spans of a real call for no gain): every sentence is kept and the cursor moves to the
+    /// span's end.
     static func advance(
-        _ span: MeetingSpan, sentences: [TimedSentence], rate: Int
+        _ span: MeetingSpan, sentences: [TimedSentence], rate: Int, giveBack: Bool = true
     ) -> (kept: [TimedSentence], cursor: Int64) {
         let rate = Double(max(1, rate))
         let spanStart = Double(span.startSample) / rate
         let duration = Double(span.endSample - span.startSample) / rate
         let ordered = sentences.sorted { $0.start < $1.start }
-        if !span.reachesRunEnd, let last = ordered.last,
+        if giveBack, !span.reachesRunEnd, let last = ordered.last,
             last.end >= duration - cutTouchSeconds, last.start >= minAdvanceSeconds
         {
             let restart = max(0, last.start - restartPadSeconds)

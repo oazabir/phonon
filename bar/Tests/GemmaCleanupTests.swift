@@ -356,6 +356,90 @@ final class GemmaCleanupTests: XCTestCase {
         }
     }
 
+    private func newPer100(raw: String, cleaned: String) -> Double {
+        GemmaCleanupValidator.newPer100(
+            rawText: raw, output: CleanupRecall.units(cleaned, units: .words), units: .words)
+    }
+
+    func testASpellingFixOfADroppedRawWordIsNotAnAddedWord() {
+        XCTAssertEqual(
+            newPer100(raw: "we will meet the custmer tomorow at the office",
+                      cleaned: "we will meet the customer tomorrow at the office"), 0)
+        // an invented clause keeps every raw word: all its words are new ("the" a second time too)
+        XCTAssertEqual(
+            newPer100(raw: "we will meet the customer", cleaned: "we will meet the customer and sign the contract"),
+            400.0 / 9.0, accuracy: 1e-9)
+        // a near word added while the raw word stays is new: nothing was corrected
+        XCTAssertEqual(newPer100(raw: "we meet the customer", cleaned: "we meet the customer customers"), 20)
+        // too short to judge, and too far: new
+        XCTAssertEqual(newPer100(raw: "go to it", cleaned: "go to at"), 100.0 / 3.0, accuracy: 1e-9)
+        XCTAssertEqual(newPer100(raw: "meet the customer", cleaned: "meet the costumes"), 100.0 / 3.0, accuracy: 1e-9)
+    }
+
+    func testABengaliInflectionFixIsACorrection() {
+        // কালকে -> কাল (2 scalars fewer), যাবো -> যাব (1): corrections of dropped raw words
+        XCTAssertEqual(newPer100(raw: "আমি কালকে অফিসে যাবো", cleaned: "আমি কাল অফিসে যাব"), 0)
+        XCTAssertEqual(newPer100(raw: "আমি অফিসে যাবো", cleaned: "আমি অফিসে যাবো যাব"), 25)
+        let scalars = { (text: String) in Array(text.unicodeScalars) }
+        XCTAssertEqual(GemmaCleanupValidator.editDistance(scalars("কালকে"), scalars("কাল")), 2)
+        XCTAssertEqual(GemmaCleanupValidator.editDistance(scalars("যাবো"), scalars("যাব")), 1)
+        XCTAssertEqual(GemmaCleanupValidator.editDistance(scalars("kitten"), scalars("sitting")), 3)
+        XCTAssertEqual(GemmaCleanupValidator.editDistance(scalars("kitten"), scalars("sitting"), atMost: 1), 2)
+        // NFC: a decomposed é is the same word
+        XCTAssertEqual(newPer100(raw: "caf\u{0065}\u{0301} noir", cleaned: "café noir"), 0)
+    }
+
+    func testAOneLineChunkIsCutInTwoAndJoinedBack() throws {
+        let sentence = "আমরা আজকে বাজেটের ব্যাপারে কথা বলব কারণ গত মাসে বিজ্ঞাপনের খরচ অনেক বেশি হয়ে গেছে।"
+        var words: [String] = []
+        while words.count < 150 { words += sentence.split(separator: " ").map(String.init) }
+        let text = words.prefix(150).joined(separator: " ")
+        XCTAssertEqual(text.split(separator: " ").count, 150)
+        let chunk = CleanupChunk(index: 3, lines: [CleanupLine(turn: 7, label: "Speaker 1", text: text)])
+        let (a, b) = try XCTUnwrap(MeetingCleanupChunker.halves(chunk, language: "bn"))
+        XCTAssertEqual(a.lines.count, 1)
+        XCTAssertEqual(b.lines.count, 1)
+        XCTAssertEqual(a.lines[0].text + b.lines[0].text, text, "nothing lost")
+        XCTAssertEqual([a.index, b.index, a.lines[0].turn, b.lines[0].turn], [3, 3, 7, 7])
+        let aWords = a.lines[0].wordCount
+        let bWords = b.lines[0].wordCount
+        XCTAssertEqual(aWords + bWords, 150)
+        XCTAssertLessThan(aWords, 150)
+        XCTAssertLessThan(bWords, 150)
+        XCTAssertTrue(a.lines[0].text.trimmingCharacters(in: .whitespaces).hasSuffix("।"), "cut at a sentence end")
+        XCTAssertLessThanOrEqual(abs(aWords - bWords), 14, "near the middle (one sentence is 14 words)")
+        // both parts cleaned: one cleaned line again, joined with the space it was cut at
+        let joined = CleanupOutcome.combine(
+            .cleaned(["প্রথম অংশ।"]), .cleaned(["দ্বিতীয় অংশ।"]), halves: (a, b), original: "words added", chunk: chunk)
+        XCTAssertEqual(joined, .cleaned(["প্রথম অংশ। দ্বিতীয় অংশ।"]))
+        // a part rejected: the line keeps its raw text
+        let mixed = CleanupOutcome.combine(
+            .cleaned(["প্রথম অংশ।"]), .rejected("content lost"), halves: (a, b), original: "words added", chunk: chunk)
+        XCTAssertEqual(mixed, .mixed([text], raw: [0], reason: "content lost"))
+        XCTAssertEqual(
+            CleanupOutcome.combine(.rejected("x"), .rejected("y"), halves: (a, b), original: "words added", chunk: chunk),
+            .rejected("words added"))
+        // the cleaned file maps the joined line to its turn
+        let result = CleanupChunkResult(chunk: 3, outcome: joined)
+        XCTAssertEqual(result.lines?.count, chunk.lines.count)
+    }
+
+    func testAOneWordLineCannotBeCut() {
+        let chunk = CleanupChunk(index: 0, lines: [CleanupLine(turn: 0, label: "Speaker 1", text: "হ্যাঁ।")])
+        XCTAssertNil(MeetingCleanupChunker.halves(chunk, language: "bn"))
+        let han = CleanupChunk(index: 0, lines: [CleanupLine(turn: 0, label: "Speaker 1", text: "好")])
+        XCTAssertNil(MeetingCleanupChunker.halves(han, language: "zh"))
+        // a Chinese line with no sentence end or space is cut at its middle character
+        let line = "我们明天上午和销售团队开会讨论预算"
+        let zh = CleanupChunk(index: 0, lines: [CleanupLine(turn: 0, label: "Speaker 1", text: line)])
+        let parts = MeetingCleanupChunker.halves(zh, language: "zh")
+        XCTAssertEqual(parts.map { $0.0.lines[0].text + $0.1.lines[0].text }, line)
+        XCTAssertEqual(parts.map { $0.0.lines[0].text.count }, line.count / 2)
+        // English one-line chunks keep the adapter's rule: no second pass
+        let english = CleanupChunk(index: 0, lines: [CleanupLine(turn: 0, label: "Speaker 1", text: "one two. three four.")])
+        XCTAssertNil(MeetingCleanupChunker.halves(english, language: "en"))
+    }
+
     func testTooLongAndCutShortAnswersAreRejected() {
         let long = "আমরা আজকে বাজেটের ব্যাপারে কথা বলব কারণ গত মাসে বিজ্ঞাপনের খরচ অনেক বেশি হয়ে গেছে আর আমাদের সেটা কমাতে হবে।"
         let input = chunk("Speaker 1: \(long)\nSpeaker 2: ঠিক আছে।")

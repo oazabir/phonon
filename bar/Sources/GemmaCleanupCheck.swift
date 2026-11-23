@@ -201,6 +201,12 @@ struct GemmaCleanupLimits {
     /// (Chinese: a fixed character makes two new bigrams). English allows 10 (its model's most
     /// was 5.7), which would let the Arabic invention through.
     static let maxNewWordsPer100 = 7.0
+    /// A cleaned word this close to a raw word the answer dropped is a correction, not an added
+    /// word (words only; bigram scripts keep the bigram count). Real Gemma, 2026-11-23: a Bengali chunk had 13 new
+    /// words in 158, 9 of them within 2 edits of a raw word (misrecognitions fixed), and was
+    /// rejected at 10.19 per 100.
+    static let correctionMaxEdits = 2
+    static let correctionMinScalars = 3
     /// A cleanup removes words, so it is never longer than the input (hand cleanups 0.82-0.86,
     /// the invented answers 0.92-1.00); 1.3 leaves room for words split apart (a Bengali
     /// compound, an Arabic clitic) and rejects a line said twice (the test's 1.9). English:
@@ -266,15 +272,76 @@ enum GemmaCleanupValidator {
     /// New units per 100 of the output: more of a unit than the raw text had. For bigrams the
     /// raw text is counted also with its interjections cut out and the rest joined, so the pair
     /// a removed filler leaves behind ("我们嗯今天" -> "们今") is not new.
+    ///
+    /// For words, an output word that corrects a raw word is not new: a raw word the answer no
+    /// longer has (its count in the answer is lower than in the raw text) and that is within
+    /// `GemmaCleanupLimits.correctionMaxEdits` edits of it (Levenshtein over Unicode scalars after
+    /// NFC; both at least `GemmaCleanupLimits.correctionMinScalars` long). Each missing raw word
+    /// stands for one correction. An invented sentence keeps every raw word, so it has nothing to
+    /// correct and all its words count.
     static func newPer100(rawText: String, output: [String], units kind: CleanupRecall.Units) -> Double {
-        var have = CleanupRecall.counts(CleanupRecall.units(rawText, units: kind))
+        let rawUnits = CleanupRecall.units(rawText, units: kind)
+        var have = CleanupRecall.counts(rawUnits)
         if kind == .bigrams {
             let joined = CleanupRecall.counts(
                 CleanupRecall.units(CleanupRecall.withoutFillerRuns(rawText, separator: ""), units: kind))
             have.merge(joined) { max($0, $1) }
         }
-        let added = CleanupRecall.counts(output).reduce(0) { $0 + max(0, $1.value - (have[$1.key] ?? 0)) }
+        let outputCounts = CleanupRecall.counts(output)
+        var extras: [(String, Int)] = outputCounts.compactMap { key, count in
+            let extra = count - (have[key] ?? 0)
+            return extra > 0 ? (key, extra) : nil
+        }
+        extras.sort { $0.0 < $1.0 }  // the same answer counts the same every time
+        var added = extras.reduce(0) { $0 + $1.1 }
+        if kind == .words {
+            // raw words the answer dropped, one entry per missing occurrence
+            var missing: [[Unicode.Scalar]] = CleanupRecall.counts(rawUnits).sorted { $0.key < $1.key }.flatMap {
+                key, count in
+                Array(repeating: scalars(key), count: max(0, count - (outputCounts[key] ?? 0)))
+            }
+            for (word, extra) in extras {
+                let letters = scalars(word)
+                for _ in 0..<extra {
+                    guard let at = correctionIndex(letters, in: missing) else { break }
+                    missing.remove(at: at)
+                    added -= 1
+                }
+            }
+        }
         return 100 * Double(added) / Double(max(1, output.count))
+    }
+
+    /// The index of a raw word in `raw` that `word` is a correction of, or nil.
+    static func correctionIndex(_ word: [Unicode.Scalar], in raw: [[Unicode.Scalar]]) -> Int? {
+        let least = GemmaCleanupLimits.correctionMinScalars
+        let most = GemmaCleanupLimits.correctionMaxEdits
+        guard word.count >= least else { return nil }
+        return raw.firstIndex { candidate in
+            candidate.count >= least && abs(candidate.count - word.count) <= most
+                && editDistance(word, candidate, atMost: most) <= most
+        }
+    }
+
+    private static func scalars(_ word: String) -> [Unicode.Scalar] {
+        Array(word.precomposedStringWithCanonicalMapping.unicodeScalars)
+    }
+
+    /// Levenshtein distance over scalars, stopping early once every path passes `atMost`.
+    static func editDistance(_ a: [Unicode.Scalar], _ b: [Unicode.Scalar], atMost: Int = .max) -> Int {
+        if a.isEmpty { return b.count }
+        if b.isEmpty { return a.count }
+        var previous = Array(0...b.count)
+        for (i, x) in a.enumerated() {
+            var current = [i + 1]
+            current.reserveCapacity(b.count + 1)
+            for (j, y) in b.enumerated() {
+                current.append(min(previous[j + 1] + 1, current[j] + 1, previous[j] + (x == y ? 0 : 1)))
+            }
+            if current.min()! > atMost { return atMost + 1 }
+            previous = current
+        }
+        return previous[b.count]
     }
 
     /// The numbers the limits are set from, for one answer (tests and tuning): chunk recall,

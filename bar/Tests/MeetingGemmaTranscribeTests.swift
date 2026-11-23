@@ -133,6 +133,36 @@ final class MeetingGemmaTranscribeTests: XCTestCase {
         XCTAssertEqual((sent[1]["mute"] as? [[String: Any]])?.count, 0)
     }
 
+    func testAGemmaSpanMovesOnToItsEndWithEverySentenceKept() throws {
+        // a 100 s call track: the first span is 60 s and does not reach the end of the run
+        let folder = try writeMeeting("meeting_gb", language: "bn", mic: 0, system: 100, dictated: false)
+        var sent: [[String: Any]] = []
+        let transcriber = makeTranscriber { sent.append($0) }
+        transcriber.enqueue(directory: folder)
+        XCTAssertEqual(sent.count, 1)
+        XCTAssertEqual(sent[0]["end_sample"] as? Int64, 60_000)
+        // its last sentence "ends at the cut": Parakeet's would be given back, Gemma's is not
+        transcriber.handle(answer(sent[0], sentences: [
+            ["start": 1.0, "end": 20.0, "text": "এক।"], ["start": 52.0, "end": 59.8, "text": "দুই"],
+        ]))
+        XCTAssertEqual(sent.count, 2)
+        XCTAssertEqual(sent[1]["start_sample"] as? Int64, 60_000, "the next span starts at the end")
+        transcriber.handle(answer(sent[1], sentences: [["start": 1.0, "end": 2.0, "text": "তিন।"]]))
+        let transcript = try XCTUnwrap(MeetingTranscript.load(from: folder))
+        XCTAssertEqual(transcript.turns.map(\.text), ["এক। দুই তিন।"])
+    }
+
+    func testAnEnglishSpanStillGivesBackItsCutSentence() throws {
+        let folder = try writeMeeting("meeting_en_gb", language: nil, mic: 0, system: 100, dictated: false)
+        var sent: [[String: Any]] = []
+        let transcriber = makeTranscriber { sent.append($0) }
+        transcriber.enqueue(directory: folder)
+        transcriber.handle(answer(sent[0], sentences: [
+            ["start": 1.0, "end": 20.0, "text": "One."], ["start": 52.0, "end": 59.8, "text": "Two"],
+        ], model: "parakeet"))
+        XCTAssertEqual(sent[1]["start_sample"] as? Int64, 51_850, "0.15 s before the sentence it gives back")
+    }
+
     func testAutoAndOtherLanguagesTakeTheGemmaPath() throws {
         for code in ["auto", "hi"] {
             let folder = try writeMeeting("meeting_\(code)", language: code, dictated: false)

@@ -271,7 +271,7 @@ final class GemmaLiveCheck: XCTestCase {
                 let first = await ask(halves.0, pass: "half 1")
                 let second = await ask(halves.1, pass: "half 2")
                 retriedReason = reason
-                outcome = CleanupOutcome.combine(first, second, halves: halves, original: reason)
+                outcome = CleanupOutcome.combine(first, second, halves: halves, original: reason, chunk: chunk)
             }
             finalPass[name(outcome), default: 0] += 1
             results.append(

@@ -31,6 +31,7 @@ fn config(fake: &FakeHttp) -> HostConfig {
     HostConfig {
         physical_memory: Some(32 << 30),
         available_memory: Box::new(|| Some(64 << 30)),
+        memory_pressure: Box::new(|| Some(PRESSURE_NORMAL)),
         clock: Clock::real(),
         port: Some(fake.port()),
         ready_timeout: Duration::from_secs(10),
@@ -356,6 +357,11 @@ fn strict_prompt_names_the_script_or_none_for_auto() {
          Output only the transcript, no translation."
     );
     assert_eq!(strict_prompt("xx"), strict_prompt("auto"));
+    assert_eq!(
+        strict_prompt("zh"),
+        "Transcribe the following speech segment in Simplified Chinese into Simplified Chinese text. \
+         Output only the transcript, in Simplified Chinese script, no translation."
+    );
 }
 
 #[test]
@@ -1007,6 +1013,53 @@ fn vm_stat_available_counts_free_inactive_speculative_and_purgeable() {
         Some((4553 + 194_448 + 18_858 + 7) * 16_384)
     );
     assert_eq!(parse_vm_stat("garbage"), None);
+}
+
+#[test]
+fn the_gate_needs_3_5_gb_and_no_memory_pressure() {
+    assert!(memory_gate_open(Some(3_500_000_000), Some(1)));
+    assert!(!memory_gate_open(Some(3_499_999_999), Some(1)));
+    // 4,375 MB: what the old 4.5 GB gate refused on a 16 GB Mac with the usual apps open
+    assert!(memory_gate_open(Some(4_375_000_000), Some(1)));
+    assert!(!memory_gate_open(Some(8 << 30), Some(2)), "warn");
+    assert!(!memory_gate_open(Some(8 << 30), Some(4)), "critical");
+    assert!(memory_gate_open(None, None), "unknown lets the job run");
+    assert!(memory_gate_open(Some(8 << 30), None));
+    assert!(!memory_gate_open(None, Some(2)));
+    assert_eq!(parse_pressure_level("1\n"), Some(1));
+    assert_eq!(parse_pressure_level("4"), Some(4));
+    assert_eq!(parse_pressure_level(""), None);
+}
+
+#[test]
+fn a_job_waits_out_memory_pressure_and_starts_when_it_ends() {
+    let root = installed_root("pressure");
+    let fake = FakeHttp::with_content("ঠিক আছে।");
+    let level = Arc::new(AtomicUsize::new(2));
+    let (level_in, asked) = (level.clone(), Arc::new(AtomicUsize::new(0)));
+    let asked_in = asked.clone();
+    let cfg = HostConfig {
+        memory_pressure: Box::new(move || {
+            asked_in.fetch_add(1, Ordering::SeqCst);
+            Some(level_in.load(Ordering::SeqCst) as u32)
+        }),
+        ..config(&fake)
+    };
+    let mut host = GemmaHost::with_config(root.clone(), cfg);
+    let chunks = chunks_of(&root, SR, &tone(2.0, 0.5, 220.0, SR), &[]);
+    host.start_span(gemma_span("p1", chunks, 0, 2 * SR as i64, vec![]));
+    wait_for(
+        &mut host,
+        Duration::from_secs(10),
+        |e| matches!(e, GemmaEvent::Status(v) if v["msg"] == "Waiting for memory"),
+    );
+    assert!(fake.bodies().is_empty(), "nothing sent under pressure");
+    // pressure back to normal: the waiting job starts by itself
+    level.store(1, Ordering::SeqCst);
+    let body = span_body(&mut host, "p1");
+    assert!(body.get("error").is_none(), "{body}");
+    assert_eq!(fake.bodies().len(), 1);
+    assert!(asked.load(Ordering::SeqCst) >= 2, "the gate looked again");
 }
 
 #[test]

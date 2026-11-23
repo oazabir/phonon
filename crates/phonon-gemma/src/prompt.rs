@@ -8,7 +8,7 @@ pub fn asr_prompt(code: &str) -> String {
     match language(code).filter(|l| l.code != AUTO) {
         Some(l) => format!(
             "Transcribe the following speech segment in {0} into {0} text.",
-            l.name
+            l.prompt_name
         ),
         None => "Transcribe the following speech segment in its original language.".to_string(),
     }
@@ -23,6 +23,21 @@ mod tests {
         assert_eq!(
             asr_prompt("bn"),
             "Transcribe the following speech segment in Bengali into Bengali text."
+        );
+    }
+
+    #[test]
+    fn asr_prompt_uses_the_prompt_name_when_there_is_one() {
+        assert_eq!(
+            asr_prompt("zh"),
+            "Transcribe the following speech segment in Simplified Chinese into Simplified Chinese text."
+        );
+        // the picker name stays
+        assert_eq!(crate::langs::language("zh").unwrap().name, "Chinese");
+        // no prompt_name: the name
+        assert_eq!(
+            asr_prompt("ja"),
+            "Transcribe the following speech segment in Japanese into Japanese text."
         );
     }
 

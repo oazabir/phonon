@@ -264,8 +264,12 @@ final class MeetingTranscriber {
             return
         }
         let sentences = Self.sentences(ev["sentences"])
+        // Gemma's sentence times are estimates: no give-back (MeetingSpanPlanner.advance). A span
+        // is Gemma's when the meeting's language sends it there or the answer names the model.
+        let gemma =
+            job.metadata.effectiveLanguage != "en" || (ev["model"] as? String) == EngineLlmRuntime.modelLabel
         let (planned, cursor) = MeetingSpanPlanner.advance(
-            inFlight.span, sentences: sentences, rate: job.metadata.sampleRate)
+            inFlight.span, sentences: sentences, rate: job.metadata.sampleRate, giveBack: !gemma)
         let track = inFlight.span.track
         var kept = planned
         if track == .mic && job.metadata.effectiveLanguage == "en" {

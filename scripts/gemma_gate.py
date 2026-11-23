@@ -533,7 +533,7 @@ def report(args) -> int:
         for track in tracks:
             before = len(kept_all)
             track_stats = new_stats(on_event)
-            kept, per_window = run_spans(engine, folder, meta, track, args.language, not args.no_give_back, track_stats,
+            kept, per_window = run_spans(engine, folder, meta, track, args.language, args.give_back, track_stats,
                                          args.span_timeout, windows)
             clip_texts += per_window
             kept_all += kept
@@ -673,6 +673,7 @@ def latency(args) -> int:
 
         def series(label: str) -> list[float]:
             values = []
+            began = time.time()
             for n in range(args.n):
                 value = one(n)
                 if value is not None:
@@ -682,6 +683,7 @@ def latency(args) -> int:
                 "ok": len(values),
                 "median_ms": round(statistics.median(values), 1) if values else None,
                 "p90_ms": round(sorted(values)[int(0.9 * (len(values) - 1))], 1) if values else None,
+                "wall_clock": [round(began, 1), round(time.time(), 1)],
             }
             return values
 
@@ -762,7 +764,9 @@ def main() -> int:
     r.add_argument("--mode", choices=["spans", "clips", "chunks"], default="spans",
                    help="spans: as the bar plans them; clips: 10 s windows k00, k01, ...; chunks: one span per chunk")
     r.add_argument("--clip-ids", default="")
-    r.add_argument("--no-give-back", action="store_true")
+    r.add_argument("--give-back", action="store_true",
+                   help="re-send a span's last sentence as Parakeet spans do (the bar no longer does for Gemma)")
+    r.add_argument("--no-give-back", action="store_true", help="the default; kept for old command lines")
     r.add_argument("--wait-ready", action="store_true", help="wait for the engine's `ready` before the first span")
     r.add_argument("--span-timeout", type=float, default=2400)
     r.add_argument("--release-check", action="store_true")

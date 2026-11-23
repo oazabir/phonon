@@ -17,7 +17,7 @@
 # casefolded, whitespace-split words, Levenshtein over words, edits / reference words.
 #
 # Options (scripts/gemma_gate.py report --help): --language bn, --track both|system|mic,
-# --mode spans|clips, --clip-ids k03,k07, --no-give-back, --wait-ready, --release-check,
+# --mode spans|clips|chunks, --clip-ids k03,k07, --give-back, --wait-ready, --release-check,
 # --idle-wait 330, --no-memory-gate, --write-transcript <path outside the repo>.
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
