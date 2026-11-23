@@ -117,7 +117,7 @@ struct GemmaDownloadSheet: View {
                 Spacer()
                 Button(model.secondaryTitle) {
                     if case .actionItems = model.reason {
-                        store.gemmaSheet = nil
+                        store.dismissGemmaSheet()
                     } else {
                         store.useEnglishFromSheet()
                     }

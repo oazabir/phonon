@@ -18,10 +18,14 @@ struct MeetingNote: Identifiable, Equatable {
     var cleaned: CleanedTranscript?
     /// Why the last cleanup stopped or was skipped, from transcript.cleaned.partial.json.
     var cleanupError: String?
+    /// The meeting's action items, actions.json, when it was made from the transcript the
+    /// meeting has now (MeetingActions.isCurrent).
+    var actions: MeetingActionsFile?
 
     init(
         metadata: MeetingMetadata, directory: URL, transcript: MeetingTranscript? = nil,
-        transcriptError: String? = nil, cleaned: CleanedTranscript? = nil, cleanupError: String? = nil
+        transcriptError: String? = nil, cleaned: CleanedTranscript? = nil, cleanupError: String? = nil,
+        actions: MeetingActionsFile? = nil
     ) {
         self.metadata = metadata
         self.directory = directory
@@ -29,6 +33,7 @@ struct MeetingNote: Identifiable, Equatable {
         self.transcriptError = transcriptError
         self.cleaned = cleaned
         self.cleanupError = cleanupError
+        self.actions = actions
     }
 
     var id: String { metadata.id }
@@ -113,12 +118,16 @@ struct MeetingNote: Identifiable, Equatable {
                 let metadata = try? decoder.decode(MeetingMetadata.self, from: data),
                 !(metadata.micChunks.isEmpty && metadata.systemChunks.isEmpty)
             else { return nil }
+            let transcript = MeetingTranscript.load(from: folder)
             return MeetingNote(
                 metadata: metadata, directory: folder,
-                transcript: MeetingTranscript.load(from: folder),
+                transcript: transcript,
                 transcriptError: MeetingTranscriptProgress.load(from: folder)?.error,
                 cleaned: CleanedTranscript.load(from: folder),
-                cleanupError: MeetingCleanupProgress.load(from: folder)?.error)
+                cleanupError: MeetingCleanupProgress.load(from: folder)?.error,
+                actions: transcript.flatMap {
+                    MeetingActions.isCurrent(output: folder, transcript: $0) ? MeetingActionsFile.load(from: folder) : nil
+                })
         }
         .sorted { ($0.startedAt ?? .distantPast) > ($1.startedAt ?? .distantPast) }
     }
@@ -325,7 +334,9 @@ struct NotesView: View {
                     NoteDetail(
                         note: note, transcript: store.transcriptState(note),
                         cleanup: store.cleanupState(note),
-                        cleanupAvailable: store.meetingCleanupAvailable,
+                        cleanupAvailable: store.cleanupAvailable(for: note),
+                        cleanupWaitsForModel: store.cleanupWaitsForModel(note),
+                        actions: store.actionsState(for: note), onFindActions: { store.findActions(note) },
                         onTranscribe: { store.transcribeMeeting(note) },
                         job: store.meetingTranscription[note.id],
                         gemma: store.gemmaState, gemmaMessage: store.gemmaMessage,
@@ -411,6 +422,11 @@ struct NoteDetail: View {
     var transcript: NoteTranscriptState = .notTranscribed
     var cleanup: NoteCleanupState = .none
     var cleanupAvailable = false
+    /// The cleanup is lined up behind the language model, which is not ready.
+    var cleanupWaitsForModel = false
+    /// The action items above the transcript, and the button that finds them (or asks for the model).
+    var actions: NoteActionsState = .hidden
+    var onFindActions: () -> Void = {}
     var onTranscribe: () -> Void = {}
     /// The meeting's place in the transcriber, if it has one.
     var job: MeetingTranscriptionJob?
@@ -511,7 +527,12 @@ struct NoteDetail: View {
                     label: "Call", color: Self.callColor, track: .system,
                     help: "The call's audio (everyone else)")
                 Rectangle().fill(Color(hex: 0x191512)).frame(height: 1)
-                transcriptSection.padding(.top, 12)
+                ScrollViewReader { proxy in
+                    VStack(alignment: .leading, spacing: 0) {
+                        NoteActionsView(state: actions, onSeek: { seek(to: $0, scrolling: proxy) }, onFind: onFindActions)
+                        transcriptSection.padding(.top, 12)
+                    }
+                }
             }
             .padding(.horizontal, 24)
             .padding(.top, 24)
@@ -633,8 +654,16 @@ struct NoteDetail: View {
         case .cleaning(let progress, let paused):
             HStack(spacing: 10) {
                 ProgressView().controlSize(.small)
-                Text(Self.cleaningLabel(progress: progress, paused: paused))
-                    .foregroundStyle(EmberTheme.mute)
+                Text(
+                    cleanupWaitsForModel
+                        ? GemmaWaitLine.text(state: gemma, message: gemmaMessage)
+                        : Self.cleaningLabel(progress: progress, paused: paused)
+                )
+                .foregroundStyle(EmberTheme.mute)
+                if cleanupWaitsForModel && GemmaWaitLine.showsDownloadButton(gemma) {
+                    Button(GemmaWaitLine.downloadButtonTitle, action: onOfferGemma)
+                        .buttonStyle(PillButtonStyle(primary: false))
+                }
             }
             .help("Cleaned on this Mac in the background; dictation always goes first.")
         case .failed(let message):
@@ -669,12 +698,26 @@ struct NoteDetail: View {
         return progress.map { "Cleaning up… \(Int(($0 * 100).rounded()))%" } ?? "Cleaning up… (waiting its turn)"
     }
 
+    /// Play from a time in the meeting (the transcript's time buttons and the action items).
+    private func seek(to seconds: Double) {
+        let duration = note.durationSeconds
+        guard duration > 0 else { return }
+        player.seek(note, to: seconds / duration)
+    }
+
+    /// An action item's "from 12:40": play from there and bring that line into view.
+    private func seek(to seconds: Double, scrolling proxy: ScrollViewProxy) {
+        seek(to: seconds)
+        guard case .ready(let ready) = transcript,
+            let index = NoteActionRows.rowIndex(for: seconds, in: rows(ready))
+        else { return }
+        withAnimation(Motion.quick) { proxy.scrollTo(index, anchor: .top) }
+    }
+
     private func turnRow(_ turn: NoteTranscriptRows.Row) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 10) {
             Button {
-                let duration = note.durationSeconds
-                guard duration > 0 else { return }
-                player.seek(note, to: turn.startSeconds / duration)
+                seek(to: turn.startSeconds)
             } label: {
                 Text(FeedTime.clock(turn.startSeconds))
                     .font(.mono(12))

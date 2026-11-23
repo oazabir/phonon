@@ -762,6 +762,15 @@ final class NativeAppStore: ObservableObject {
     @Published var meetingCleanupAvailable = false
     /// The Notes page's Clean up button.
     var onCleanMeeting: ((URL) -> Void)?
+    /// Meetings whose action items are being found, queued or failed this session
+    /// (`MeetingActions`).
+    @Published var actionJobs: [String: MeetingActionsJob] = [:]
+    /// The Notes page's "Find action items" button, once the model is ready: queue the meeting
+    /// in this folder (`MeetingActions.enqueue`).
+    var onFindActions: ((URL) -> Void)?
+    /// Meetings that asked for their action items while the model was not ready: they start
+    /// when it is (`gemmaBecameReady`), and not if the user says "Not now".
+    private(set) var pendingActionRequests: Set<String> = []
     /// The Notes page's "Start note taker" / "Stop note taker" button (MeetingController).
     var onStartNoteTaker: (() -> Void)?
     var onStopNoteTaker: (() -> Void)?
@@ -903,6 +912,65 @@ final class NativeAppStore: ObservableObject {
     /// The Clean up button.
     func cleanMeeting(_ note: MeetingNote) {
         onCleanMeeting?(note.directory)
+    }
+
+    /// Whether Notes offers Clean up for this meeting: by its language (English: the adapter;
+    /// others: Gemma).
+    func cleanupAvailable(for note: MeetingNote) -> Bool {
+        NoteCleanupAvailability.isAvailable(
+            language: note.metadata.effectiveLanguage, adapterAvailable: meetingCleanupAvailable,
+            gemma: gemmaState, job: meetingCleanup[note.id])
+    }
+
+    /// The meeting's cleanup is lined up behind the language model, which is not ready.
+    func cleanupWaitsForModel(_ note: MeetingNote) -> Bool {
+        NoteCleanupAvailability.waitsForModel(
+            language: note.metadata.effectiveLanguage, cleanup: cleanupState(note), gemma: gemmaState)
+    }
+
+    // MARK: Action items
+
+    /// The meeting's action items, when they are of the transcript it has now.
+    func actionsFile(for note: MeetingNote) -> MeetingActionsFile? { note.actions }
+
+    /// While the transcript is being cleaned the action items follow by themselves (the finder
+    /// runs after the cleanup), so no button is offered yet.
+    func actionsState(for note: MeetingNote) -> NoteActionsState {
+        let state = NoteActionsState.resolve(
+            transcript: note.transcript, file: note.actions, job: actionJobs[note.id], gemma: gemmaState)
+        if case .offer = state, case .cleaning = cleanupState(note) { return .hidden }
+        return state
+    }
+
+    /// The "Find action items" button. With the model ready the job starts. Otherwise the
+    /// download sheet opens with the action-items reason and the request waits for the model;
+    /// nothing is fetched here (only the sheet's Download button starts a download). A Mac too
+    /// small for the model has no button, and does nothing here either.
+    func findActions(_ note: MeetingNote) {
+        switch gemmaState {
+        case .ready:
+            pendingActionRequests.remove(note.id)
+            onFindActions?(note.directory)
+        case .tooSmall:
+            return
+        case .loading:
+            // the server is starting or waiting for memory: the sheet has nothing to offer
+            pendingActionRequests.insert(note.id)
+        case .unknown, .absent, .downloading, .error:
+            pendingActionRequests.insert(note.id)
+            requestGemmaSheet(.actionItems)
+        }
+    }
+
+    /// The model is installed (`GemmaModelLink.onStateChange` with `ready`): the meetings that
+    /// asked for their action items start now.
+    func gemmaBecameReady() {
+        guard gemmaState == .ready else { return }
+        let asked = pendingActionRequests
+        pendingActionRequests = []
+        for id in asked.sorted() {
+            onFindActions?(meetingsDirectory.appendingPathComponent(id, isDirectory: true))
+        }
     }
 
     /// The Transcribe button. Never for the meeting being recorded (or still closing its last
@@ -1386,6 +1454,12 @@ final class NativeAppStore: ObservableObject {
     /// The sheet's Download (or Retry): the one way a download starts.
     func downloadGemmaFromSheet() {
         onDownloadGemma?()
+    }
+
+    /// The action-items sheet's "Not now": the sheet closes and no meeting waits for the model.
+    func dismissGemmaSheet() {
+        pendingActionRequests = []
+        gemmaSheet = nil
     }
 
     /// The sheet's "Use English": the meeting language goes back to English and the sheet closes.

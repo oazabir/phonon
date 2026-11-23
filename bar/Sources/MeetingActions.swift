@@ -641,7 +641,7 @@ final class MeetingActions {
 
     /// The identity of what the model is shown for the meeting in `output` (its transcript, and
     /// its cleaned text when that is of this transcript).
-    static func source(transcript: MeetingTranscript, cleaned: CleanedTranscript?) -> CleanupSource {
+    nonisolated static func source(transcript: MeetingTranscript, cleaned: CleanedTranscript?) -> CleanupSource {
         CleanupSource(
             MeetingTranscript(
                 model: "", createdAt: "",
@@ -650,14 +650,14 @@ final class MeetingActions {
                 }))
     }
 
-    static func source(output: URL) -> CleanupSource? {
+    nonisolated static func source(output: URL) -> CleanupSource? {
         guard let transcript = MeetingTranscript.load(from: output) else { return nil }
         return source(transcript: transcript, cleaned: CleanedTranscript.load(from: output))
     }
 
     /// actions.json is there and made from what the meeting has now. A file from before
     /// `source` counts when the transcript is not newer than it.
-    static func isCurrent(output: URL, transcript: MeetingTranscript) -> Bool {
+    nonisolated static func isCurrent(output: URL, transcript: MeetingTranscript) -> Bool {
         guard let file = MeetingActionsFile.load(from: output) else { return false }
         if let made = file.source {
             return made == source(transcript: transcript, cleaned: CleanedTranscript.load(from: output))
@@ -673,7 +673,7 @@ final class MeetingActions {
 
     /// What the model is shown per raw turn: the cleaned text when the cleaned transcript is of
     /// this transcript (a dropped turn is not shown), else the raw text.
-    static func shownTurns(_ transcript: MeetingTranscript, cleaned: CleanedTranscript?) -> [ActionWindowTurn] {
+    nonisolated static func shownTurns(_ transcript: MeetingTranscript, cleaned: CleanedTranscript?) -> [ActionWindowTurn] {
         let cleaned = cleaned.flatMap { $0.matches(transcript) ? $0 : nil }
         return transcript.turns.enumerated().compactMap { index, turn in
             let text = cleaned.map { $0.turns[index].text } ?? turn.text

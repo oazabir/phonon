@@ -2534,6 +2534,8 @@ final class AppController: NSObject, NSApplicationDelegate {
             // a Gemma cleanup waits while the model is not ready and goes on once it is
             self?.meetingCleaner.gemmaStateChanged()
             self?.meetingActions.gemmaStateChanged()
+            // the meetings that asked for their action items while it was missing start now
+            if state == .ready { self?.appStore.gemmaBecameReady() }
         }
         gemmaSync = gemmaLink.$state.combineLatest(gemmaLink.$message).sink { [weak self] state, message in
             self?.appStore.gemmaState = state
@@ -2547,6 +2549,10 @@ final class AppController: NSObject, NSApplicationDelegate {
         }
         appStore.meetingCleanupAvailable = meetingCleaner.isAvailable
         meetingCleaner.onJobsChanged = { [weak self] jobs in self?.appStore.meetingCleanup = jobs }
+        // Notes shows the action-items job; the file itself is reloaded by the pipeline's
+        // `changed` when a job finishes or stops.
+        meetingActions.onJobsChanged = { [weak self] jobs in self?.appStore.actionJobs = jobs }
+        appStore.onFindActions = { [weak self] directory in self?.meetingActions.enqueue(directory: directory) }
         // A finished transcript is then cleaned in the background, on the CPU, dictation first.
         MeetingPipeline.connect(
             transcriber: meetingTranscriber, cleaner: meetingCleaner, actions: meetingActions, link: gemmaLink,
