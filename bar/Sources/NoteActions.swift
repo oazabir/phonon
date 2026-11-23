@@ -35,9 +35,10 @@ enum NoteActionRows {
         var names: [String] = []
         var byOwner: [String: [Row]] = [:]
         for item in file.items {
-            if byOwner[item.owner] == nil { names.append(item.owner) }
+            let owner = canonicalOwner(item.owner, known: names)
+            if byOwner[owner] == nil { names.append(owner) }
             let seek = turns.indices.contains(item.turn) ? turns[item.turn].startSeconds : nil
-            byOwner[item.owner, default: []].append(
+            byOwner[owner, default: []].append(
                 Row(
                     text: item.task, kindLabel: item.kind == .followup ? "Follow-up" : "Action", due: item.due,
                     seekSeconds: seek, timeLabel: seek.map { "from \(FeedTime.clock($0))" } ?? ""))
@@ -45,6 +46,19 @@ enum NoteActionRows {
         let fixed = ["You", "Call", "unassigned"]
         let order = ["You"] + names.filter { !fixed.contains($0) } + ["Call", "unassigned"]
         return order.compactMap { owner in byOwner[owner].map { Group(owner: owner, items: $0) } }
+    }
+
+    /// One spelling per owner: the fixed owners in any case (and an empty one, as unassigned),
+    /// a named person as first written however later items case it.
+    static func canonicalOwner(_ raw: String, known: [String]) -> String {
+        let name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch name.lowercased() {
+        case "", "unassigned": return "unassigned"
+        case "you": return "You"
+        case "call": return "Call"
+        default:
+            return known.first { $0.caseInsensitiveCompare(name) == .orderedSame } ?? name
+        }
     }
 
     /// For Copy: a block per owner (the owner, then one line per item), blank line between.
@@ -65,6 +79,23 @@ enum NoteActionRows {
     /// The transcript row to scroll to for a time: the last row that starts at or before it.
     static func rowIndex(for seconds: Double, in rows: [NoteTranscriptRows.Row]) -> Int? {
         rows.lastIndex { $0.startSeconds <= seconds + 0.001 }
+    }
+}
+
+/// The ids of the views `ScrollViewReader.scrollTo` can reach in a meeting's page: transcript
+/// rows and action-item rows live in one scroll view and must never share one.
+enum NoteScrollID {
+    static func turn(_ index: Int) -> String { "turn-\(index)" }
+    static func action(group: Int, index: Int) -> String { "action-\(group)-\(index)" }
+
+    /// A transcript row with the id it carries (and that the action links scroll to).
+    struct Turn: Identifiable {
+        var id: String
+        var row: NoteTranscriptRows.Row
+    }
+
+    static func turns(_ rows: [NoteTranscriptRows.Row]) -> [Turn] {
+        rows.enumerated().map { Turn(id: turn($0.offset), row: $0.element) }
     }
 }
 

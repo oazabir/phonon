@@ -141,6 +141,53 @@ final class NoteActionsTests: XCTestCase {
         XCTAssertNil(NoteActionRows.rowIndex(for: 5, in: []))
     }
 
+    func test_owners_are_normalised() {
+        let items = [
+            item(owner: "you", task: "a", turn: 0),
+            item(owner: "Priya", task: "b", turn: 0),
+            item(owner: "CALL", task: "c", turn: 0),
+            item(owner: "priya", task: "d", turn: 0),
+            item(owner: "Unassigned", task: "e", turn: 0),
+            item(owner: "  ", task: "f", turn: 0),
+            item(owner: "", task: "g", turn: 0),
+            item(owner: " PRIYA ", task: "h", turn: 0),
+            item(owner: "YOU", task: "i", turn: 0),
+            item(owner: "unassigned", task: "j", turn: 0),
+        ]
+        let groups = NoteActionRows.rows(file(items), turns: turns([0]))
+        XCTAssertEqual(groups.map(\.owner), ["You", "Priya", "Call", "unassigned"])
+        XCTAssertEqual(groups.map(\.title), ["You", "Priya", "Call", "Unassigned"])
+        XCTAssertEqual(groups[0].items.map(\.text), ["a", "i"], "you / YOU are one group")
+        XCTAssertEqual(groups[1].items.map(\.text), ["b", "d", "h"], "one Priya, as first written")
+        XCTAssertEqual(groups[3].items.map(\.text), ["e", "f", "g", "j"], "empty owners are unassigned")
+    }
+
+    func test_a_name_is_shown_as_first_written() {
+        let groups = NoteActionRows.rows(
+            file([item(owner: "priya", task: "a", turn: 0), item(owner: "Priya", task: "b", turn: 0)]),
+            turns: turns([0]))
+        XCTAssertEqual(groups.map(\.owner), ["priya"])
+    }
+
+    // MARK: Scroll ids
+
+    func test_transcript_and_action_ids_never_collide() {
+        let turnIDs = (0..<200).map { NoteScrollID.turn($0) }
+        let actionIDs = (0..<20).flatMap { group in (0..<200).map { NoteScrollID.action(group: group, index: $0) } }
+        XCTAssertEqual(Set(turnIDs).count, 200)
+        XCTAssertEqual(Set(actionIDs).count, 20 * 200)
+        XCTAssertTrue(Set(turnIDs).isDisjoint(with: actionIDs))
+    }
+
+    func test_the_link_scrolls_to_the_id_the_transcript_row_carries() {
+        let rows = (0..<5).map { NoteTranscriptRows.Row(startSeconds: Double($0) * 10, speaker: .me, text: "t\($0)") }
+        let carried = NoteScrollID.turns(rows)
+        XCTAssertEqual(carried.map(\.id), (0..<5).map { NoteScrollID.turn($0) })
+        let index = NoteActionRows.rowIndex(for: 30, in: rows)
+        XCTAssertEqual(index.map { NoteScrollID.turn($0) }, carried[3].id)
+        XCTAssertEqual(carried[3].row, rows[3])
+    }
+
     // MARK: The state
 
     private func state(

@@ -38,7 +38,7 @@ struct NoteActionsView: View {
         case .ready(let groups):
             section(copy: NoteActionRows.plainText(groups)) {
                 VStack(alignment: .leading, spacing: 14) {
-                    ForEach(groups, id: \.owner) { group in groupView(group) }
+                    ForEach(Array(groups.enumerated()), id: \.element.owner) { number, group in groupView(group, number: number) }
                 }
             }
         case .empty:
@@ -82,12 +82,14 @@ struct NoteActionsView: View {
         .padding(.bottom, 4)
     }
 
-    private func groupView(_ group: NoteActionRows.Group) -> some View {
+    private func groupView(_ group: NoteActionRows.Group, number: Int) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             Text(group.title)
                 .font(.system(size: 12.5, weight: .semibold))
                 .foregroundStyle(color(group.owner))
-            ForEach(Array(group.items.enumerated()), id: \.offset) { _, row in rowView(row) }
+            ForEach(Array(group.items.enumerated()), id: \.offset) { index, row in
+                rowView(row).id(NoteScrollID.action(group: number, index: index))
+            }
         }
     }
 

@@ -561,8 +561,8 @@ struct NoteDetail: View {
                 retranscribeBar
                 cleanupBar
                 LazyVStack(alignment: .leading, spacing: 12) {
-                    ForEach(Array(rows(ready).enumerated()), id: \.offset) { _, row in
-                        turnRow(row)
+                    ForEach(NoteScrollID.turns(rows(ready))) { turn in
+                        turnRow(turn.row)
                     }
                 }
             }
@@ -711,7 +711,7 @@ struct NoteDetail: View {
         guard case .ready(let ready) = transcript,
             let index = NoteActionRows.rowIndex(for: seconds, in: rows(ready))
         else { return }
-        withAnimation(Motion.quick) { proxy.scrollTo(index, anchor: .top) }
+        withAnimation(Motion.quick) { proxy.scrollTo(NoteScrollID.turn(index), anchor: .top) }
     }
 
     private func turnRow(_ turn: NoteTranscriptRows.Row) -> some View {
