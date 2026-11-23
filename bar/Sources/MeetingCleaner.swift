@@ -75,7 +75,19 @@ final class MeetingCleaner {
     /// is SIGSTOPped as during a dictation), and a Gemma chunk that comes back "released" is
     /// asked again at Resume, counting as no failure.
     var isPaused = false {
-        didSet { if isPaused != oldValue { applyGate() } }
+        didSet {
+            guard isPaused != oldValue else { return }
+            applyGate()
+            if !isPaused { startNext() }
+        }
+    }
+    /// Gemma requests in flight, and whether Pause's `gemma_release` came while one was.
+    private var gemmaAsking = 0
+    private var releasePending = false
+
+    /// Pause sent `gemma_release`: a Gemma chunk in flight will come back "released".
+    func releaseSent() {
+        if gemmaAsking > 0 { releasePending = true }
     }
 
     /// Stop: the meeting's cleanup is cancelled for now, with nothing handed on to the action
@@ -83,6 +95,7 @@ final class MeetingCleaner {
     /// `resumePending` leaves it; the Notes button cleans it again from there.
     func stop(meetingID id: String) {
         if currentID == id {
+            releasePending = false
             task?.cancel()
             task = nil
             runtime?.setPaused(false)
@@ -108,7 +121,7 @@ final class MeetingCleaner {
     private func markStopped(_ directory: URL) {
         let output = outputDirectory(directory)
         var progress = MeetingCleanupProgress.load(from: output) ?? MeetingCleanupProgress()
-        progress.error = MeetingProcessingText.stopped
+        progress.error = MeetingProcessingText.cleanupStopped
         try? progress.save(to: output)
     }
 
@@ -224,7 +237,8 @@ final class MeetingCleaner {
     }
 
     private func startNext() {
-        guard currentID == nil else { return }
+        // paused: a meeting handed on meanwhile waits, queued, until Resume
+        guard currentID == nil, !isPaused else { return }
         while !waiting.isEmpty {
             let directory = waiting.removeFirst()
             let language = Self.language(of: directory)
@@ -305,13 +319,16 @@ final class MeetingCleaner {
             if Task.isCancelled { return nil }
             do {
                 let system = MeetingCleanupPrompt.gemmaSystem(language: language)
+                gemmaAsking += 1
+                defer { gemmaAsking -= 1 }
                 let text = try await runtime.complete(
                     system: system, user: chunk.prompt, maxTokens: chunk.gemmaMaxTokens(system: system))
                 return GemmaCleanupValidator.check(chunk, output: text, language: language)
             } catch EngineLlmError.engineStopped {
                 if Task.isCancelled { return nil }
-            } catch EngineLlmError.engine(let message) where message == MeetingProcessingText.released && isPaused {
+            } catch EngineLlmError.engine(let message) where message == MeetingProcessingText.released && releasePending {
                 // the user's Pause unloaded the model under this chunk: asked again at Resume
+                releasePending = false
                 if Task.isCancelled { return nil }
             } catch {
                 if Task.isCancelled { return nil }

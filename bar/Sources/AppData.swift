@@ -937,7 +937,8 @@ final class NativeAppStore: ObservableObject {
     /// runs after the cleanup), so no button is offered yet.
     func actionsState(for note: MeetingNote) -> NoteActionsState {
         let state = NoteActionsState.resolve(
-            transcript: note.transcript, file: note.actions, job: actionJobs[note.id], gemma: gemmaState)
+            transcript: note.transcript, file: note.actions, job: actionJobs[note.id], gemma: gemmaState,
+            savedError: note.actionsError)
         if case .offer = state, case .cleaning = cleanupState(note) { return .hidden }
         return state
     }

@@ -129,6 +129,9 @@ enum MeetingProcessingText {
     /// The user-stopped marker: the `error` of a meeting's progress file after Stop, so nothing
     /// restarts it at launch; Notes shows it with the Transcribe button.
     static let stopped = "Stopped. Transcribe again to continue."
+    /// The same marker for a stopped cleanup and a stopped action-item job.
+    static let cleanupStopped = "Stopped. Clean up to continue."
+    static let actionsStopped = "Stopped. Find action items to continue."
     /// The engine's answer to a job a `gemma_release` cut short (engine `RELEASED`).
     static let released = "meeting model released"
     static let defaultTitle = "Note taker"
@@ -282,9 +285,13 @@ final class MeetingProcessingController: ObservableObject {
     private var failedKeys: Set<String> = []
     /// The newest failure of each meeting still in the pipeline.
     private var failures: [String: (stage: MeetingProcessingStage, message: String)] = [:]
-    /// The last live status: when no work is left, it becomes "Done" or the failure.
+    /// The last live status: when its meeting has no work left, it becomes "Done" or its failure.
     private var lastLive: MeetingProcessingStatus?
-    private var stopping: Set<String> = []
+    /// Meetings the user stopped: they end with no "Done".
+    private var stopped: Set<String> = []
+    /// A failure shown until dismissed, even while other meetings go on.
+    private var heldFailure: MeetingProcessingStatus?
+    private var settleScheduled = false
     private var hideGeneration = 0
 
     init(
@@ -342,6 +349,10 @@ final class MeetingProcessingController: ObservableObject {
     }
 
     /// Recompute from the job tables and the engine's state: called whenever any of them changes.
+    ///
+    /// When the shown meeting leaves every table, its end ("Done", its failure, or nothing after
+    /// Stop) is decided on the next main-actor turn (`settle`), not now: a stage clears its job
+    /// before it hands the meeting to the next one, and in that gap the meeting only seems done.
     func refresh() {
         noteFailures()
         let current = inputs()
@@ -355,27 +366,64 @@ final class MeetingProcessingController: ObservableObject {
         }
         let ids = Set(entries.map(\.id))
         described = described.filter { ids.contains($0.key) }
-        if let live = MeetingProcessingStatusBuilder.status(current) {
-            if status.map({ !$0.state.isLive }) ?? false { hideGeneration += 1 }
-            lastLive = live
-            status = live
-        } else if let last = lastLive {
+        if let last = lastLive, !ids.contains(last.meetingID) {
+            scheduleSettle()
+        } else {
+            show(MeetingProcessingStatusBuilder.status(current), others: entries.count)
+        }
+        failures = failures.filter { ids.contains($0.key) || $0.key == lastLive?.meetingID }
+        updateMemory()
+        syncMonitor()
+    }
+
+    /// The live status, unless a failure is held (then only its "+N queued" follows).
+    private func show(_ live: MeetingProcessingStatus?, others: Int) {
+        if var held = heldFailure {
+            held.queued = others
+            if status != held { status = held }
+            if let live { lastLive = live }
+            return
+        }
+        guard let live else { return }  // "Done" stays until its timer, nothing stays nothing
+        if status.map({ !$0.state.isLive }) ?? false { hideGeneration += 1 }
+        lastLive = live
+        if status != live { status = live }
+    }
+
+    private func scheduleSettle() {
+        guard !settleScheduled else { return }
+        settleScheduled = true
+        Task { @MainActor [weak self] in self?.settle() }
+    }
+
+    /// The shown meeting left every table and stayed out: it ended. Stopped: nothing; failed:
+    /// the failure stays until dismissed; else "Done" when nothing else runs (hidden after 4 s).
+    /// With no work left at all a pause has nothing to hold and ends.
+    private func settle() {
+        settleScheduled = false
+        noteFailures()
+        let current = inputs()
+        let entries = MeetingProcessingStatusBuilder.entries(current)
+        let live = MeetingProcessingStatusBuilder.status(current)
+        if let last = lastLive, !entries.contains(where: { $0.id == last.meetingID }) {
             lastLive = nil
-            setQueuesPaused(false)
-            if stopping.contains(last.meetingID) {
-                status = nil
+            if stopped.remove(last.meetingID) != nil {
+                if heldFailure == nil, live == nil { status = nil }
             } else if let failure = failures.removeValue(forKey: last.meetingID) {
-                status = MeetingProcessingStatus(
+                heldFailure = MeetingProcessingStatus(
                     meetingID: last.meetingID, title: last.title, stage: failure.stage,
-                    state: .failed(failure.message), fraction: nil, queued: 0)
-            } else {
+                    state: .failed(failure.message), fraction: nil, queued: entries.count)
+                hideGeneration += 1
+            } else if live == nil, heldFailure == nil {
                 status = MeetingProcessingStatus(
                     meetingID: last.meetingID, title: last.title, stage: last.stage, state: .finished, fraction: 1,
                     queued: 0)
                 scheduleHide()
             }
         }
-        failures = failures.filter { ids.contains($0.key) }
+        if live == nil { setQueuesPaused(false) }
+        show(live, others: entries.count)
+        failures = failures.filter { id, _ in entries.contains { $0.id == id } }
         updateMemory()
         syncMonitor()
     }
@@ -461,7 +509,13 @@ final class MeetingProcessingController: ObservableObject {
         guard let status, status.state.isLive, !isPaused else { return }
         let release = gemmaInUse() || link.memory != nil || link.state == .loading
         setQueuesPaused(true)
-        if release { link.release() }
+        if release {
+            link.release()
+            // what each queue has in flight comes back "released": a put-back, even after Resume
+            transcriber.releaseSent()
+            cleaner.releaseSent()
+            actions.releaseSent()
+        }
         NSLog("phonon meeting processing: paused \(status.meetingID)\(release ? ", model released" : "")")
         refresh()
     }
@@ -484,13 +538,13 @@ final class MeetingProcessingController: ObservableObject {
         // runs (it would come back "released" outside a pause and fail), nor when Pause already
         // released the model.
         if !isPaused, gemmaInUse(), !gemmaInUse(except: id) { link.release() }
-        stopping.insert(id)
+        stopped.insert(id)
         transcriber.stop(meetingID: id)
         cleaner.stop(meetingID: id)
         actions.stop(meetingID: id)
         NSLog("phonon meeting processing: stopped \(id)")
-        refresh()
-        stopping.remove(id)
+        // A stop hands nothing on: its end is known now.
+        settle()
         onStopped?(id)
     }
 
@@ -498,8 +552,9 @@ final class MeetingProcessingController: ObservableObject {
     func dismiss() {
         guard let status, !status.state.isLive else { return }
         hideGeneration += 1
+        heldFailure = nil
         self.status = nil
-        updateMemory()
-        syncMonitor()
+        // the next meeting's status, if any is going on
+        refresh()
     }
 }

@@ -60,6 +60,15 @@ struct NoteActionsView: View {
                     }
                 }
             }
+        case .stopped:
+            section(copy: nil) {
+                HStack(spacing: 12) {
+                    Button("Find action items", action: onFind)
+                        .buttonStyle(PillButtonStyle(primary: false))
+                        .help("Go on finding the action items of this meeting, on this Mac")
+                    Text(MeetingProcessingText.actionsStopped).font(.system(size: 12.5)).foregroundStyle(EmberTheme.mute)
+                }
+            }
         case .unavailable(let reason):
             section(copy: nil) {
                 Text(reason)

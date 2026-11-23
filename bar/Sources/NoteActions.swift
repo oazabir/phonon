@@ -114,11 +114,14 @@ enum NoteActionsState: Equatable {
     case offer(needsModel: Bool)
     /// The button is not offered on this Mac; a quiet note says why.
     case unavailable(String)
+    /// The user stopped the job from the progress panel: the button goes on from the windows done.
+    case stopped
 
     /// The meeting's language is not an input: an English meeting needs the model for this as
     /// much as any other, so the one rule is the model's state.
     static func resolve(
-        transcript: MeetingTranscript?, file: MeetingActionsFile?, job: MeetingActionsJob?, gemma: GemmaState
+        transcript: MeetingTranscript?, file: MeetingActionsFile?, job: MeetingActionsJob?, gemma: GemmaState,
+        savedError: String? = nil
     ) -> NoteActionsState {
         guard let transcript, !transcript.turns.isEmpty else { return .hidden }
         switch job {
@@ -130,6 +133,7 @@ enum NoteActionsState: Equatable {
             let groups = NoteActionRows.rows(file, turns: transcript.turns)
             return groups.isEmpty ? .empty : .ready(groups)
         }
+        if savedError == MeetingProcessingText.actionsStopped, gemma != .tooSmall { return .stopped }
         switch gemma {
         case .tooSmall: return .unavailable(MeetingLanguagePickerModel.memoryReason)
         case .ready: return .offer(needsModel: false)

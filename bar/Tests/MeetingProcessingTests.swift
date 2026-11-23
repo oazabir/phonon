@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 import XCTest
 
@@ -30,7 +31,11 @@ private final class Harness {
     var failedCleanups: [String] = []
     let meetings: URL
 
-    init(meetings: URL, gemmaReady: Bool = true) {
+    /// Every status the controller published, in order.
+    var statuses: [MeetingProcessingStatus?] = []
+    private var statusWatch: AnyCancellable?
+
+    init(meetings: URL, gemmaReady: Bool = true, adapter: RecordingAdapter? = nil) {
         self.meetings = meetings
         let transcriber = MeetingTranscriber()
         let link = GemmaModelLink()
@@ -49,8 +54,11 @@ private final class Harness {
         let runtime = llm!
         cleaner = MeetingCleaner(
             environment: .init(
-                available: { false }, physicalMemory: { 32 << 30 }, availableMemory: { 8 << 30 },
-                makeRuntime: { throw CleanupSetupError.baseModel },
+                available: { adapter != nil }, physicalMemory: { 32 << 30 }, availableMemory: { 8 << 30 },
+                makeRuntime: {
+                    guard let adapter else { throw CleanupSetupError.baseModel }
+                    return (adapter, "adaptersha")
+                },
                 gemmaRuntime: { runtime }, gemmaReady: { [unowned self] in self.link.state == .ready }))
         actions = MeetingActions(runtime: runtime, gemmaReady: { [unowned self] in self.link.state == .ready })
         monitor = MemoryPressureMonitor(read: { [unowned self] in self.sample }, interval: 0)
@@ -60,6 +68,7 @@ private final class Harness {
             now: { [unowned self] in self.clock },
             after: { [unowned self] delay, work in self.scheduled.append((delay, work)) })
         controller.onStopped = { [unowned self] id in self.stopped.append(id) }
+        statusWatch = controller.$status.sink { [unowned self] in self.statuses.append($0) }
         transcriber.onJobsChanged = { [unowned self] _ in self.controller.refresh() }
         cleaner.onJobsChanged = { [unowned self] _ in self.controller.refresh() }
         actions.onJobsChanged = { [unowned self] _ in self.controller.refresh() }
@@ -94,11 +103,26 @@ private final class Harness {
     var releases: Int { commands("gemma_release").count }
     var completions: [[String: Any]] { commands("llm_complete") }
 
-    func answer(_ span: [String: Any], error: String? = nil) {
-        var event: [String: Any] = ["type": "meeting_span", "id": span["id"] as! String, "sentences": []]
+    func answer(_ span: [String: Any], error: String? = nil, sentences: [[String: Any]] = []) {
+        var event: [String: Any] = ["type": "meeting_span", "id": span["id"] as! String, "sentences": sentences]
         if let error { event["error"] = error } else { event["model"] = "m" }
         transcriber.handle(event)
     }
+}
+
+/// The English cleanup's adapter runtime, recording what it is asked.
+@MainActor
+private final class RecordingAdapter: MeetingCleanupRuntime {
+    var started = 0
+    var asked = 0
+    var label: String { "adapter" }
+    func start() async throws { started += 1 }
+    func complete(system: String, user: String, maxTokens: Int) async throws -> String {
+        asked += 1
+        return user
+    }
+    func setPaused(_ paused: Bool) {}
+    func stop() {}
 }
 
 @MainActor
@@ -382,6 +406,7 @@ final class MeetingProcessingTests: XCTestCase {
         let bn = try recording("bn1", language: "bn", mic: 150)
         h.transcriber.stop(meetingID: "en1")
         h.transcriber.enqueue(directory: bn)
+        await settle()  // the panel moves on to the next meeting once en1's end is settled
         XCTAssertEqual(h.controller.status?.meetingID, "bn1")
         XCTAssertEqual(h.controller.memory.text, MemoryLine.veryTight)
         // paused: not loaded any more
@@ -587,7 +612,7 @@ final class MeetingProcessingTests: XCTestCase {
         XCTAssertNil(h.controller.status)
         XCTAssertTrue(h.cleaner.isIdle)
         XCTAssertNil(h.cleaner.jobs["bn1"])
-        XCTAssertEqual(MeetingCleanupProgress.load(from: cleaning)?.error, MeetingProcessingText.stopped)
+        XCTAssertEqual(MeetingCleanupProgress.load(from: cleaning)?.error, MeetingProcessingText.cleanupStopped)
         let id = h.completions[0]["id"] as! String
         h.llm.handle(["type": "llm_complete", "id": id, "text": h.completions[0]["user"] as! String])
         await settle()
@@ -595,7 +620,7 @@ final class MeetingProcessingTests: XCTestCase {
         XCTAssertTrue(h.failedCleanups.isEmpty, "a stop is not a failure: no hand-off to the action step")
         XCTAssertTrue(h.actions.isIdle)
         XCTAssertNil(CleanedTranscript.load(from: cleaning))
-        XCTAssertEqual(MeetingCleanupProgress.load(from: cleaning)?.error, MeetingProcessingText.stopped)
+        XCTAssertEqual(MeetingCleanupProgress.load(from: cleaning)?.error, MeetingProcessingText.cleanupStopped)
         XCTAssertEqual(h.stopped, ["bn1"])
 
         // finding action items, with a window in flight
@@ -606,7 +631,7 @@ final class MeetingProcessingTests: XCTestCase {
         h.controller.stop()
         XCTAssertNil(h.controller.status)
         XCTAssertTrue(h.actions.isIdle)
-        XCTAssertEqual(MeetingActionsProgress.load(from: finding)?.error, MeetingProcessingText.stopped)
+        XCTAssertEqual(MeetingActionsProgress.load(from: finding)?.error, MeetingProcessingText.actionsStopped)
         await settle()
         XCTAssertEqual(h.completions.count, 2)
         XCTAssertNil(MeetingActionsFile.load(from: finding))
@@ -638,7 +663,7 @@ final class MeetingProcessingTests: XCTestCase {
         XCTAssertEqual(h.releases, 0)
     }
 
-    func test_dismiss_hides_a_finished_or_failed_status() throws {
+    func test_dismiss_hides_a_finished_or_failed_status() async throws {
         let folder = try recording("en1", language: "en", mic: 10)
         // no model installed: an English meeting ends with its transcript (no action step)
         let h = Harness(meetings: meetings, gemmaReady: false)
@@ -646,6 +671,7 @@ final class MeetingProcessingTests: XCTestCase {
         h.controller.dismiss()
         XCTAssertNotNil(h.controller.status, "dismiss does nothing while it runs")
         h.answer(h.spans[0])
+        await settle()
         XCTAssertEqual(h.controller.status?.state, .finished)
         XCTAssertEqual(h.controller.status.map { MeetingProcessingText.stage($0, memory: nil) }, "Done")
         h.controller.dismiss()
@@ -654,6 +680,7 @@ final class MeetingProcessingTests: XCTestCase {
         let broken = try recording("en2", language: "en", mic: 10)
         h.transcriber.enqueue(directory: broken)
         h.answer(h.spans.last!, error: "the speech model stopped")
+        await settle()
         XCTAssertEqual(h.controller.status?.state, .failed("the speech model stopped"))
         XCTAssertEqual(h.controller.status?.meetingID, "en2")
         // a failure stays until dismissed
@@ -667,11 +694,12 @@ final class MeetingProcessingTests: XCTestCase {
         XCTAssertNil(h.controller.status)
     }
 
-    func test_the_panel_hides_a_few_seconds_after_finished() throws {
+    func test_the_panel_hides_a_few_seconds_after_finished() async throws {
         let folder = try recording("en1", language: "en", mic: 10)
         let h = Harness(meetings: meetings, gemmaReady: false)
         h.transcriber.enqueue(directory: folder)
         h.answer(h.spans[0])
+        await settle()
         XCTAssertEqual(h.controller.status?.state, .finished)
         XCTAssertEqual(h.controller.status?.fraction, 1)
         XCTAssertEqual(h.scheduled.map(\.delay), [4])
@@ -683,12 +711,216 @@ final class MeetingProcessingTests: XCTestCase {
         let other = try recording("en3", language: "en", mic: 10)
         h.transcriber.enqueue(directory: next)
         h.answer(h.spans.last!)
+        await settle()
         XCTAssertEqual(h.controller.status?.state, .finished)
         let stale = h.scheduled.last!
         h.transcriber.enqueue(directory: other)
         XCTAssertEqual(h.controller.status?.meetingID, "en3")
         stale.work()
         XCTAssertEqual(h.controller.status?.state, .running)
+    }
+
+    // MARK: Review fixes: the hand-off during a pause, a quick Pause and Resume, held failures
+
+    func test_a_pause_holds_the_hand_off_to_cleanup_and_resume_starts_it() async throws {
+        let folder = try recording("en1", language: "en", mic: 10)
+        let adapter = RecordingAdapter()
+        let h = Harness(meetings: meetings, adapter: adapter)
+        h.transcriber.enqueue(directory: folder)
+        XCTAssertEqual(h.spans.count, 1, "the last (only) span is in flight")
+        h.controller.pause()
+        XCTAssertEqual(h.releases, 0, "the dictation model: nothing to release")
+        h.answer(
+            h.spans[0],
+            sentences: [
+                ["start": 1.0, "end": 3.0, "text": "We ship the release on Friday."],
+                ["start": 4.0, "end": 6.0, "text": "Omar writes the notes."],
+            ])
+        XCTAssertNotNil(MeetingTranscript.load(from: folder), "the transcript is written")
+        await settle()
+        XCTAssertEqual(adapter.started, 0, "no cleanup starts while paused")
+        XCTAssertEqual(adapter.asked, 0)
+        XCTAssertTrue(h.completions.isEmpty, "no action-item request either")
+        XCTAssertEqual(h.cleaner.jobs["en1"], .queued, "handed on, waiting")
+        XCTAssertEqual(h.controller.status?.state, .paused)
+        XCTAssertEqual(h.controller.status?.stage, .cleaning)
+        XCTAssertTrue(h.controller.isPaused)
+        XCTAssertFalse(h.statuses.contains { $0?.state == .finished }, "no \"Done\" flashed")
+        XCTAssertTrue(h.scheduled.isEmpty, "no hide timer armed")
+        h.controller.resume()
+        await waitUntil("the cleanup runs") { adapter.asked > 0 }
+        XCTAssertEqual(adapter.started, 1)
+    }
+
+    func test_a_pause_holds_the_hand_off_after_the_last_gemma_cleanup_chunk() async throws {
+        let folder = try transcribed("bn1", language: "bn", turns: 2)
+        let transcript = try XCTUnwrap(MeetingTranscript.load(from: folder))
+        XCTAssertEqual(MeetingCleanupChunker.chunks(transcript.turns, language: "bn").count, 1)
+        let h = Harness(meetings: meetings)
+        XCTAssertTrue(h.cleaner.enqueue(directory: folder))
+        await waitUntil("the last chunk asked") { h.completions.count == 1 }
+        h.controller.pause()
+        XCTAssertEqual(h.releases, 1)
+        // the answer beat the release
+        let chunk = h.completions[0]
+        h.llm.handle(["type": "llm_complete", "id": chunk["id"] as! String, "text": chunk["user"] as! String])
+        await waitUntil("cleaned") { h.finishedCleanups == ["bn1"] }
+        await settle()
+        XCTAssertEqual(h.completions.count, 1, "no action-item window is asked while paused")
+        XCTAssertEqual(h.actions.jobs["bn1"], .queued)
+        XCTAssertEqual(h.controller.status?.state, .paused)
+        XCTAssertEqual(h.controller.status?.stage, .findingActions)
+        XCTAssertFalse(h.statuses.contains { $0?.state == .finished })
+        h.controller.resume()
+        await waitUntil("the action step starts") { h.completions.count == 2 }
+        XCTAssertEqual(h.releases, 1)
+    }
+
+    func test_a_quick_pause_and_resume_before_the_released_answer_puts_the_item_back_once() async throws {
+        // the transcriber
+        let folder = try recording("bn1", language: "bn", mic: 150)
+        let h = Harness(meetings: meetings)
+        h.transcriber.enqueue(directory: folder)
+        let first = h.spans[0]
+        h.controller.pause()
+        h.controller.resume()
+        XCTAssertEqual(h.spans.count, 1, "the span is still in flight: nothing re-sent yet")
+        h.answer(first, error: "meeting model released")
+        guard case .running = h.transcriber.jobs["bn1"] else { return XCTFail("not failed") }
+        XCTAssertNil(MeetingTranscriptProgress.load(from: folder)?.error)
+        XCTAssertEqual(h.spans.count, 2, "re-sent exactly once")
+        XCTAssertEqual(h.spans[1]["id"] as? String, first["id"] as? String)
+        XCTAssertEqual(h.spans[1]["start_sample"] as? Int64, first["start_sample"] as? Int64)
+        // a second "released" with no release pending is an ordinary failure
+        h.answer(h.spans[1], error: "meeting model released")
+        XCTAssertEqual(h.transcriber.jobs["bn1"], .failed("meeting model released"))
+
+        // the cleaner
+        let cleaning = try transcribed("bn2", language: "bn")
+        let c = Harness(meetings: meetings)
+        XCTAssertTrue(c.cleaner.enqueue(directory: cleaning))
+        await waitUntil("chunk asked") { c.completions.count == 1 }
+        let chunk = c.completions[0]
+        c.controller.pause()
+        c.controller.resume()
+        c.llmReply = { command in
+            ["type": "llm_complete", "id": command["id"] as! String, "text": command["user"] as! String]
+        }
+        c.llm.handle(["type": "llm_complete", "id": chunk["id"] as! String, "error": "meeting model released"])
+        await waitUntil("cleaned") { c.finishedCleanups == ["bn2"] }
+        XCTAssertEqual(c.completions[1]["user"] as? String, chunk["user"] as? String, "the same chunk, once")
+        XCTAssertEqual(c.completions.filter { $0["user"] as? String == chunk["user"] as? String }.count, 2)
+        XCTAssertEqual(try XCTUnwrap(CleanedTranscript.load(from: cleaning)).rawChunks, 0, "no runtime error")
+
+        // the action step
+        let finding = try transcribed("bn3", language: "bn")
+        let a = Harness(meetings: meetings)
+        a.actions.enqueue(directory: finding)
+        await waitUntil("window asked") { a.completions.count == 1 }
+        let window = a.completions[0]
+        a.controller.pause()
+        a.controller.resume()
+        a.llm.handle(["type": "llm_complete", "id": window["id"] as! String, "error": "meeting model released"])
+        await waitUntil("asked again") { a.completions.count == 2 }
+        XCTAssertEqual(a.completions[1]["user"] as? String, window["user"] as? String)
+        guard case .running = a.actions.jobs["bn3"] else { return XCTFail("not failed") }
+        // with no release pending the same text is an ordinary failure
+        a.llm.handle(
+            ["type": "llm_complete", "id": a.completions[1]["id"] as! String, "error": "meeting model released"])
+        await waitUntil("failed") { a.actions.jobs["bn3"] == .failed("meeting model released") }
+        XCTAssertEqual(a.completions.count, 2)
+    }
+
+    func test_a_failure_stays_until_dismissed_while_other_meetings_go_on() async throws {
+        let a = try recording("2026-a", language: "en", mic: 10)
+        let b = try recording("2026-b", language: "en", mic: 150)
+        let h = Harness(meetings: meetings, gemmaReady: false)
+        h.transcriber.enqueue(directory: a)
+        h.transcriber.enqueue(directory: b)
+        XCTAssertEqual(h.controller.status?.queued, 1)
+        h.answer(h.spans[0], error: "the speech model stopped")
+        await settle()
+        let failed = try XCTUnwrap(h.controller.status)
+        XCTAssertEqual(failed.meetingID, "2026-a")
+        XCTAssertEqual(failed.state, .failed("the speech model stopped"))
+        XCTAssertEqual(failed.queued, 1, "+1 queued")
+        XCTAssertEqual(MeetingProgressView.buttons(for: failed), [.dismiss])
+        // b goes on underneath; the card does not move on
+        XCTAssertTrue(h.spans.last.map { ($0["id"] as? String)?.hasPrefix("2026-b") == true } ?? false)
+        h.answer(h.spans.last!)
+        await settle()
+        XCTAssertEqual(h.controller.status?.meetingID, "2026-a")
+        for work in h.scheduled { work.work() }
+        XCTAssertEqual(h.controller.status?.state, .failed("the speech model stopped"))
+        h.controller.dismiss()
+        XCTAssertEqual(h.controller.status?.meetingID, "2026-b")
+        XCTAssertEqual(h.controller.status?.state, .running)
+    }
+
+    func test_stopped_cleanup_and_action_steps_have_their_own_muted_notes_lines() throws {
+        XCTAssertEqual(MeetingProcessingText.stopped, "Stopped. Transcribe again to continue.")
+        XCTAssertEqual(MeetingProcessingText.cleanupStopped, "Stopped. Clean up to continue.")
+        XCTAssertEqual(MeetingProcessingText.actionsStopped, "Stopped. Find action items to continue.")
+        let transcript = MeetingTranscript(
+            model: "m", createdAt: "",
+            turns: [.init(startSeconds: 0, endSeconds: 1, speaker: .me, text: "We ship on Friday.")])
+        XCTAssertEqual(
+            NoteCleanupState.resolve(
+                transcript: transcript, cleaned: nil, job: nil, savedError: MeetingProcessingText.cleanupStopped),
+            .stopped)
+        XCTAssertEqual(
+            NoteCleanupState.resolve(transcript: transcript, cleaned: nil, job: nil, savedError: "boom"), .failed("boom"))
+        XCTAssertEqual(
+            NoteActionsState.resolve(
+                transcript: transcript, file: nil, job: nil, gemma: .ready,
+                savedError: MeetingProcessingText.actionsStopped),
+            .stopped)
+        XCTAssertEqual(
+            NoteActionsState.resolve(transcript: transcript, file: nil, job: nil, gemma: .ready, savedError: "boom"),
+            .offer(needsModel: false))
+        // Notes reads the action step's marker from its progress file
+        let folder = try transcribed("m1", language: "en")
+        var progress = MeetingActionsProgress()
+        progress.error = MeetingProcessingText.actionsStopped
+        try progress.save(to: folder)
+        let note = MeetingNote.loadAll(from: meetings).first { $0.id == "m1" }
+        XCTAssertEqual(note?.actionsError, MeetingProcessingText.actionsStopped)
+    }
+
+    func test_the_card_grows_with_a_long_failure_and_the_waiting_bar_steps_slowly() {
+        XCTAssertLessThanOrEqual(1 / MeetingProgressView.indeterminateStep, 4, "at most 4 updates a second")
+        func failed(_ message: String) -> MeetingProcessingStatus {
+            MeetingProcessingStatus(
+                meetingID: "m", title: "Zoom", stage: .cleaning, state: .failed(message), fraction: nil, queued: 0)
+        }
+        let long = String(
+            repeating: "Not enough free memory and swap to load the language model; close some apps. ", count: 3)
+        let inner = MeetingProgressPanel.width - 2 * MeetingProgressPanel.padding.width
+        let text = MeetingProgressPanel.textHeight(
+            long, font: MeetingProgressPanel.stageFont, width: inner, lines: nil)
+        let line = MeetingProgressPanel.textHeight("Ag", font: MeetingProgressPanel.stageFont, width: inner, lines: 1)
+        XCTAssertGreaterThanOrEqual(text, line * 4, "four lines or more")
+        let size = MeetingProgressPanel.size(for: failed(long), memoryText: MemoryLine.veryTight)
+        XCTAssertGreaterThan(size.height, 134, "4 lines of error plus 2 of memory")
+        XCTAssertGreaterThanOrEqual(
+            size.height,
+            text + MeetingProgressPanel.titleHeight + 2 * MeetingProgressPanel.padding.height
+                + 2 * MeetingProgressPanel.spacing)
+        XCTAssertLessThanOrEqual(size.height, MeetingProgressPanel.maxHeight)
+        let huge = MeetingProgressPanel.size(for: failed(String(repeating: long, count: 10)))
+        XCTAssertEqual(huge.height, MeetingProgressPanel.maxHeight)
+        XCTAssertEqual(MeetingProgressPanel.size(for: failed("x")).height, 100)
+        // a running card with the longest memory line stays 320 x 100
+        let running = MeetingProcessingStatus(
+            meetingID: "m", title: "Zoom", stage: .transcribing, state: .running, fraction: 0.5, queued: 0)
+        XCTAssertEqual(MeetingProgressPanel.size(for: running, memoryText: MemoryLine.veryTight).height, 100)
+        // the tall card is still placed inside a notched screen and a second display
+        for visible in [CGRect(x: 0, y: 70, width: 1512, height: 875), CGRect(x: -1920, y: 0, width: 1840, height: 1055)]
+        {
+            let frame = MeetingProgressPanel.frame(visible: visible, size: size)
+            XCTAssertTrue(visible.contains(frame))
+            XCTAssertEqual(frame.maxY, visible.maxY - 12)
+        }
     }
 
     // MARK: The panel

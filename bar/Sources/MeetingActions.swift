@@ -535,7 +535,19 @@ final class MeetingActions {
     /// The user paused the processing (the progress panel): no window starts, and a window that
     /// comes back "released" is asked again at Resume, counting as no failure.
     var isPaused = false {
-        didSet { if isPaused != oldValue { applyGate() } }
+        didSet {
+            guard isPaused != oldValue else { return }
+            applyGate()
+            if !isPaused { startNext() }
+        }
+    }
+    /// Requests in flight, and whether Pause's `gemma_release` came while one was.
+    private var asking = 0
+    private var releasePending = false
+
+    /// Pause sent `gemma_release`: a window in flight will come back "released".
+    func releaseSent() {
+        if asking > 0 { releasePending = true }
     }
 
     /// Stop: the meeting's action-item job is cancelled for now. Its progress file keeps the
@@ -543,6 +555,7 @@ final class MeetingActions {
     /// button runs it again from there.
     func stop(meetingID id: String) {
         if currentID == id {
+            releasePending = false
             task?.cancel()
             task = nil
             if let directory = currentDirectory { markStopped(directory) }
@@ -565,7 +578,7 @@ final class MeetingActions {
     private func markStopped(_ directory: URL) {
         let output = outputDirectory(directory)
         var progress = MeetingActionsProgress.load(from: output) ?? MeetingActionsProgress()
-        progress.error = MeetingProcessingText.stopped
+        progress.error = MeetingProcessingText.actionsStopped
         try? progress.save(to: output)
     }
 
@@ -648,7 +661,8 @@ final class MeetingActions {
     }
 
     private func startNext() {
-        guard currentID == nil else { return }
+        // paused: a meeting handed on meanwhile waits, queued, until Resume
+        guard currentID == nil, !isPaused else { return }
         while !waiting.isEmpty {
             let directory = waiting.removeFirst()
             guard gemmaReady() else {
@@ -738,6 +752,8 @@ final class MeetingActions {
             await gate()
             if Task.isCancelled { return nil }
             do {
+                asking += 1
+                defer { asking -= 1 }
                 let text = try await runtime.complete(
                     system: system, user: prompt, maxTokens: MeetingActionsPrompt.maxTokens(system: system, user: prompt))
                 if Task.isCancelled { return nil }
@@ -749,8 +765,9 @@ final class MeetingActions {
                 if Task.isCancelled { return nil }
             } catch EngineLlmError.notReady {
                 if Task.isCancelled { return nil }
-            } catch EngineLlmError.engine(let message) where message == MeetingProcessingText.released && isPaused {
+            } catch EngineLlmError.engine(let message) where message == MeetingProcessingText.released && releasePending {
                 // the user's Pause unloaded the model under this window: asked again at Resume
+                releasePending = false
                 if Task.isCancelled { return nil }
             } catch EngineLlmError.engine(let message) {
                 return Task.isCancelled ? nil : .failed(message)

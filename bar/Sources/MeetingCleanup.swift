@@ -673,6 +673,8 @@ enum NoteCleanupState: Equatable {
     case cleaning(progress: Double?, paused: Bool)
     /// Stopped or skipped (memory), with the reason; the button retries.
     case failed(String)
+    /// The user stopped it from the progress panel: the button goes on from the chunks done.
+    case stopped
     /// Not cleaned and nothing running: the button offers it when cleanup is possible.
     case none
 
@@ -686,7 +688,9 @@ enum NoteCleanupState: Equatable {
         case .queued: return .cleaning(progress: nil, paused: false)
         case .running(let progress, let paused): return .cleaning(progress: progress, paused: paused)
         case .failed(let message): return .failed(message)
-        case nil: return savedError.map { .failed($0) } ?? .none
+        case nil:
+            if savedError == MeetingProcessingText.cleanupStopped { return .stopped }
+            return savedError.map { .failed($0) } ?? .none
         }
     }
 }

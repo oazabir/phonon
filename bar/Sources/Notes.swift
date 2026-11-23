@@ -21,11 +21,13 @@ struct MeetingNote: Identifiable, Equatable {
     /// The meeting's action items, actions.json, when it was made from the transcript the
     /// meeting has now (MeetingActions.isCurrent).
     var actions: MeetingActionsFile?
+    /// Why the last action-item job stopped, from actions.partial.json.
+    var actionsError: String?
 
     init(
         metadata: MeetingMetadata, directory: URL, transcript: MeetingTranscript? = nil,
         transcriptError: String? = nil, cleaned: CleanedTranscript? = nil, cleanupError: String? = nil,
-        actions: MeetingActionsFile? = nil
+        actions: MeetingActionsFile? = nil, actionsError: String? = nil
     ) {
         self.metadata = metadata
         self.directory = directory
@@ -34,6 +36,7 @@ struct MeetingNote: Identifiable, Equatable {
         self.cleaned = cleaned
         self.cleanupError = cleanupError
         self.actions = actions
+        self.actionsError = actionsError
     }
 
     var id: String { metadata.id }
@@ -127,7 +130,7 @@ struct MeetingNote: Identifiable, Equatable {
                 cleanupError: MeetingCleanupProgress.load(from: folder)?.error,
                 actions: transcript.flatMap {
                     MeetingActions.isCurrent(output: folder, transcript: $0) ? MeetingActionsFile.load(from: folder) : nil
-                })
+                }, actionsError: MeetingActionsProgress.load(from: folder)?.error)
         }
         .sorted { ($0.startedAt ?? .distantPast) > ($1.startedAt ?? .distantPast) }
     }
@@ -679,6 +682,13 @@ struct NoteDetail: View {
                     .font(.system(size: 12.5))
                     .foregroundStyle(EmberTheme.warm)
                     .textSelection(.enabled)
+            }
+        case .stopped:
+            HStack(spacing: 12) {
+                if cleanupAvailable {
+                    Button("Clean up", action: onCleanUp).buttonStyle(PillButtonStyle(primary: false))
+                }
+                Text(MeetingProcessingText.cleanupStopped).font(.system(size: 12.5)).foregroundStyle(EmberTheme.mute)
             }
         case .none:
             if cleanupAvailable {

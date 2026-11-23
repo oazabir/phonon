@@ -71,6 +71,15 @@ final class MeetingTranscriber {
     /// The user paused the processing (the progress panel): no span is sent and no meeting
     /// starts; a span in flight that comes back "released" is put back. Clearing it sends the
     /// span at the saved cursor.
+    /// The span that was in flight when Pause sent `gemma_release`: its "released" answer puts
+    /// it back, whether or not the user resumed before the answer came.
+    private var releasePendingSpan: String?
+
+    /// Pause sent `gemma_release`: the span in flight (if any) will come back "released".
+    func releaseSent() {
+        releasePendingSpan = current?.inFlight?.id
+    }
+
     var isPaused = false {
         didSet {
             guard isPaused != oldValue, !isPaused else { return }
@@ -85,6 +94,7 @@ final class MeetingTranscriber {
     /// ends as a failed one does: the old transcript stays and the staged run is dropped.
     func stop(meetingID id: String) {
         if let job = current, job.id == id {
+            releasePendingSpan = nil
             var progress = job.progress
             progress.error = MeetingProcessingText.stopped
             if replacing.contains(id) {
@@ -148,6 +158,7 @@ final class MeetingTranscriber {
         engineReady = ready
         if !ready {
             current?.inFlight = nil
+            releasePendingSpan = nil
             return
         }
         if current == nil { startNext() } else { sendNextSpan() }
@@ -312,10 +323,13 @@ final class MeetingTranscriber {
         else { return }
         job.inFlight = nil
         if let error = ev["error"] as? String {
-            if isPaused && error == MeetingProcessingText.released {
-                // the user's Pause unloaded the model under this span: it goes again at Resume
+            if error == MeetingProcessingText.released, releasePendingSpan == id {
+                // the user's Pause unloaded the model under this span: it goes again (now, if
+                // Resume came before this answer; else at Resume), and is no failure
+                releasePendingSpan = nil
                 NSLog("phonon meeting transcript: \(job.id) span put back (paused)")
                 current = job
+                sendNextSpan()
                 return
             }
             fail(job, message: error)

@@ -12,9 +12,17 @@ import SwiftUI
 final class MeetingProgressPanel: NSPanel {
     static let width: CGFloat = 320
     static let height: CGFloat = 100
-    /// A failure's text gets more lines.
-    static let failedHeight: CGFloat = 132
+    /// The tallest the card grows for a long failure text.
+    static let maxHeight: CGFloat = 200
     static let margin: CGFloat = 12
+    /// The card's layout, shared with `MeetingProgressView`.
+    static let padding = CGSize(width: 12, height: 9)
+    static let spacing: CGFloat = 5
+    static let titleHeight: CGFloat = 20
+    static let barHeight: CGFloat = 4
+    static let dotColumn: CGFloat = 13
+    static let stageFont = NSFont.systemFont(ofSize: 12)
+    static let memoryFont = NSFont.systemFont(ofSize: 10.5)
 
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
@@ -37,9 +45,35 @@ final class MeetingProgressPanel: NSPanel {
         appearance = NSAppearance(named: .darkAqua)
     }
 
-    static func size(for status: MeetingProcessingStatus?) -> CGSize {
-        if case .failed? = status?.state { return CGSize(width: width, height: failedHeight) }
-        return CGSize(width: width, height: height)
+    /// The card's size from its content: 320 x 100 for a running status; a failure grows with
+    /// its text (and the memory line's), up to `maxHeight`.
+    static func size(for status: MeetingProcessingStatus?, memoryText: String = MemoryLine.veryTight) -> CGSize {
+        let inner = width - 2 * padding.width
+        let memory = textHeight(memoryText, font: memoryFont, width: inner - dotColumn, lines: 2)
+        var content = padding.height * 2 + titleHeight + spacing + memory
+        if case .failed(let message)? = status?.state {
+            content += textHeight(message, font: stageFont, width: inner, lines: nil) + spacing
+        } else {
+            content += textHeight("Ag", font: stageFont, width: inner, lines: 1) + barHeight + 2 * spacing
+        }
+        return CGSize(width: width, height: min(maxHeight, max(height, content.rounded(.up))))
+    }
+
+    /// The height `text` takes in `font` at `width`, at most `lines` lines.
+    static func textHeight(_ text: String, font: NSFont, width: CGFloat, lines: Int?) -> CGFloat {
+        let line = ceil(font.ascender - font.descender + font.leading)
+        let measured = ceil(
+            NSAttributedString(string: text, attributes: [.font: font]).boundingRect(
+                with: CGSize(width: width, height: .greatestFiniteMagnitude),
+                options: [.usesLineFragmentOrigin, .usesFontLeading]
+            ).height)
+        return lines.map { min(measured, line * CGFloat($0)) } ?? max(measured, line)
+    }
+
+    /// The menu-bar screen's visible frame ("the main display"; `NSScreen.main` follows the key
+    /// window instead).
+    static func displayFrame() -> CGRect {
+        (NSScreen.screens.first ?? NSScreen.main)?.visibleFrame ?? .zero
     }
 
     /// Top-right of `visible` (the screen's `visibleFrame`: below the menu bar, notch included,
@@ -70,6 +104,9 @@ struct MeetingProgressView: View {
     static let amber = Color(red: 0xf0 / 255, green: 0xa8 / 255, blue: 0x30 / 255)
     static let red = Color(red: 0xff / 255, green: 0x4d / 255, blue: 0x3d / 255)
     static let mute = Color(red: 0xa8 / 255, green: 0x9c / 255, blue: 0x90 / 255)
+    /// The waiting bar moves at most 4 times a second (a memory wait can last 30 minutes; each
+    /// step is one linear animation, not a redraw per frame).
+    static let indeterminateStep: TimeInterval = 0.25
 
     static func buttons(for status: MeetingProcessingStatus) -> [MeetingProgressButton] {
         switch status.state {
@@ -95,8 +132,8 @@ struct MeetingProgressView: View {
     }
 
     var body: some View {
-        let size = MeetingProgressPanel.size(for: status)
-        VStack(alignment: .leading, spacing: 5) {
+        let size = MeetingProgressPanel.size(for: status, memoryText: memory.text)
+        VStack(alignment: .leading, spacing: MeetingProgressPanel.spacing) {
             HStack(spacing: 6) {
                 Text(status.title)
                     .font(.system(size: 13, weight: .semibold))
@@ -112,12 +149,12 @@ struct MeetingProgressView: View {
                 Spacer(minLength: 4)
                 ForEach(Self.buttons(for: status), id: \.self) { button($0) }
             }
-            .frame(height: 20)
+            .frame(height: MeetingProgressPanel.titleHeight)
             HStack(spacing: 6) {
                 Text(stageText)
                     .font(.system(size: 12))
                     .foregroundColor(failed ? Self.red : MeetingPopupStyle.ghostText)
-                    .lineLimit(failed ? 4 : 1)
+                    .lineLimit(failed ? 8 : 1)
                     .minimumScaleFactor(failed ? 1 : 0.8)
                     .fixedSize(horizontal: false, vertical: failed)
                     .accessibilityLabel("Status: \(stageText)")
@@ -132,8 +169,8 @@ struct MeetingProgressView: View {
             if !failed { progressBar }
             memoryLine
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 9)
+        .padding(.horizontal, MeetingProgressPanel.padding.width)
+        .padding(.vertical, MeetingProgressPanel.padding.height)
         .frame(width: size.width, height: size.height, alignment: .topLeading)
         .background(
             RoundedRectangle(cornerRadius: 14, style: .continuous)
@@ -159,14 +196,15 @@ struct MeetingProgressView: View {
                 }
                 .accessibilityValue("\(Int((fraction * 100).rounded())) percent")
             } else {
-                TimelineView(.animation(minimumInterval: 1 / 30)) { context in
+                TimelineView(.periodic(from: .now, by: Self.indeterminateStep)) { context in
                     GeometryReader { geometry in
-                        let phase = context.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 1.6) / 1.6
+                        let phase = context.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 2) / 2
                         let segment = geometry.size.width * 0.3
                         ZStack(alignment: .leading) {
                             Capsule().fill(track)
                             Capsule().fill(fill.opacity(0.8)).frame(width: segment)
                                 .offset(x: (geometry.size.width + segment) * phase - segment)
+                                .animation(.linear(duration: Self.indeterminateStep), value: phase)
                         }
                         .clipShape(Capsule())
                     }
@@ -174,7 +212,7 @@ struct MeetingProgressView: View {
                 .accessibilityValue("waiting")
             }
         }
-        .frame(height: 4)
+        .frame(height: MeetingProgressPanel.barHeight)
         .accessibilityElement()
         .accessibilityLabel("Meeting processing progress")
     }
@@ -249,10 +287,17 @@ final class MeetingProgressPanelController {
     private var panel: MeetingProgressPanel?
     private var host: FirstMouseHostingView<AnyView>?
     private var watch: AnyCancellable?
+    private var screens: NSObjectProtocol?
 
     init(controller: MeetingProcessingController, link: GemmaModelLink) {
         self.controller = controller
         self.link = link
+        // a display added, removed or rearranged, or the Dock moved: place it again
+        screens = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.place() }
+        }
         watch = controller.$status.combineLatest(controller.$memory, link.$memory)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] status, memory, engine in
@@ -274,7 +319,7 @@ final class MeetingProgressPanelController {
                 onResume: { [weak controller] in controller?.resume() },
                 onStop: { [weak controller] in controller?.stop() },
                 onDismiss: { [weak controller] in controller?.dismiss() }))
-        let size = MeetingProgressPanel.size(for: status)
+        let size = MeetingProgressPanel.size(for: status, memoryText: memory.text)
         if let host {
             host.rootView = view
         } else {
@@ -282,9 +327,17 @@ final class MeetingProgressPanelController {
             panel.contentView = made
             host = made
         }
-        let visible = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame ?? .zero
-        panel.setFrame(MeetingProgressPanel.frame(visible: visible, size: size), display: true)
-        host?.frame = NSRect(origin: .zero, size: size)
+        self.size = size
+        place()
         if !panel.isVisible { panel.orderFrontRegardless() }  // never makeKey: it must not take focus
+    }
+
+    private var size = MeetingProgressPanel.size(for: nil)
+
+    private func place() {
+        guard let panel else { return }
+        panel.setFrame(
+            MeetingProgressPanel.frame(visible: MeetingProgressPanel.displayFrame(), size: size), display: true)
+        host?.frame = NSRect(origin: .zero, size: size)
     }
 }
