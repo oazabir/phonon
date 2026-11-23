@@ -27,7 +27,8 @@
 //!   host too; `mute` ranges (the track's own sample rate) are silenced before gemma hears them
 //!   {"cmd":"gemma_status"}  — answered by a `gemma` event
 //!   {"cmd":"gemma_fetch"}  — download the Gemma runtime and model (after the user agreed)
-//!   {"cmd":"gemma_release"}  — the bar is done with Gemma for now: stop its server
+//!   {"cmd":"gemma_release"}  — stop the Gemma server now (done, or the user paused): a request
+//!   in flight and the jobs queued before it are answered with the error `meeting model released`
 //!   {"cmd":"llm_complete","id":"...","system":"...","user":"...","max_tokens":512}  — text only,
 //!   on the Gemma server, one at a time after any Gemma span before it, held while dictation runs
 //!   {"cmd":"dictation_end","id":"..."}  — a dictation ended with no WAV or stream to finish

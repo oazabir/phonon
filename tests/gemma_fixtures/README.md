@@ -81,3 +81,17 @@ PHONON_DATA_ROOT=<scratch root> scripts/gemma_gate_report.sh \
 
 It prints `error_rate` (percent), `error_rate_edits` and `error_rate_reference_units` for those
 clips only, with counts and timings; no text. The reference file must never be committed.
+
+## Developer memory switches (never set by the app)
+
+The engine reads `PHONON_GEMMA_MEMORY_GATE` from its environment, so a stray value in a shell
+that launches the engine reaches it too. Only these values mean anything:
+
+- `off` bypasses the memory gate entirely (no reading, no wait): for measurements only.
+- `fake` reads the gate's inputs from `PHONON_GEMMA_FAKE_MEMORY` instead of the Mac:
+  `ram=<bytes>,swap=<bytes>,disk=<bytes>,pressure=<1|2|4>`, or `@<file>` holding that line (read
+  again at every check, so a test can change it while a job waits). A missing key is an
+  unreadable input, and `fake` without numbers fails closed: no job starts. A pressure outside
+  1, 2 and 4 is unknown and fails closed too.
+
+Any other value (including none) is the real gate.

@@ -1215,9 +1215,13 @@ fn a_blocked_job_sends_nothing_and_starts_when_memory_recovers() {
     assert!(body.get("error").is_none(), "{body}");
     assert_eq!(fake.bodies().len(), 1);
     assert!(asked.load(Ordering::SeqCst) >= 2, "the gate looked again");
-    let status = host.status_json();
-    assert_eq!(status["memory"]["ok"], true, "{status}");
-    assert_eq!(status["memory"]["reason"], Value::Null);
+    assert!(
+        events.iter().any(|e| matches!(e, GemmaEvent::Status(v)
+            if v["memory"]["ok"] == true && v["memory"]["reason"] == Value::Null)),
+        "the reading that let it start went out: {events:?}"
+    );
+    // the job is answered: the host is idle and its status carries no memory object
+    assert!(host.status_json().get("memory").is_none());
 }
 
 #[test]
@@ -1303,4 +1307,168 @@ fn engine_events_render_the_protocol_shapes() {
         crate::llm_complete_json(&err.into_engine_event()),
         Some(json!({"type":"llm_complete","id":"c","error":"boom"}))
     );
+}
+
+// MARK: release while a request is in flight (spec section 16), gate polish (Task 18 amendments)
+
+#[cfg(unix)]
+#[test]
+fn release_aborts_a_request_in_flight_and_answers_it_released() {
+    let root = installed_root("release-inflight");
+    let fake = FakeHttp::stalling(Duration::from_secs(30));
+    let mut host = GemmaHost::with_config(root.clone(), config(&fake));
+    host.complete("a".into(), "s".into(), "u".into(), 8);
+    let chunks = chunks_of(&root, SR, &tone(2.0, 0.5, 220.0, SR), &[]);
+    host.start_span(gemma_span("queued-span", chunks, 0, 2 * SR as i64, vec![]));
+    wait_until(Duration::from_secs(10), || fake.bodies().len() == 1);
+    let pid = host.server_pid().expect("server running with `a` in it");
+    let started = Instant::now();
+    host.release();
+    let mut answers: Vec<(String, String)> = Vec::new();
+    wait_for(&mut host, Duration::from_secs(6), |e| {
+        match e {
+            GemmaEvent::LlmComplete { id, result } => {
+                answers.push((id.clone(), result.clone().err().unwrap_or_default()))
+            }
+            GemmaEvent::Span { id, body } => answers.push((
+                id.clone(),
+                body["error"].as_str().unwrap_or_default().to_string(),
+            )),
+            _ => {}
+        }
+        answers.len() == 2
+    });
+    assert!(started.elapsed() < Duration::from_secs(6), "{:?}", started.elapsed());
+    answers.sort();
+    assert_eq!(
+        answers,
+        [
+            ("a".to_string(), "meeting model released".to_string()),
+            ("queued-span".to_string(), "meeting model released".to_string()),
+        ]
+    );
+    wait_until(Duration::from_secs(6), || {
+        host.server_pid().is_none() && !alive(pid)
+    });
+    assert!(
+        started.elapsed() < Duration::from_secs(7),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(!root.join("logs/gemma-server.pid").exists(), "no child left");
+    assert_eq!(fake.bodies().len(), 1, "the queued span never reached the server");
+    assert!(!host.busy());
+    let started = Instant::now();
+    drop(host);
+    assert!(started.elapsed() < Duration::from_secs(2));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_job_after_a_release_starts_the_server_again() {
+    let root = installed_root("release-again");
+    let fake = FakeHttp::stalling(Duration::from_millis(1_500));
+    let mut host = GemmaHost::with_config(root, config(&fake));
+    host.complete("a".into(), "s".into(), "u".into(), 8);
+    wait_until(Duration::from_secs(10), || fake.bodies().len() == 1);
+    let pid = host.server_pid().unwrap();
+    host.release();
+    assert_eq!(
+        completion(&mut host, "a"),
+        Err("meeting model released".to_string())
+    );
+    // sent right after the release, while the old server may still be stopping
+    host.complete("b".into(), "s".into(), "u".into(), 8);
+    assert_eq!(completion(&mut host, "b"), Ok("late".into()));
+    let again = host.server_pid().expect("started again for `b`");
+    assert_ne!(again, pid);
+    assert!(!alive(pid), "the released server is gone");
+    // a release with nothing in flight still just stops the server
+    host.release();
+    wait_until(Duration::from_secs(5), || host.server_pid().is_none());
+    assert!(!alive(again));
+}
+
+#[test]
+fn a_pressure_level_outside_1_2_4_is_unknown_and_fails_closed() {
+    for level in [0u32, 3, 5, 8, 17] {
+        let d = memory_gate_decision(&inputs(level, 64_000_000_000, 0, 0));
+        assert_eq!((d.ok, d.reason), (false, Some("unknown")), "level {level}");
+        assert_eq!(memory_name(Some(level)), None, "level {level}");
+    }
+    assert_eq!(memory_name(Some(PRESSURE_NORMAL)), Some("normal"));
+    assert_eq!(memory_name(Some(PRESSURE_WARN)), Some("warning"));
+    assert_eq!(memory_name(Some(PRESSURE_CRITICAL)), Some("critical"));
+}
+
+#[test]
+fn the_gate_arithmetic_saturates_near_u64_max_through_the_fake_switch() {
+    let max = u64::MAX;
+    let spec = format!("ram={max},swap={max},disk={max},pressure=1");
+    let read = |key| fake_memory_value(&spec, key);
+    let inputs = MemoryInputs {
+        pressure: fake_pressure(&spec),
+        reclaimable_ram_bytes: read("ram"),
+        swap_free_bytes: read("swap"),
+        disk_free_bytes: read("disk"),
+        need_bytes: GEMMA_NEED_BYTES,
+    };
+    assert_eq!(inputs.reclaimable_ram_bytes, Some(max));
+    let d = memory_gate_decision(&inputs);
+    assert!(d.ok, "{d:?}");
+    assert_eq!(d.have_bytes, max);
+    assert_eq!(d.effective_swap_bytes, max);
+    // a fake pressure that does not fit a level is unknown, not a truncated number
+    assert_eq!(fake_pressure(&format!("pressure={max}")), None);
+    assert_eq!(fake_pressure("pressure=4"), Some(PRESSURE_CRITICAL));
+    // `fake` without numbers fails closed
+    let none = MemoryInputs {
+        pressure: fake_pressure(""),
+        reclaimable_ram_bytes: fake_memory_value("", "ram"),
+        swap_free_bytes: None,
+        disk_free_bytes: None,
+        need_bytes: GEMMA_NEED_BYTES,
+    };
+    assert_eq!(memory_gate_decision(&none).reason, Some("unknown"));
+}
+
+#[test]
+fn the_status_has_no_memory_object_when_the_host_is_idle() {
+    let root = installed_root("memidle");
+    let fake = FakeHttp::with_content("ok");
+    let mut host = GemmaHost::with_config(root, config(&fake));
+    host.complete("i1".into(), "s".into(), "u".into(), 8);
+    let events = wait_for(&mut host, Duration::from_secs(20), |e| {
+        matches!(e, GemmaEvent::LlmComplete { .. })
+    });
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, GemmaEvent::Status(v) if v.get("memory").is_some())),
+        "a reading while the job was with the worker: {events:?}"
+    );
+    assert!(!host.busy());
+    assert!(host.status_json().get("memory").is_none(), "idle: no memory");
+    // later status events (a release, a state change) carry none either
+    host.release();
+    std::thread::sleep(Duration::from_millis(300));
+    for event in host.poll() {
+        if let GemmaEvent::Status(v) = event {
+            assert!(v.get("memory").is_none(), "{v}");
+        }
+    }
+}
+
+#[test]
+fn no_memory_sampler_runs_without_a_worker_and_shutdown_stops_it() {
+    let root = installed_root("sampler");
+    let fake = FakeHttp::with_content("ok");
+    let host = GemmaHost::with_config(root, config(&fake));
+    assert!(host.sampler.is_some(), "the worker started, so the sampler did");
+    let mut host = host;
+    let started = Instant::now();
+    host.shutdown();
+    assert!(host.shared.stopping());
+    assert!(host.sampler.is_none(), "joined at shutdown");
+    assert!(started.elapsed() < Duration::from_secs(2));
 }

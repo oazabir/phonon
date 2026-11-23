@@ -12,7 +12,7 @@
 
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
@@ -67,6 +67,9 @@ pub fn not_enough_memory(have: u64) -> String {
     )
 }
 pub const TOO_SMALL: &str = "Needs a Mac with 16 GB of memory";
+/// The answer of every job a `gemma_release` cut short (in flight or still queued): the bar
+/// puts the item back while its user paused or stopped the processing (spec section 16).
+pub const RELEASED: &str = "meeting model released";
 
 /// Clip audio: 16 kHz mono, 20 ms analysis frames, the speech gate of `phonon_gemma::clips`.
 const RATE: u32 = 16_000;
@@ -205,8 +208,7 @@ impl HostConfig {
                 Box::new(available_memory_bytes)
             },
             memory_pressure: if fake {
-                let read = fake_read("pressure");
-                Box::new(move || read().map(|level| level as u32))
+                Box::new(|| fake_pressure(&std::env::var("PHONON_GEMMA_FAKE_MEMORY").ok()?))
             } else {
                 Box::new(memory_pressure_level)
             },
@@ -305,11 +307,13 @@ pub fn memory_gate_decision(inputs: &MemoryInputs) -> GateDecision {
             .unwrap_or(0)
             .saturating_sub(SWAP_GROWTH_RESERVE_BYTES),
     );
-    let effective_swap = inputs.swap_free_bytes.unwrap_or(0) + growth;
+    let effective_swap = inputs.swap_free_bytes.unwrap_or(0).saturating_add(growth);
     let ram = inputs.reclaimable_ram_bytes.unwrap_or(0);
-    let have = ram + effective_swap;
+    let have = ram.saturating_add(effective_swap);
     let reason = match (inputs.pressure, inputs.reclaimable_ram_bytes) {
         (None, _) | (_, None) => Some("unknown"),
+        // a level macOS does not define is not "normal": fail closed
+        (Some(level), _) if memory_name(Some(level)).is_none() => Some("unknown"),
         (Some(PRESSURE_CRITICAL), _) => Some("pressure_critical"),
         (_, Some(ram)) if ram < RAM_HARD_FLOOR_BYTES => Some("low_ram"),
         _ if have < inputs.need_bytes => Some("low_ram_and_swap"),
@@ -360,12 +364,14 @@ pub fn memory_json(reading: &MemoryReading) -> Value {
     })
 }
 
-/// `"normal"`, `"warning"` or `"critical"` for a pressure level; None when unknown.
+/// `"normal"`, `"warning"` or `"critical"` for a pressure level; None when unknown (unread, or
+/// a level outside 1, 2 and 4).
 pub fn memory_name(pressure: Option<u32>) -> Option<&'static str> {
     match pressure? {
         PRESSURE_CRITICAL => Some("critical"),
         PRESSURE_WARN => Some("warning"),
-        _ => Some("normal"),
+        PRESSURE_NORMAL => Some("normal"),
+        _ => None,
     }
 }
 
@@ -381,6 +387,8 @@ struct Shared {
     done: AtomicBool,
     /// The running server's pid, 0 when none.
     server_pid: AtomicU32,
+    /// Counts `release` calls: a job sent before the latest one is answered `RELEASED`.
+    release_epoch: AtomicU64,
     /// Nudged (an empty line) whenever the worker queues an event: the serve loop's channel.
     waker: Mutex<Option<mpsc::Sender<String>>>,
 }
@@ -421,7 +429,8 @@ const WORKER_FAILED: &str = "the meeting model stopped unexpectedly; tap Retry";
 pub struct GemmaHost {
     root: PathBuf,
     too_small: bool,
-    jobs: Option<mpsc::Sender<Job>>,
+    /// Each job with the release epoch it was sent in.
+    jobs: Option<mpsc::Sender<(Job, u64)>>,
     events: mpsc::Receiver<WorkerEvent>,
     worker: Option<JoinHandle<()>>,
     shared: Arc<Shared>,
@@ -438,6 +447,8 @@ pub struct GemmaHost {
     memory_events: mpsc::Receiver<MemoryReading>,
     /// The last memory reading, shown in the status.
     memory: Option<MemoryReading>,
+    /// The memory sampler thread (only when the worker started and the gate is on).
+    sampler: Option<JoinHandle<()>>,
 }
 
 impl GemmaHost {
@@ -465,6 +476,7 @@ impl GemmaHost {
             stop: AtomicBool::new(false),
             done: AtomicBool::new(false),
             server_pid: AtomicU32::new(0),
+            release_epoch: AtomicU64::new(0),
             waker: Mutex::new(None),
         });
         let (jobs_tx, jobs_rx) = mpsc::channel();
@@ -480,19 +492,24 @@ impl GemmaHost {
             server: None,
             server_paused: false,
             last_job: Instant::now(),
+            epoch: 0,
         };
         let handle = std::thread::Builder::new()
             .name("phonon-gemma".into())
             .spawn(move || worker.run(jobs_rx))
             .ok();
-        {
+        // the sampler reports for the worker's jobs: none without a worker
+        let sampler = {
             let shared = Arc::clone(&shared);
-            if gate {
-                let _ = std::thread::Builder::new()
+            if gate && handle.is_some() {
+                std::thread::Builder::new()
                     .name("phonon-gemma-memory".into())
-                    .spawn(move || sample_memory(&shared, &memory_tx));
+                    .spawn(move || sample_memory(&shared, &memory_tx))
+                    .ok()
+            } else {
+                None
             }
-        }
+        };
         GemmaHost {
             root: data_root,
             too_small,
@@ -507,6 +524,7 @@ impl GemmaHost {
             ready: Vec::new(),
             memory_events: memory_rx,
             memory: None,
+            sampler,
         }
     }
 
@@ -593,8 +611,9 @@ impl GemmaHost {
             "bytes": assets::total_download_bytes(),
             "msg": msg,
         });
-        // the last memory reading while a job waited or ran: the bar can say "memory is tight"
-        if let Some(reading) = &self.memory {
+        // the last memory reading while a job waits or runs: the bar can say "memory is tight".
+        // None while the host is idle, so an old `ok:false` never lingers in later statuses.
+        if let Some(reading) = self.memory.as_ref().filter(|_| self.busy()) {
             out["memory"] = memory_json(reading);
         }
         out
@@ -610,10 +629,14 @@ impl GemmaHost {
         self.send(Job::Fetch);
     }
 
-    /// The bar is done with Gemma for now: stop the server (after any job already queued).
+    /// Stop the server now, freeing its memory: the bar is done with Gemma, or its user paused
+    /// or stopped the processing. A request in flight is cut short (the server is stopped,
+    /// SIGCONT, SIGTERM, SIGKILL after 3 s) and answered `RELEASED`, as is every job queued
+    /// before this call; a job sent after it starts the server again.
     pub fn release(&mut self) {
+        let epoch = self.shared.release_epoch.fetch_add(1, Ordering::SeqCst) + 1;
         if let Some(jobs) = &self.jobs {
-            let _ = jobs.send(Job::Release);
+            let _ = jobs.send((Job::Release, epoch));
         }
     }
 
@@ -641,7 +664,7 @@ impl GemmaHost {
         while let Ok(latest) = self.memory_events.try_recv() {
             reading = Some(latest);
         }
-        if let Some(reading) = reading {
+        if let Some(reading) = reading.filter(|_| self.busy()) {
             self.memory = Some(reading);
             out.push(GemmaEvent::Status(self.status_json()));
         }
@@ -650,6 +673,8 @@ impl GemmaHost {
                 Ok(event) => event,
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => {
+                    // the worker is gone: so is the sampler's reason to run
+                    self.shared.stop.store(true, Ordering::SeqCst);
                     if self.jobs.take().is_some() {
                         (self.log)("worker thread ended; failing the jobs it owed");
                     }
@@ -686,6 +711,9 @@ impl GemmaHost {
         self.shared
             .busy
             .store(!self.outstanding.is_empty(), Ordering::SeqCst);
+        if self.outstanding.is_empty() {
+            self.memory = None;
+        }
     }
 
     /// Stop the worker and the server, returning within about 6 s whatever the worker is
@@ -693,10 +721,14 @@ impl GemmaHost {
     /// then the server is killed, which ends it; a download still running then is left to the
     /// process exit (its staged file is safe to abandon). Also run on drop.
     pub fn shutdown(&mut self) {
+        // set first, on every path: it also ends the memory sampler (within its 100 ms step)
+        self.shared.stop.store(true, Ordering::SeqCst);
+        if let Some(sampler) = self.sampler.take() {
+            let _ = sampler.join();
+        }
         let Some(worker) = self.worker.take() else {
             return;
         };
-        self.shared.stop.store(true, Ordering::SeqCst);
         {
             let _paused = lock(&self.shared.paused);
             self.shared.unpaused.notify_all();
@@ -728,10 +760,11 @@ impl GemmaHost {
 
     fn send(&mut self, job: Job) -> bool {
         let pending = Pending::of(&job);
+        let epoch = self.shared.release_epoch.load(Ordering::SeqCst);
         let sent = self
             .jobs
             .as_ref()
-            .is_some_and(|jobs| jobs.send(job).is_ok());
+            .is_some_and(|jobs| jobs.send((job, epoch)).is_ok());
         if sent {
             self.outstanding.extend(pending);
             self.shared
@@ -799,19 +832,27 @@ struct Worker {
     /// The server is SIGSTOPped (a dictation runs).
     server_paused: bool,
     last_job: Instant,
+    /// The release epoch of the job being handled.
+    epoch: u64,
 }
 
 impl Worker {
-    fn run(mut self, jobs: mpsc::Receiver<Job>) {
+    fn run(mut self, jobs: mpsc::Receiver<(Job, u64)>) {
         // A server an earlier engine left running (it crashed, or was killed) holds 3.5 GB:
         // stop it now, not at the next Gemma job.
         self.kill_stale();
         while !self.shared.stopping() {
             match jobs.recv_timeout(Duration::from_millis(200)) {
-                Ok(job) => {
+                Ok((job, epoch)) => {
                     #[cfg(test)]
                     test_hooks::check(&job, test_hooks::Point::Worker);
+                    self.epoch = epoch;
                     let pending = Pending::of(&job);
+                    if self.released() && matches!(job, Job::Span(_) | Job::Complete { .. }) {
+                        // queued before a release: answered without touching the server
+                        self.answer_released(pending);
+                        continue;
+                    }
                     let outcome =
                         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.handle(job)));
                     if outcome.is_err() {
@@ -852,6 +893,34 @@ impl Worker {
         if self.server_paused {
             self.stop_server("after a failed job");
         }
+    }
+
+    /// A `release` came after the job being handled was sent.
+    fn released(&self) -> bool {
+        self.shared.release_epoch.load(Ordering::SeqCst) != self.epoch
+    }
+
+    fn answer_released(&self, pending: Option<Pending>) {
+        match pending {
+            Some(Pending::Span(id)) => self.send(WorkerEvent::Span {
+                id,
+                body: json!({ "error": RELEASED }),
+            }),
+            Some(Pending::Complete(id)) => self.send(WorkerEvent::Complete {
+                id,
+                result: Err(RELEASED.into()),
+            }),
+            _ => {}
+        }
+    }
+
+    /// Fails with `RELEASED` once a release came after the job being handled.
+    fn check_released(&mut self) -> Result<()> {
+        if self.released() {
+            self.stop_server("released");
+            bail!(RELEASED);
+        }
+        Ok(())
     }
 
     fn kill_stale(&self) {
@@ -907,7 +976,7 @@ impl Worker {
             } => {
                 let started = Instant::now();
                 let result = self
-                    .ask(|base, timeout| {
+                    .ask(move |base, timeout| {
                         client::complete_text(base, &system, &user, max_tokens, timeout)
                     })
                     .map_err(|error| format!("{error:#}"));
@@ -947,7 +1016,7 @@ impl Worker {
     fn wait_unpaused(&mut self) -> Result<()> {
         let shared = Arc::clone(&self.shared);
         let mut paused = lock(&shared.paused);
-        while *paused && !shared.stopping() {
+        while *paused && !shared.stopping() && !self.released() {
             if let Some(server) = &self.server {
                 if !self.server_paused {
                     server.set_paused(true);
@@ -964,6 +1033,7 @@ impl Worker {
         if shared.stopping() {
             bail!("the engine is shutting down");
         }
+        self.check_released()?;
         if self.server_paused {
             if let Some(server) = &self.server {
                 server.set_paused(false);
@@ -974,17 +1044,46 @@ impl Worker {
     }
 
     /// One request to the server: after any dictation, with the server started if need be.
-    fn ask(&mut self, request: impl FnOnce(&str, Duration) -> Result<String>) -> Result<String> {
+    /// The request runs on its own thread so a `release` can cut it short: the server is then
+    /// stopped (which ends the request) and the job fails with `RELEASED` at once.
+    fn ask(
+        &mut self,
+        request: impl FnOnce(&str, Duration) -> Result<String> + Send + 'static,
+    ) -> Result<String> {
         // A dictation can start while the server starts or waits for memory: look again after,
         // so no request (and no model load) runs beside it.
         let base = loop {
+            self.check_released()?;
             self.wait_unpaused()?;
             match self.ensure_server()? {
                 Some(base) if !self.paused() => break base,
                 _ => continue,
             }
         };
-        match request(&base, self.config.request_timeout) {
+        self.check_released()?;
+        let timeout = self.config.request_timeout;
+        let (answer_tx, answer_rx) = mpsc::channel();
+        let asked = std::thread::Builder::new()
+            .name("phonon-gemma-request".into())
+            .spawn(move || {
+                let _ = answer_tx.send(request(&base, timeout));
+            });
+        let outcome = match asked {
+            Err(error) => Err(anyhow!("could not start the request thread: {error}")),
+            Ok(_) => loop {
+                match answer_rx.recv_timeout(Duration::from_millis(25)) {
+                    Ok(outcome) => break outcome,
+                    Err(RecvTimeoutError::Timeout) => {
+                        // the abandoned thread ends when the stopped server drops its socket
+                        self.check_released()?;
+                    }
+                    Err(RecvTimeoutError::Disconnected) => {
+                        break Err(anyhow!("the request thread ended without an answer"))
+                    }
+                }
+            },
+        };
+        match outcome {
             Ok(text) => Ok(text),
             Err(error) => {
                 if let Some(server) = self.server.as_mut() {
@@ -1016,6 +1115,7 @@ impl Worker {
         let paths = assets::installed_paths(&self.root)
             .ok_or_else(|| anyhow!("The meeting model is not installed"))?;
         self.memory_gate()?;
+        self.check_released()?;
         if self.paused() {
             return Ok(None);
         }
@@ -1038,8 +1138,11 @@ impl Worker {
         }
         let _ = std::fs::write(self.pidfile(), format!("{pid} {port}\n"));
         let shared = Arc::clone(&self.shared);
+        let epoch = self.epoch;
         let ready = server
-            .wait_healthy(self.config.ready_timeout, &|| shared.stopping())
+            .wait_healthy(self.config.ready_timeout, &|| {
+                shared.stopping() || shared.release_epoch.load(Ordering::SeqCst) != epoch
+            })
             .and_then(|()| {
                 if server.is_running() {
                     Ok(())
@@ -1053,6 +1156,12 @@ impl Worker {
         if let Err(error) = ready {
             drop(server); // stops the child
             self.forget_server();
+            if self.released() {
+                // released while it loaded: no start failure, the bar asked for this
+                self.log("server start cut short (released)");
+                self.send_state(None, "");
+                bail!(RELEASED);
+            }
             return Err(self.start_failed(error, started));
         }
         self.log(&format!(
@@ -1097,6 +1206,12 @@ impl Worker {
             }
             if self.shared.stopping() {
                 bail!("the engine is shutting down");
+            }
+            if self.released() {
+                if waiting {
+                    self.send_state(None, "");
+                }
+                bail!(RELEASED);
             }
             if (clock.now)().saturating_duration_since(began) >= MEMORY_WAIT {
                 self.log("gave up waiting for memory");
@@ -1211,18 +1326,21 @@ impl Worker {
         let script = language(code).map_or(Script::Latin, |l| l.script);
         let clip_s = (clip.end - clip.start) as f32 / RATE as f32;
         let max_tokens = ((clip_s * 12.0).ceil() as u32).max(1);
-        let wav = client::encode_wav_16k_mono(&clip.audio);
+        let wav = Arc::new(client::encode_wav_16k_mono(&clip.audio));
         let prompt = asr_prompt(code);
-        let first = self.ask(|base, timeout| {
-            client::transcribe_clip(base, &wav, &prompt, max_tokens, timeout)
-        })?;
+        let first = {
+            let wav = Arc::clone(&wav);
+            self.ask(move |base, timeout| {
+                client::transcribe_clip(base, &wav, &prompt, max_tokens, timeout)
+            })?
+        };
         let first_verdict = guard::check(&first, script, clip_s);
         if first_verdict.ok {
             return Ok((Some(first_verdict.text), false, None));
         }
         let reason = first_verdict.reason;
         let strict = strict_prompt(code);
-        let retry = self.ask(|base, timeout| {
+        let retry = self.ask(move |base, timeout| {
             client::transcribe_clip(base, &wav, &strict, max_tokens, timeout)
         })?;
         let retry_verdict = guard::check(&retry, script, clip_s);
@@ -1725,6 +1843,11 @@ fn fake_memory_value(spec: &str, key: &str) -> Option<u64> {
         let (k, v) = pair.split_once('=')?;
         (k.trim() == key).then(|| v.trim().parse().ok()).flatten()
     })
+}
+
+/// The pressure level of a `PHONON_GEMMA_FAKE_MEMORY` spec.
+fn fake_pressure(spec: &str) -> Option<u32> {
+    u32::try_from(fake_memory_value(spec, "pressure")?).ok()
 }
 
 /// macOS's memory-pressure level (`sysctl -n kern.memorystatus_vm_pressure_level`): 1 normal,
