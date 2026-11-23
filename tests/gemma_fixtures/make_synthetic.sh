@@ -18,9 +18,16 @@ if [ "$#" -ne 1 ]; then
 fi
 HERE=$(cd "$(dirname "$0")" && pwd)
 OUT=$1
-case "$(cd "$(dirname "$OUT")" 2>/dev/null && pwd)/" in
-  "$(cd "$HERE/../.." && pwd)/"*) echo "refusing to write audio inside the repository: $OUT" >&2; exit 1 ;;
-esac
+# OUT itself (it may not exist yet), resolved: never the repository, inside it, or holding it
+REPO=$(cd "$HERE/../.." && pwd -P)
+if ! python3 -I -c '
+import os, sys
+out, repo = (os.path.realpath(p) for p in sys.argv[1:3])
+inside = lambda a, b: a == b or a.startswith(b.rstrip("/") + "/")
+sys.exit(1 if inside(out, repo) or inside(repo, out) else 0)' "$OUT" "$REPO"; then
+  echo "refusing to write audio inside the repository or into a folder that holds it: $OUT" >&2
+  exit 1
+fi
 command -v say >/dev/null || { echo "say not found (macOS only)" >&2; exit 1; }
 command -v afconvert >/dev/null || { echo "afconvert not found (macOS only)" >&2; exit 1; }
 

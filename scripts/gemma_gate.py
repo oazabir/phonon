@@ -65,21 +65,67 @@ def track_chunks(meta: dict, track: str) -> list[dict]:
     return sorted((c for c in rows if c.get("sample_count", 0) > 0), key=lambda c: c["start_sample"])
 
 
+# DictationFilter.leadSeconds / trailSeconds (bar/Sources/MeetingTranscript.swift)
+DICTATION_LEAD_SECONDS = 0.1
+DICTATION_TRAIL_SECONDS = 0.1
+
+
+def mic_seconds(meta: dict, host_ns: int) -> float | None:
+    """MeetingMetadata.micSeconds(hostNs:): host time as mic-track seconds, by the last anchor
+    (a chunk's first sample or a clock re-anchor) at or before it; the first anchor for a time
+    before all of them; from the first sample's host time when no chunk is timed."""
+    rate = float(max(1, int(meta.get("sample_rate", 48000))))
+    chunks = meta.get("mic_chunks") or []
+    anchors = [(c["start_sample"], c["start_host_ns"]) for c in chunks if c.get("start_host_ns") is not None]
+    jumps = list(meta.get("mic_discontinuities") or [])
+    for c in chunks:
+        jumps += c.get("discontinuities") or []
+    anchors += [(j["sample"], j["host_ns"]) for j in jumps]
+    anchors.sort(key=lambda a: a[0])
+    before = [a for a in anchors if a[1] <= host_ns]
+    anchor = before[-1] if before else (anchors[0] if anchors else None)
+    if anchor is None:
+        first = meta.get("mic_first_sample_host_ns")
+        if first is None:
+            return None
+        return (float(host_ns) - float(first)) / 1e9
+    return anchor[0] / rate + (float(host_ns) - float(anchor[1])) / 1e9
+
+
+def dictation_windows(meta: dict) -> list[tuple[float, float]]:
+    """MeetingMetadata.dictationWindows(): the dictations as mic-track seconds."""
+    out = []
+    for d in meta.get("dictations") or []:
+        start_ns, end_ns = d.get("start_host_ns"), d.get("end_host_ns")
+        if start_ns is None or end_ns is None or end_ns < start_ns:
+            continue
+        start, end = mic_seconds(meta, start_ns), mic_seconds(meta, end_ns)
+        if start is None or end is None:
+            continue
+        out.append((start, max(start, end)))
+    return out
+
+
 def mute_ranges(meta: dict, track: str) -> list[dict]:
-    """The bar's `dictationSampleRanges()` for the mic track (the call track has none)."""
+    """MeetingMetadata.dictationSampleRanges() for the mic track (the call track has none):
+    each dictation widened by the word filter's lead and trail, clamped at 0, merged where they
+    touch, exact integers (fixtures/meeting_dictation_ranges.json checks both)."""
     if track != "mic":
         return []
-    rate = meta.get("sample_rate", 48000)
-    out = []
-    for dictation in meta.get("dictations") or []:
-        start = dictation.get("start_sample")
-        end = dictation.get("end_sample")
-        if start is None and "start_seconds" in dictation:
-            start = swift_round(dictation["start_seconds"] * rate)
-            end = swift_round(dictation.get("end_seconds", dictation["start_seconds"]) * rate)
-        if start is not None and end is not None and end > start:
-            out.append({"start_sample": int(start), "end_sample": int(end)})
-    return out
+    rate = float(max(1, int(meta.get("sample_rate", 48000))))
+    ranges = []
+    for low, high in dictation_windows(meta):
+        start = max(0, swift_round((low - DICTATION_LEAD_SECONDS) * rate))
+        end = swift_round((high + DICTATION_TRAIL_SECONDS) * rate)
+        if end > start:
+            ranges.append((start, end))
+    merged: list[list[int]] = []
+    for start, end in sorted(ranges, key=lambda r: r[0]):
+        if merged and start <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], end)
+        else:
+            merged.append([start, end])
+    return [{"start_sample": start, "end_sample": end} for start, end in merged]
 
 
 def next_span(chunks: list[dict], cursor: int, rate: int):
@@ -486,9 +532,13 @@ def report(args) -> int:
 
     gemma_events: list[tuple[float, str, str]] = []
 
+    memory_seen: list[dict] = []
+
     def on_event(at, event):
         if event.get("type") == "gemma":
             gemma_events.append((at, event.get("state", ""), event.get("msg", "")))
+            if isinstance(event.get("memory"), dict):
+                memory_seen.append(dict(event["memory"], at=round(at - started, 1)))
 
     started = time.monotonic()
     engine = Engine(args.engine, args.data_root, engine_log, memory_gate=not args.no_memory_gate)
@@ -576,6 +626,14 @@ def report(args) -> int:
             out["error_rate"] = round(100 * edits / units, 1) if units else None
         out["peak_rss_mb"] = {k: round(v / 1024) for k, v in engine.peaks.items()}
         out["rss_samples"] = engine.samples
+        # the engine's memory gate as its `gemma` status reported it (counts only)
+        if memory_seen:
+            reasons: dict = {}
+            for m in memory_seen:
+                key = m.get("reason") or "ok"
+                reasons[key] = reasons.get(key, 0) + 1
+            out["memory_gate"] = {"reports": len(memory_seen), "by_reason": reasons,
+                                  "first": memory_seen[0], "last": memory_seen[-1]}
         server_pids = set(engine.server_pids)
         if args.release_check:
             engine.send({"cmd": "gemma_release"})

@@ -32,6 +32,9 @@ fn config(fake: &FakeHttp) -> HostConfig {
         physical_memory: Some(32 << 30),
         available_memory: Box::new(|| Some(64 << 30)),
         memory_pressure: Box::new(|| Some(PRESSURE_NORMAL)),
+        swap_free: Box::new(|| Some(8 << 30)),
+        disk_free: Box::new(|| Some(100 << 30)),
+        memory_gate: true,
         clock: Clock::real(),
         port: Some(fake.port()),
         ready_timeout: Duration::from_secs(10),
@@ -544,8 +547,10 @@ fn memory_gate_times_out_after_30_minutes() {
     let cfg = HostConfig {
         available_memory: Box::new(move || {
             asked_in.fetch_add(1, Ordering::SeqCst);
-            Some(2_000_000_000)
+            Some(500_000_000)
         }),
+        swap_free: Box::new(|| Some(0)),
+        disk_free: Box::new(|| Some(0)),
         clock: Clock {
             now: Box::new(move || *read.lock().unwrap()),
             sleep: Box::new(move |d| *advance.lock().unwrap() += d),
@@ -569,7 +574,8 @@ fn memory_gate_times_out_after_30_minutes() {
     };
     assert_eq!(
         body["error"],
-        "Not enough free memory. Close some apps and tap Retry"
+        "Not enough free memory and swap to load the language model (needs about 3.6 GB, has \
+         about 0.5 GB). Close some apps and tap Retry."
     );
     let waited = *now.lock().unwrap() - base;
     assert!(waited >= Duration::from_secs(30 * 60), "{waited:?}");
@@ -809,7 +815,7 @@ fn a_dictation_during_the_memory_wait_holds_the_start_and_the_request() {
             Some(if free_in.load(Ordering::SeqCst) {
                 64 << 30
             } else {
-                1 << 30
+                512 << 20
             })
         }),
         ..config(&fake)
@@ -1015,51 +1021,253 @@ fn vm_stat_available_counts_free_inactive_speculative_and_purgeable() {
     assert_eq!(parse_vm_stat("garbage"), None);
 }
 
-#[test]
-fn the_gate_needs_3_5_gb_and_no_memory_pressure() {
-    assert!(memory_gate_open(Some(3_500_000_000), Some(1)));
-    assert!(!memory_gate_open(Some(3_499_999_999), Some(1)));
-    // 4,375 MB: what the old 4.5 GB gate refused on a 16 GB Mac with the usual apps open
-    assert!(memory_gate_open(Some(4_375_000_000), Some(1)));
-    assert!(!memory_gate_open(Some(8 << 30), Some(2)), "warn");
-    assert!(!memory_gate_open(Some(8 << 30), Some(4)), "critical");
-    assert!(memory_gate_open(None, None), "unknown lets the job run");
-    assert!(memory_gate_open(Some(8 << 30), None));
-    assert!(!memory_gate_open(None, Some(2)));
-    assert_eq!(parse_pressure_level("1\n"), Some(1));
-    assert_eq!(parse_pressure_level("4"), Some(4));
-    assert_eq!(parse_pressure_level(""), None);
+fn inputs(pressure: u32, ram: u64, swap: u64, disk: u64) -> MemoryInputs {
+    MemoryInputs {
+        pressure: Some(pressure),
+        reclaimable_ram_bytes: Some(ram),
+        swap_free_bytes: Some(swap),
+        disk_free_bytes: Some(disk),
+        need_bytes: GEMMA_NEED_BYTES,
+    }
 }
 
 #[test]
-fn a_job_waits_out_memory_pressure_and_starts_when_it_ends() {
+fn the_memory_gate_decides_on_ram_swap_disk_and_pressure() {
+    let gb = 1_000_000_000u64;
+    let gib = 1u64 << 30;
+    // plenty of RAM
+    let d = memory_gate_decision(&inputs(PRESSURE_NORMAL, 8 * gb, 0, 0));
+    assert!(d.ok && d.reason.is_none(), "{d:?}");
+    // warn pressure does not hold a job that has the memory
+    assert!(memory_gate_decision(&inputs(PRESSURE_WARN, 4 * gb, 0, 0)).ok);
+    // RAM over the floor, RAM + swap under the need
+    let d = memory_gate_decision(&inputs(PRESSURE_NORMAL, 2 * gb, gb, 0));
+    assert_eq!(
+        (d.ok, d.reason, d.have_bytes),
+        (false, Some("low_ram_and_swap"), 3 * gb)
+    );
+    // lots of swap but RAM under the floor: swap alone never rescues a job
+    let d = memory_gate_decision(&inputs(PRESSURE_NORMAL, 999_999_999, 100 * gb, 100 * gb));
+    assert_eq!(d.reason, Some("low_ram"));
+    // critical, whatever the numbers
+    let d = memory_gate_decision(&inputs(PRESSURE_CRITICAL, 64 * gb, 64 * gb, 500 * gb));
+    assert_eq!(d.reason, Some("pressure_critical"));
+    // swap growth: capped at 4 GiB, zero with under 5 GiB of disk free
+    let d = memory_gate_decision(&inputs(PRESSURE_NORMAL, gb, 0, 100 * gib));
+    assert_eq!(d.effective_swap_bytes, 4 * gib);
+    assert!(d.ok, "1 GB RAM + 4 GiB growable swap covers 3.6 GB");
+    let d = memory_gate_decision(&inputs(PRESSURE_NORMAL, 2 * gb, 0, 5 * gib - 1));
+    assert_eq!(
+        (d.effective_swap_bytes, d.reason),
+        (0, Some("low_ram_and_swap"))
+    );
+    let d = memory_gate_decision(&inputs(PRESSURE_NORMAL, 2 * gb, 100, 5 * gib + 1_000));
+    assert_eq!(d.effective_swap_bytes, 1_100);
+    // boundaries: exactly the need, exactly the floor
+    assert!(memory_gate_decision(&inputs(PRESSURE_NORMAL, GEMMA_NEED_BYTES, 0, 0)).ok);
+    let d = memory_gate_decision(&inputs(PRESSURE_NORMAL, GEMMA_NEED_BYTES - 1, 0, 0));
+    assert_eq!(d.reason, Some("low_ram_and_swap"));
+    let d = memory_gate_decision(&inputs(
+        PRESSURE_NORMAL,
+        RAM_HARD_FLOOR_BYTES,
+        2_600_000_000,
+        0,
+    ));
+    assert!(d.ok, "{d:?}");
+    let d = memory_gate_decision(&inputs(
+        PRESSURE_NORMAL,
+        RAM_HARD_FLOOR_BYTES - 1,
+        2_600_000_001,
+        0,
+    ));
+    assert_eq!(d.reason, Some("low_ram"));
+    // fail closed: unreadable RAM or pressure blocks; unreadable swap or disk counts as 0
+    let mut unknown = inputs(PRESSURE_NORMAL, 8 * gb, 0, 0);
+    unknown.reclaimable_ram_bytes = None;
+    assert_eq!(memory_gate_decision(&unknown).reason, Some("unknown"));
+    let mut unknown = inputs(PRESSURE_NORMAL, 8 * gb, 0, 0);
+    unknown.pressure = None;
+    assert_eq!(memory_gate_decision(&unknown).reason, Some("unknown"));
+    let mut partial = inputs(PRESSURE_NORMAL, 8 * gb, 0, 0);
+    partial.swap_free_bytes = None;
+    partial.disk_free_bytes = None;
+    assert!(memory_gate_decision(&partial).ok);
+    let mut partial = inputs(PRESSURE_NORMAL, 2 * gb, 0, 0);
+    partial.swap_free_bytes = None;
+    partial.disk_free_bytes = None;
+    assert_eq!(
+        memory_gate_decision(&partial).reason,
+        Some("low_ram_and_swap")
+    );
+}
+
+#[test]
+fn the_readers_parse_swapusage_pressure_and_fake_specs() {
+    assert_eq!(
+        parse_swapusage("total = 2048.00M  used = 1000.00M  free = 1048.00M  (encrypted)"),
+        Some(1048 << 20)
+    );
+    assert_eq!(
+        parse_swapusage("total = 12.00G  used = 10.61G  free = 1.39G  (encrypted)\n"),
+        Some((1.39f64 * (1u64 << 30) as f64).round() as u64)
+    );
+    assert_eq!(
+        parse_swapusage("total = 0.00M  used = 0.00M  free = 0.00M"),
+        Some(0)
+    );
+    assert_eq!(parse_swapusage("garbage"), None);
+    assert_eq!(parse_swapusage("free = 12X"), None);
+    assert_eq!(parse_pressure_level("1\n"), Some(1));
+    assert_eq!(parse_pressure_level("4"), Some(4));
+    assert_eq!(parse_pressure_level(""), None);
+    assert_eq!(memory_name(Some(1)), Some("normal"));
+    assert_eq!(memory_name(Some(2)), Some("warning"));
+    assert_eq!(memory_name(Some(4)), Some("critical"));
+    assert_eq!(memory_name(None), None);
+    let spec = "ram=500000000,swap=0,disk=0,pressure=2";
+    assert_eq!(fake_memory_value(spec, "ram"), Some(500_000_000));
+    assert_eq!(fake_memory_value(spec, "pressure"), Some(2));
+    assert_eq!(fake_memory_value(spec, "missing"), None);
+    let file = std::env::temp_dir().join(format!("phonon-fake-memory-{}", std::process::id()));
+    std::fs::write(&file, "ram=4000000000, swap=1,disk=2,pressure=1\n").unwrap();
+    let at = format!("@{}", file.display());
+    assert_eq!(fake_memory_value(&at, "ram"), Some(4_000_000_000));
+    assert_eq!(fake_memory_value(&at, "swap"), Some(1));
+    std::fs::remove_file(&file).unwrap();
+    assert_eq!(
+        fake_memory_value(&at, "ram"),
+        None,
+        "an unreadable file is an unreadable input"
+    );
+    // the real disk reader on this machine
+    assert!(disk_free_bytes().is_some_and(|bytes| bytes > 0));
+}
+
+#[test]
+fn vm_stat_and_kernel_counters_give_the_same_reclaimable_bytes() {
+    let fixture: Value =
+        serde_json::from_str(include_str!("../../../fixtures/memory_counts.json")).unwrap();
+    let expected = fixture["expected_bytes"].as_u64().unwrap();
+    assert_eq!(
+        parse_vm_stat(fixture["vm_stat"].as_str().unwrap()),
+        Some(expected)
+    );
+    // the same moment from the kernel's counters: free_count already holds the speculative pages
+    let k = &fixture["kernel"];
+    let n = |key: &str| k[key].as_u64().unwrap();
+    assert_eq!(
+        reclaimable_bytes_vm_stat(
+            n("free_count") - n("speculative_count"),
+            n("speculative_count"),
+            n("inactive_count"),
+            n("purgeable_count"),
+            fixture["page_size"].as_u64().unwrap()
+        ),
+        expected
+    );
+}
+
+#[test]
+fn a_blocked_job_sends_nothing_and_starts_when_memory_recovers() {
     let root = installed_root("pressure");
     let fake = FakeHttp::with_content("ঠিক আছে।");
-    let level = Arc::new(AtomicUsize::new(2));
-    let (level_in, asked) = (level.clone(), Arc::new(AtomicUsize::new(0)));
+    let ram = Arc::new(AtomicUsize::new(500_000_000));
+    let (ram_in, asked) = (ram.clone(), Arc::new(AtomicUsize::new(0)));
     let asked_in = asked.clone();
     let cfg = HostConfig {
-        memory_pressure: Box::new(move || {
+        available_memory: Box::new(move || {
             asked_in.fetch_add(1, Ordering::SeqCst);
-            Some(level_in.load(Ordering::SeqCst) as u32)
+            Some(ram_in.load(Ordering::SeqCst) as u64)
         }),
+        memory_pressure: Box::new(|| Some(PRESSURE_WARN)),
+        swap_free: Box::new(|| Some(0)),
+        disk_free: Box::new(|| Some(0)),
         ..config(&fake)
     };
     let mut host = GemmaHost::with_config(root.clone(), cfg);
     let chunks = chunks_of(&root, SR, &tone(2.0, 0.5, 220.0, SR), &[]);
     host.start_span(gemma_span("p1", chunks, 0, 2 * SR as i64, vec![]));
-    wait_for(
-        &mut host,
-        Duration::from_secs(10),
-        |e| matches!(e, GemmaEvent::Status(v) if v["msg"] == "Waiting for memory"),
+    let mut waiting = false;
+    wait_for(&mut host, Duration::from_secs(10), |e| {
+        if matches!(e, GemmaEvent::Status(v) if v["msg"] == "Waiting for memory") {
+            waiting = true;
+        }
+        waiting && matches!(e, GemmaEvent::Status(v) if v["memory"]["reason"] == "low_ram")
+    });
+    let status = host.status_json();
+    assert_eq!(
+        status["memory"],
+        serde_json::json!({"level": "warning", "reclaimable_bytes": 500_000_000u64,
+            "swap_free_bytes": 0, "disk_free_bytes": 0, "need_bytes": 3_600_000_000u64,
+            "ok": false, "reason": "low_ram"})
     );
-    assert!(fake.bodies().is_empty(), "nothing sent under pressure");
-    // pressure back to normal: the waiting job starts by itself
-    level.store(1, Ordering::SeqCst);
-    let body = span_body(&mut host, "p1");
+    std::thread::sleep(Duration::from_millis(1_500));
+    assert!(fake.bodies().is_empty(), "nothing sent while blocked");
+    assert_eq!(host.server_pid(), None, "no server while blocked");
+    // the numbers recover: the waiting job starts by itself
+    ram.store(4_000_000_000, Ordering::SeqCst);
+    let events = wait_for(&mut host, Duration::from_secs(20), |e| {
+        matches!(e, GemmaEvent::Span { .. })
+    });
+    let GemmaEvent::Span { body, .. } = events.last().unwrap() else {
+        unreachable!()
+    };
     assert!(body.get("error").is_none(), "{body}");
     assert_eq!(fake.bodies().len(), 1);
     assert!(asked.load(Ordering::SeqCst) >= 2, "the gate looked again");
+    let status = host.status_json();
+    assert_eq!(status["memory"]["ok"], true, "{status}");
+    assert_eq!(status["memory"]["reason"], Value::Null);
+}
+
+#[test]
+fn the_status_reports_memory_every_2_s_while_a_job_runs() {
+    let root = installed_root("memreport");
+    let fake = FakeHttp::stalling(Duration::from_millis(4_500));
+    let cfg = HostConfig {
+        memory_pressure: Box::new(|| Some(PRESSURE_WARN)),
+        available_memory: Box::new(|| Some(3_000_000_000)),
+        ..config(&fake)
+    };
+    let mut host = GemmaHost::with_config(root, cfg);
+    assert!(
+        host.status_json().get("memory").is_none(),
+        "no reading before a job"
+    );
+    host.complete("m1".into(), "s".into(), "u".into(), 8);
+    let mut reports = 0;
+    let events = wait_for(&mut host, Duration::from_secs(20), |e| {
+        if matches!(e, GemmaEvent::Status(v)
+            if v["memory"]["level"] == "warning" && v["memory"]["reclaimable_bytes"] == 3_000_000_000u64)
+        {
+            reports += 1;
+        }
+        matches!(e, GemmaEvent::LlmComplete { .. })
+    });
+    assert!(matches!(
+        events.last(),
+        Some(GemmaEvent::LlmComplete { .. })
+    ));
+    // a 4.5 s request: one reading when it arrived and one at least every 2 s after
+    assert!(reports >= 3, "{reports} memory reports");
+}
+
+#[test]
+fn with_the_gate_off_nothing_is_read_and_the_job_runs() {
+    let root = installed_root("gateoff");
+    let fake = FakeHttp::with_content("ঠিক আছে।");
+    let cfg = HostConfig {
+        available_memory: Box::new(|| None),
+        memory_pressure: Box::new(|| Some(PRESSURE_CRITICAL)),
+        memory_gate: false,
+        ..config(&fake)
+    };
+    let mut host = GemmaHost::with_config(root.clone(), cfg);
+    let chunks = chunks_of(&root, SR, &tone(2.0, 0.5, 220.0, SR), &[]);
+    host.start_span(gemma_span("o1", chunks, 0, 2 * SR as i64, vec![]));
+    let body = span_body(&mut host, "o1");
+    assert!(body.get("error").is_none(), "{body}");
+    assert!(host.status_json().get("memory").is_none());
 }
 
 #[test]

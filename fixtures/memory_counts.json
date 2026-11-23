@@ -1,0 +1,7 @@
+{
+  "about": "Reclaimable memory from the same moment in both representations (bar: host_statistics64 counters, where free_count includes speculative pages; engine: vm_stat text, whose 'Pages free' is free_count - speculative_count). The kernel numbers are the ones read on a 16 GB M3 on 2026-11-23 (free_count 15648, speculative 11756); inactive and purgeable are made up. Both sides must give expected_bytes.",
+  "page_size": 16384,
+  "kernel": {"free_count": 15648, "speculative_count": 11756, "inactive_count": 120895, "purgeable_count": 2140},
+  "vm_stat": "Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free:                                     3892.\nPages active:                                 123925.\nPages inactive:                               120895.\nPages speculative:                             11756.\nPages throttled:                                   0.\nPages wired down:                             482450.\nPages purgeable:                                2140.\n",
+  "expected_bytes": 2272182272
+}

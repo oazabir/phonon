@@ -30,21 +30,42 @@ use crate::meeting::{SpanEngine, SpanRequest};
 pub const MODEL_LABEL: &str = "gemma-4-e2b-it-q4_0";
 /// Macs with less physical memory get no Gemma features (an "8 GB" Mac).
 pub const MIN_PHYSICAL_MEMORY: u64 = 12 << 30;
-/// The server starts only when this much memory is available (free, inactive, speculative and
-/// purgeable pages: what macOS hands out without paging). Measured 2026-11-23 on a 16 GB M3:
-/// llama-server peaked at 2.3-3.4 GB resident over a 6.5 minute call (3,409 MB the most), so
-/// 3.5 GB covers the measured peak.
-pub const MIN_AVAILABLE_MEMORY: u64 = 3_500_000_000;
-/// `kern.memorystatus_vm_pressure_level` when macOS reports no memory pressure (2 is warn, 4
-/// critical): a job also waits while the level is anything else.
+/// What loading Gemma needs, in RAM and swap together: llama-server peaked at 3,409 MB resident
+/// over a 6.5 minute call on a 16 GB M3 (2026-11-23, five runs 2,295-3,409 MB), plus about 0.2 GB
+/// of margin.
+pub const GEMMA_NEED_BYTES: u64 = 3_600_000_000;
+/// The least reclaimable RAM a job starts with, whatever the swap: the model's working set must
+/// sit in RAM to run, and swap alone never rescues a job.
+pub const RAM_HARD_FLOOR_BYTES: u64 = 1_000_000_000;
+/// Free disk always left alone when counting on new swap (macOS grows swap on demand while the
+/// boot volume has room) ...
+pub const SWAP_GROWTH_RESERVE_BYTES: u64 = 5 << 30;
+/// ... and the most new swap the gate counts on.
+pub const SWAP_GROWTH_CAP_BYTES: u64 = 4 << 30;
+/// `kern.memorystatus_vm_pressure_level`: normal, warn and critical. A job never starts at
+/// critical; at warn it may (the `gemma` status carries the level).
 pub const PRESSURE_NORMAL: u32 = 1;
-/// How long a job waits for that memory before it fails with `NOT_ENOUGH_MEMORY`.
+pub const PRESSURE_WARN: u32 = 2;
+pub const PRESSURE_CRITICAL: u32 = 4;
+/// While a job waits or runs, the memory state goes out this often in the `gemma` status.
+const MEMORY_REPORT: Duration = Duration::from_secs(2);
+/// How long a job waits for memory before it fails with `not_enough_memory`.
 pub const MEMORY_WAIT: Duration = Duration::from_secs(30 * 60);
 /// How often the memory gate looks again.
 const MEMORY_POLL: Duration = Duration::from_secs(1);
 /// The server stops after this long without a job.
 pub const IDLE_STOP: Duration = Duration::from_secs(5 * 60);
-pub const NOT_ENOUGH_MEMORY: &str = "Not enough free memory. Close some apps and tap Retry";
+
+/// The error of a job that waited `MEMORY_WAIT` for memory: `have` is the reclaimable RAM plus
+/// the swap the gate counted on.
+pub fn not_enough_memory(have: u64) -> String {
+    format!(
+        "Not enough free memory and swap to load the language model (needs about {:.1} GB, has \
+         about {:.1} GB). Close some apps and tap Retry.",
+        GEMMA_NEED_BYTES as f64 / 1e9,
+        have as f64 / 1e9
+    )
+}
 pub const TOO_SMALL: &str = "Needs a Mac with 16 GB of memory";
 
 /// Clip audio: 16 kHz mono, 20 ms analysis frames, the speech gate of `phonon_gemma::clips`.
@@ -129,11 +150,18 @@ impl Clock {
 pub struct HostConfig {
     /// None when unknown: then the Mac is not treated as too small.
     pub physical_memory: Option<u64>,
-    /// Bytes the system can hand out now; None when unknown (the gate then lets the job run).
+    /// Reclaimable RAM (free, speculative, inactive, purgeable); None when it cannot be read
+    /// (the gate then does not start a job: fail closed).
     pub available_memory: Box<dyn Fn() -> Option<u64> + Send>,
-    /// The memory-pressure level (`PRESSURE_NORMAL` when there is none); None when unknown (the
-    /// gate then goes by the available bytes alone).
+    /// The memory-pressure level (`PRESSURE_*`); None when unknown (fail closed too).
     pub memory_pressure: Box<dyn Fn() -> Option<u32> + Send>,
+    /// Free bytes of the swap files that exist now (`vm.swapusage` free); None counts as 0.
+    pub swap_free: Box<dyn Fn() -> Option<u64> + Send>,
+    /// Free bytes on the boot volume (`statvfs("/")`), for swap macOS can still grow; None
+    /// counts as 0.
+    pub disk_free: Box<dyn Fn() -> Option<u64> + Send>,
+    /// false: no memory gate at all (`PHONON_GEMMA_MEMORY_GATE=off`, a developer switch).
+    pub memory_gate: bool,
     pub clock: Clock,
     /// None: a free port on 127.0.0.1 for each start.
     pub port: Option<u16>,
@@ -156,23 +184,43 @@ pub type FetchFn = fn(
 
 impl HostConfig {
     /// This Mac: its memory, the real clock, stderr (the engine log).
-    /// `PHONON_GEMMA_MEMORY_GATE=off` (a developer measurement on a busy Mac, never set by the
-    /// app) treats the available memory and the pressure as unknown, so the gate lets every job
-    /// run.
+    /// `PHONON_GEMMA_MEMORY_GATE` (developer switches, never set by the app): `off` turns the
+    /// memory gate off; `fake` reads the gate's inputs from `PHONON_GEMMA_FAKE_MEMORY`
+    /// (`ram=..,swap=..,disk=..,pressure=..`, or `@<file>` holding that line, read at every
+    /// check so a test can change it); a missing key is an unreadable input.
     pub fn this_mac() -> HostConfig {
-        let gate_off = memory_gate_off(std::env::var("PHONON_GEMMA_MEMORY_GATE").ok().as_deref());
+        let mode = std::env::var("PHONON_GEMMA_MEMORY_GATE").ok();
+        let gate_off = memory_gate_off(mode.as_deref());
+        let fake = mode.as_deref() == Some("fake");
+        let fake_read = |key: &'static str| {
+            move || -> Option<u64> {
+                fake_memory_value(&std::env::var("PHONON_GEMMA_FAKE_MEMORY").ok()?, key)
+            }
+        };
         HostConfig {
             physical_memory: crate::physical_memory_bytes(),
-            available_memory: if gate_off {
-                Box::new(|| None)
+            available_memory: if fake {
+                Box::new(fake_read("ram"))
             } else {
                 Box::new(available_memory_bytes)
             },
-            memory_pressure: if gate_off {
-                Box::new(|| None)
+            memory_pressure: if fake {
+                let read = fake_read("pressure");
+                Box::new(move || read().map(|level| level as u32))
             } else {
                 Box::new(memory_pressure_level)
             },
+            swap_free: if fake {
+                Box::new(fake_read("swap"))
+            } else {
+                Box::new(swap_free_bytes)
+            },
+            disk_free: if fake {
+                Box::new(fake_read("disk"))
+            } else {
+                Box::new(disk_free_bytes)
+            },
+            memory_gate: !gate_off,
             clock: Clock::real(),
             port: None,
             // Loading 3.2 GB from a cold disk.
@@ -215,8 +263,118 @@ enum WorkerEvent {
     FetchDone,
 }
 
+/// The memory readings the gate and the status share.
+struct MemoryProbe {
+    available: Box<dyn Fn() -> Option<u64> + Send>,
+    pressure: Box<dyn Fn() -> Option<u32> + Send>,
+    swap: Box<dyn Fn() -> Option<u64> + Send>,
+    disk: Box<dyn Fn() -> Option<u64> + Send>,
+}
+
+/// The memory gate's inputs at one moment (None: could not be read).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MemoryInputs {
+    pub pressure: Option<u32>,
+    pub reclaimable_ram_bytes: Option<u64>,
+    pub swap_free_bytes: Option<u64>,
+    pub disk_free_bytes: Option<u64>,
+    pub need_bytes: u64,
+}
+
+/// Whether a Gemma job may start the server now, and why not.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GateDecision {
+    pub ok: bool,
+    /// `unknown`, `pressure_critical`, `low_ram` or `low_ram_and_swap`; None when ok.
+    pub reason: Option<&'static str>,
+    /// The swap counted on: free swap plus what macOS can still grow (capped).
+    pub effective_swap_bytes: u64,
+    /// Reclaimable RAM plus `effective_swap_bytes`.
+    pub have_bytes: u64,
+}
+
+/// The memory gate (pure: everything it looks at is in `inputs`). A job starts only when the
+/// pressure level and the reclaimable RAM could be read, the pressure is not critical, the RAM is
+/// at least `RAM_HARD_FLOOR_BYTES`, and RAM plus effective swap is at least `need_bytes`.
+/// Effective swap: free swap + min(`SWAP_GROWTH_CAP_BYTES`, disk free above
+/// `SWAP_GROWTH_RESERVE_BYTES`); an unreadable swap or disk figure counts as 0.
+pub fn memory_gate_decision(inputs: &MemoryInputs) -> GateDecision {
+    let growth = SWAP_GROWTH_CAP_BYTES.min(
+        inputs
+            .disk_free_bytes
+            .unwrap_or(0)
+            .saturating_sub(SWAP_GROWTH_RESERVE_BYTES),
+    );
+    let effective_swap = inputs.swap_free_bytes.unwrap_or(0) + growth;
+    let ram = inputs.reclaimable_ram_bytes.unwrap_or(0);
+    let have = ram + effective_swap;
+    let reason = match (inputs.pressure, inputs.reclaimable_ram_bytes) {
+        (None, _) | (_, None) => Some("unknown"),
+        (Some(PRESSURE_CRITICAL), _) => Some("pressure_critical"),
+        (_, Some(ram)) if ram < RAM_HARD_FLOOR_BYTES => Some("low_ram"),
+        _ if have < inputs.need_bytes => Some("low_ram_and_swap"),
+        _ => None,
+    };
+    GateDecision {
+        ok: reason.is_none(),
+        reason,
+        effective_swap_bytes: effective_swap,
+        have_bytes: have,
+    }
+}
+
+/// One memory reading and the gate's decision on it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MemoryReading {
+    pub inputs: MemoryInputs,
+    pub decision: GateDecision,
+}
+
+impl MemoryProbe {
+    fn read(&self) -> MemoryReading {
+        let inputs = MemoryInputs {
+            pressure: (self.pressure)(),
+            reclaimable_ram_bytes: (self.available)(),
+            swap_free_bytes: (self.swap)(),
+            disk_free_bytes: (self.disk)(),
+            need_bytes: GEMMA_NEED_BYTES,
+        };
+        MemoryReading {
+            inputs,
+            decision: memory_gate_decision(&inputs),
+        }
+    }
+}
+
+/// The `memory` object of the `gemma` status.
+pub fn memory_json(reading: &MemoryReading) -> Value {
+    let i = &reading.inputs;
+    json!({
+        "level": memory_name(i.pressure),
+        "reclaimable_bytes": i.reclaimable_ram_bytes,
+        "swap_free_bytes": i.swap_free_bytes,
+        "disk_free_bytes": i.disk_free_bytes,
+        "need_bytes": i.need_bytes,
+        "ok": reading.decision.ok,
+        "reason": reading.decision.reason,
+    })
+}
+
+/// `"normal"`, `"warning"` or `"critical"` for a pressure level; None when unknown.
+pub fn memory_name(pressure: Option<u32>) -> Option<&'static str> {
+    match pressure? {
+        PRESSURE_CRITICAL => Some("critical"),
+        PRESSURE_WARN => Some("warning"),
+        _ => Some("normal"),
+    }
+}
+
 /// State the host and its worker share.
 struct Shared {
+    /// Memory readings, for the worker's gate and the host's status sampler.
+    probe: Mutex<MemoryProbe>,
+    /// A job is with the worker (waiting for memory or running): the sampler reports memory.
+    busy: AtomicBool,
     paused: Mutex<bool>,
     unpaused: Condvar,
     stop: AtomicBool,
@@ -276,6 +434,10 @@ pub struct GemmaHost {
     msg: String,
     /// Answers decided without the worker (a Mac too small), for the next `poll`.
     ready: Vec<GemmaEvent>,
+    /// Memory readings from the sampler thread (every `MEMORY_REPORT` while busy).
+    memory_events: mpsc::Receiver<MemoryReading>,
+    /// The last memory reading, shown in the status.
+    memory: Option<MemoryReading>,
 }
 
 impl GemmaHost {
@@ -284,11 +446,20 @@ impl GemmaHost {
         GemmaHost::with_config(data_root, HostConfig::this_mac())
     }
 
-    pub fn with_config(data_root: PathBuf, config: HostConfig) -> GemmaHost {
+    pub fn with_config(data_root: PathBuf, mut config: HostConfig) -> GemmaHost {
         let too_small = config
             .physical_memory
             .is_some_and(|bytes| bytes < MIN_PHYSICAL_MEMORY);
+        let probe = MemoryProbe {
+            available: std::mem::replace(&mut config.available_memory, Box::new(|| None)),
+            pressure: std::mem::replace(&mut config.memory_pressure, Box::new(|| None)),
+            swap: std::mem::replace(&mut config.swap_free, Box::new(|| None)),
+            disk: std::mem::replace(&mut config.disk_free, Box::new(|| None)),
+        };
+        let gate = config.memory_gate;
         let shared = Arc::new(Shared {
+            probe: Mutex::new(probe),
+            busy: AtomicBool::new(false),
             paused: Mutex::new(false),
             unpaused: Condvar::new(),
             stop: AtomicBool::new(false),
@@ -299,7 +470,9 @@ impl GemmaHost {
         let (jobs_tx, jobs_rx) = mpsc::channel();
         let (events_tx, events_rx) = mpsc::channel();
         let log = Arc::clone(&config.log);
+        let (memory_tx, memory_rx) = mpsc::channel();
         let worker = Worker {
+            memory: memory_tx.clone(),
             root: data_root.clone(),
             config,
             shared: Arc::clone(&shared),
@@ -312,6 +485,14 @@ impl GemmaHost {
             .name("phonon-gemma".into())
             .spawn(move || worker.run(jobs_rx))
             .ok();
+        {
+            let shared = Arc::clone(&shared);
+            if gate {
+                let _ = std::thread::Builder::new()
+                    .name("phonon-gemma-memory".into())
+                    .spawn(move || sample_memory(&shared, &memory_tx));
+            }
+        }
         GemmaHost {
             root: data_root,
             too_small,
@@ -324,6 +505,8 @@ impl GemmaHost {
             state: None,
             msg: String::new(),
             ready: Vec::new(),
+            memory_events: memory_rx,
+            memory: None,
         }
     }
 
@@ -403,13 +586,18 @@ impl GemmaHost {
             GemmaState::TooSmall => TOO_SMALL.to_string(),
             _ => self.msg.clone(),
         };
-        json!({
+        let mut out = json!({
             "type": "gemma",
             "state": state.name(),
             "pct": (pct as f64 * 1000.0).round() / 1000.0,
             "bytes": assets::total_download_bytes(),
             "msg": msg,
-        })
+        });
+        // the last memory reading while a job waited or ran: the bar can say "memory is tight"
+        if let Some(reading) = &self.memory {
+            out["memory"] = memory_json(reading);
+        }
+        out
     }
 
     /// Download whatever of the runtime and model is missing (after the user agreed), reporting
@@ -449,6 +637,14 @@ impl GemmaHost {
 
     pub fn poll(&mut self) -> Vec<GemmaEvent> {
         let mut out = std::mem::take(&mut self.ready);
+        let mut reading = None;
+        while let Ok(latest) = self.memory_events.try_recv() {
+            reading = Some(latest);
+        }
+        if let Some(reading) = reading {
+            self.memory = Some(reading);
+            out.push(GemmaEvent::Status(self.status_json()));
+        }
         loop {
             let event = match self.events.try_recv() {
                 Ok(event) => event,
@@ -487,6 +683,9 @@ impl GemmaHost {
         if let Some(at) = self.outstanding.iter().position(|p| p == pending) {
             self.outstanding.remove(at);
         }
+        self.shared
+            .busy
+            .store(!self.outstanding.is_empty(), Ordering::SeqCst);
     }
 
     /// Stop the worker and the server, returning within about 6 s whatever the worker is
@@ -535,8 +734,35 @@ impl GemmaHost {
             .is_some_and(|jobs| jobs.send(job).is_ok());
         if sent {
             self.outstanding.extend(pending);
+            self.shared
+                .busy
+                .store(!self.outstanding.is_empty(), Ordering::SeqCst);
         }
         sent
+    }
+}
+
+/// The sampler thread: while a job is with the worker, one memory reading every
+/// `MEMORY_REPORT` (and at once when a job arrives) for the host's status; ends with the host.
+fn sample_memory(shared: &Shared, readings: &mpsc::Sender<MemoryReading>) {
+    let step = Duration::from_millis(100);
+    let mut since = MEMORY_REPORT;
+    let mut was_busy = false;
+    while !shared.stopping() {
+        let busy = shared.busy.load(Ordering::SeqCst);
+        if busy && (since >= MEMORY_REPORT || !was_busy) {
+            let reading = lock(&shared.probe).read();
+            if readings.send(reading).is_err() {
+                return;
+            }
+            if let Some(waker) = lock(&shared.waker).as_ref() {
+                let _ = waker.send(String::new());
+            }
+            since = Duration::ZERO;
+        }
+        was_busy = busy;
+        std::thread::sleep(step);
+        since += step;
     }
 }
 
@@ -567,6 +793,8 @@ struct Worker {
     config: HostConfig,
     shared: Arc<Shared>,
     events: mpsc::Sender<WorkerEvent>,
+    /// The gate's memory readings, for the host's status (the sampler sends there too).
+    memory: mpsc::Sender<MemoryReading>,
     server: Option<GemmaServer>,
     /// The server is SIGSTOPped (a dictation runs).
     server_paused: bool,
@@ -847,16 +1075,20 @@ impl Worker {
         error
     }
 
-    /// Wait until `MIN_AVAILABLE_MEMORY` is free and macOS reports no memory pressure, for at
-    /// most `MEMORY_WAIT`, looking again every `MEMORY_POLL`.
+    /// Before every server start: wait while `memory_gate_decision` says no, looking again every
+    /// `MEMORY_POLL`, for at most `MEMORY_WAIT`, then fail with `not_enough_memory`. Not run
+    /// with the gate off; never in the middle of a request (only a start passes here).
     fn memory_gate(&mut self) -> Result<()> {
+        if !self.config.memory_gate {
+            return Ok(());
+        }
         let clock = &self.config.clock;
         let began = (clock.now)();
         let mut waiting = false;
         loop {
-            let available = (self.config.available_memory)();
-            let pressure = (self.config.memory_pressure)();
-            if memory_gate_open(available, pressure) {
+            let reading = lock(&self.shared.probe).read();
+            let _ = self.memory.send(reading);
+            if reading.decision.ok {
                 if waiting {
                     self.log("memory is free; starting");
                     self.send_state(None, "");
@@ -869,14 +1101,23 @@ impl Worker {
             if (clock.now)().saturating_duration_since(began) >= MEMORY_WAIT {
                 self.log("gave up waiting for memory");
                 self.send_state(None, "");
-                bail!(NOT_ENOUGH_MEMORY);
+                bail!(not_enough_memory(reading.decision.have_bytes));
             }
             if !waiting {
                 waiting = true;
+                let i = reading.inputs;
+                let mb = |bytes: Option<u64>| {
+                    bytes.map_or("unknown".to_string(), |b| (b / 1_000_000).to_string())
+                };
                 self.log(&format!(
-                    "waiting for memory ({} MB available, pressure level {})",
-                    available.unwrap_or(0) / 1_000_000,
-                    pressure.map_or("unknown".to_string(), |level| level.to_string())
+                    "waiting for memory ({}: {} MB reclaimable, {} MB swap free, {} MB disk free, \
+                     pressure level {})",
+                    reading.decision.reason.unwrap_or("?"),
+                    mb(i.reclaimable_ram_bytes),
+                    mb(i.swap_free_bytes),
+                    mb(i.disk_free_bytes),
+                    i.pressure
+                        .map_or("unknown".to_string(), |level| level.to_string())
                 ));
                 self.send_state(Some(GemmaState::Loading), "Waiting for memory");
             }
@@ -1420,8 +1661,9 @@ fn signal(pid: u32, sig: i32) {
     }
 }
 
-/// Free, inactive, speculative and purgeable pages, as `MeetingCleanupMemory.availableBytes()`
-/// counts them in the bar: what the system can hand out now. None off macOS or on failure.
+/// Reclaimable bytes (`reclaimable_bytes_vm_stat`): what the system can hand out without paging,
+/// counted as the bar's `MeetingCleanupMemory.availableBytes()` counts it from the kernel's
+/// counters. None off macOS or on failure.
 pub fn available_memory_bytes() -> Option<u64> {
     let out = std::process::Command::new("/usr/bin/vm_stat")
         .output()
@@ -1429,11 +1671,60 @@ pub fn available_memory_bytes() -> Option<u64> {
     parse_vm_stat(&String::from_utf8_lossy(&out.stdout))
 }
 
-/// Whether a job may start the server: enough available memory (unknown counts as enough) and
-/// no memory pressure (an unknown level counts as none).
-fn memory_gate_open(available: Option<u64>, pressure: Option<u32>) -> bool {
-    available.is_none_or(|bytes| bytes >= MIN_AVAILABLE_MEMORY)
-        && pressure.is_none_or(|level| level == PRESSURE_NORMAL)
+/// Free swap (`sysctl -n vm.swapusage`'s "free = ..."); None when it cannot be read.
+pub fn swap_free_bytes() -> Option<u64> {
+    let out = std::process::Command::new("/usr/sbin/sysctl")
+        .args(["-n", "vm.swapusage"])
+        .output()
+        .ok()?;
+    parse_swapusage(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// `total = 2048.00M  used = 1000.00M  free = 1048.00M  (encrypted)`: the free figure in bytes
+/// (K, M, G suffixes in powers of 1024).
+fn parse_swapusage(out: &str) -> Option<u64> {
+    let rest = out.split("free =").nth(1)?.trim_start();
+    let token = rest.split_whitespace().next()?;
+    let (number, unit) = token.split_at(token.find(|c: char| c.is_ascii_alphabetic())?);
+    let value: f64 = number.parse().ok()?;
+    let scale = match unit {
+        "K" => 1u64 << 10,
+        "M" => 1 << 20,
+        "G" => 1 << 30,
+        "T" => 1 << 40,
+        _ => return None,
+    };
+    Some((value * scale as f64).round() as u64)
+}
+
+/// Free bytes on the boot volume (`statvfs("/")`, blocks available to a user); None on failure.
+pub fn disk_free_bytes() -> Option<u64> {
+    #[cfg(unix)]
+    {
+        let mut stats: libc::statvfs = unsafe { std::mem::zeroed() };
+        let root = std::ffi::CString::new("/").ok()?;
+        if unsafe { libc::statvfs(root.as_ptr(), &mut stats) } != 0 {
+            return None;
+        }
+        Some(stats.f_bavail as u64 * stats.f_frsize as u64)
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
+/// One value of a `PHONON_GEMMA_FAKE_MEMORY` spec (`ram=..,swap=..,disk=..,pressure=..`, or
+/// `@<file>` holding it); None when the key is missing or the file cannot be read.
+fn fake_memory_value(spec: &str, key: &str) -> Option<u64> {
+    let text = match spec.strip_prefix('@') {
+        Some(path) => std::fs::read_to_string(path).ok()?,
+        None => spec.to_string(),
+    };
+    text.trim().split(',').find_map(|pair| {
+        let (k, v) = pair.split_once('=')?;
+        (k.trim() == key).then(|| v.trim().parse().ok()).flatten()
+    })
 }
 
 /// macOS's memory-pressure level (`sysctl -n kern.memorystatus_vm_pressure_level`): 1 normal,
@@ -1468,11 +1759,27 @@ fn parse_vm_stat(out: &str) -> Option<u64> {
             .find_map(|line| line.trim().strip_prefix(label))
             .and_then(|rest| rest.trim().trim_end_matches('.').parse().ok())
     };
-    let pages = count("Pages free:")?
-        + count("Pages inactive:")?
-        + count("Pages speculative:")?
-        + count("Pages purgeable:").unwrap_or(0);
-    Some(pages * page)
+    Some(reclaimable_bytes_vm_stat(
+        count("Pages free:")?,
+        count("Pages speculative:")?,
+        count("Pages inactive:")?,
+        count("Pages purgeable:").unwrap_or(0),
+        page,
+    ))
+}
+
+/// Reclaimable bytes from `vm_stat`'s lines. `vm_stat` prints "Pages free" as the kernel's
+/// `free_count` minus `speculative_count`, so free + speculative here is the kernel's
+/// `free_count` once (the bar adds `free_count + inactive + purgeable` from host_statistics64;
+/// `fixtures/memory_counts.json` checks that both give the same bytes).
+fn reclaimable_bytes_vm_stat(
+    free_shown: u64,
+    speculative: u64,
+    inactive: u64,
+    purgeable: u64,
+    page: u64,
+) -> u64 {
+    (free_shown + speculative + inactive + purgeable) * page
 }
 
 /// Lets a test make a job panic inside `handle` (caught) or in the worker loop (kills it).

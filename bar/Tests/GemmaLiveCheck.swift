@@ -5,7 +5,7 @@ import XCTest
 /// End-to-end check of the Gemma meeting path on the real model, opt in only:
 ///
 ///     PHONON_GEMMA_LIVE=1 PHONON_GEMMA_LIVE_MEETING=<Meetings/<id>> \
-///     PHONON_GEMMA_LIVE_OUT=<empty folder> PHONON_GEMMA_LIVE_DATA_ROOT=<scratch data root> \
+///     PHONON_GEMMA_LIVE_OUT=<scratch folder> PHONON_GEMMA_LIVE_DATA_ROOT=<scratch data root> \
 ///         swift test --filter GemmaLiveCheck
 ///
 /// Starts the engine binary (PHONON_GEMMA_LIVE_ENGINE, default target/release/phonon) as a child
@@ -17,8 +17,12 @@ import XCTest
 /// `GemmaCleanupValidator` (with the cleaner's second pass on halves), and the action-item
 /// windows checked by `ActionChecker`. The meeting folder is only read; transcript.json,
 /// transcript.cleaned.json, actions.json and the raw model answers go under the out folder.
-/// Prints counts and timings only. PHONON_GEMMA_LIVE_MEMORY_GATE=off passes
-/// PHONON_GEMMA_MEMORY_GATE=off to the engine (a busy Mac where the 4.5 GB gate would wait).
+/// Each run writes into a new folder `gemma-live-<time>-<id>` (with a marker file) under the out
+/// folder and never removes anything. It refuses (skips) before writing when the out folder is
+/// the meeting, inside it or holds it, is inside the repository or Phonon's data folder, or the
+/// data root overlaps Phonon's data folder or the meeting. Prints counts and timings only.
+/// PHONON_GEMMA_LIVE_MEMORY_GATE=off passes PHONON_GEMMA_MEMORY_GATE=off to the engine (a
+/// measurement that must not wait at critical memory pressure).
 final class GemmaLiveCheck: XCTestCase {
     /// The engine child: commands in, events to `onEvent` on the main queue.
     private final class EngineChild {
@@ -94,6 +98,104 @@ final class GemmaLiveCheck: XCTestCase {
 
     private static func format(_ value: Double) -> String { String(format: "%.3f", value) }
 
+    // MARK: Path safety
+
+    /// The marker a run folder holds: this check made it.
+    static let runMarker = ".gemma-live-check"
+
+    /// The owner's data folders: the app's data folder (as the app finds it) and the real one.
+    static func protectedFolders() -> [URL] {
+        [
+            PhononDataPaths.supportDirectory(),
+            FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(
+                "Library/Application Support/Phonon", isDirectory: true),
+        ]
+    }
+
+    /// `url` as a standardized, symlink-resolved path with a trailing "/".
+    static func dirPath(_ url: URL) -> String {
+        let path = url.standardizedFileURL.resolvingSymlinksInPath().path
+        return path.hasSuffix("/") ? path : path + "/"
+    }
+
+    /// `inner` is `outer` or inside it.
+    static func within(_ inner: URL, _ outer: URL) -> Bool { dirPath(inner).hasPrefix(dirPath(outer)) }
+
+    /// Why the check must not run with these folders, or nil: the out folder equal to the meeting,
+    /// inside it or holding it (its parent), inside the repository or the owner's data; the data
+    /// root inside the owner's data, holding the meeting or inside it.
+    static func refusal(out: URL, meeting: URL, dataRoot: URL, repository: URL, protected: [URL]) -> String? {
+        if within(out, meeting) { return "the out folder is the meeting or inside it" }
+        if within(meeting, out) { return "the out folder holds the meeting" }
+        if within(out, repository) { return "the out folder is inside the repository" }
+        for folder in protected {
+            if within(out, folder) { return "the out folder is inside Phonon's data folder" }
+            if within(folder, out) { return "the out folder holds Phonon's data folder" }
+            if within(dataRoot, folder) || within(folder, dataRoot) {
+                return "the data root is Phonon's data folder, inside it or holds it"
+            }
+        }
+        if within(meeting, dataRoot) || within(dataRoot, meeting) {
+            return "the data root and the meeting overlap"
+        }
+        return nil
+    }
+
+    /// A new, uniquely named folder under `base` with the run marker in it.
+    static func makeRunFolder(in base: URL) throws -> URL {
+        let stamp = ISO8601DateFormatter().string(from: Date()).replacingOccurrences(of: ":", with: "")
+        let run = base.appendingPathComponent(
+            "gemma-live-\(stamp)-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: run, withIntermediateDirectories: true)
+        try Data().write(to: run.appendingPathComponent(runMarker), options: .withoutOverwriting)
+        return run
+    }
+
+    func testTheRefusalsKeepTheOwnersDataOutOfReach() throws {
+        let temp = FileManager.default.temporaryDirectory.appendingPathComponent(
+            "gemma-live-guards-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: temp) }
+        let support = temp.appendingPathComponent("Application Support/Phonon", isDirectory: true)
+        let meeting = support.appendingPathComponent("Meetings/meeting_1", isDirectory: true)
+        let repo = temp.appendingPathComponent("repo", isDirectory: true)
+        let scratch = temp.appendingPathComponent("scratch", isDirectory: true)
+        for folder in [meeting, repo, scratch] {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        }
+        func refusal(out: URL, dataRoot: URL = scratch.appendingPathComponent("root")) -> String? {
+            Self.refusal(out: out, meeting: meeting, dataRoot: dataRoot, repository: repo, protected: [support])
+        }
+        XCTAssertNil(refusal(out: scratch.appendingPathComponent("out")))
+        XCTAssertEqual(refusal(out: meeting), "the out folder is the meeting or inside it")
+        XCTAssertEqual(refusal(out: meeting.appendingPathComponent("x")), "the out folder is the meeting or inside it")
+        // the meeting's parent: a run folder there would sit beside the owner's meetings
+        XCTAssertEqual(refusal(out: meeting.deletingLastPathComponent()), "the out folder holds the meeting")
+        XCTAssertEqual(refusal(out: URL(fileURLWithPath: meeting.path + "/../")), "the out folder holds the meeting")
+        XCTAssertEqual(refusal(out: repo.appendingPathComponent("out")), "the out folder is inside the repository")
+        XCTAssertEqual(refusal(out: support.appendingPathComponent("other")), "the out folder is inside Phonon's data folder")
+        XCTAssertEqual(refusal(out: temp), "the out folder holds the meeting")
+        XCTAssertEqual(
+            refusal(out: scratch.appendingPathComponent("out"), dataRoot: support),
+            "the data root is Phonon's data folder, inside it or holds it")
+        XCTAssertEqual(
+            refusal(out: scratch.appendingPathComponent("out"), dataRoot: support.appendingPathComponent("x")),
+            "the data root is Phonon's data folder, inside it or holds it")
+        // a name that only starts like the meeting's is not inside it (the trailing "/")
+        let sibling = Self.refusal(
+            out: URL(fileURLWithPath: meeting.path + "_copy"), meeting: meeting,
+            dataRoot: scratch.appendingPathComponent("root"), repository: repo, protected: [])
+        XCTAssertNil(sibling)
+        // the real data folders are always protected
+        XCTAssertEqual(Self.protectedFolders().count, 2)
+        // a run folder is new, marked, under the out folder, and two runs never share one
+        let out = scratch.appendingPathComponent("out")
+        let first = try Self.makeRunFolder(in: out)
+        let second = try Self.makeRunFolder(in: out)
+        XCTAssertNotEqual(first, second)
+        XCTAssertTrue(Self.within(first, out))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: first.appendingPathComponent(Self.runMarker).path))
+    }
+
     @MainActor
     func testGemmaPipelineOnARecordedMeeting() async throws {
         let env = ProcessInfo.processInfo.environment
@@ -106,17 +208,20 @@ final class GemmaLiveCheck: XCTestCase {
                     + "PHONON_GEMMA_LIVE_DATA_ROOT to run")
         }
         let language = env["PHONON_GEMMA_LIVE_LANGUAGE"] ?? "bn"
-        let meeting = URL(fileURLWithPath: meetingPath, isDirectory: true).standardizedFileURL
-        let out = URL(fileURLWithPath: outPath, isDirectory: true).standardizedFileURL
+        let meeting = URL(fileURLWithPath: meetingPath, isDirectory: true)
+        let base = URL(fileURLWithPath: outPath, isDirectory: true)
         let dataRoot = URL(fileURLWithPath: dataRootPath, isDirectory: true).standardizedFileURL
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent()
-        XCTAssertFalse(out.path.hasPrefix(meeting.path), "the out folder must not be inside the meeting")
-        XCTAssertFalse(out.path.hasPrefix(root.path), "the out folder must not be inside the repository")
-        XCTAssertFalse(dataRoot.path.hasPrefix(PhononDataPaths.supportDirectory().standardizedFileURL.path))
-        try FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
+        // Every check before anything is written: a wrong variable must never reach the owner's data.
+        if let refusal = Self.refusal(
+            out: base, meeting: meeting, dataRoot: dataRoot, repository: root, protected: Self.protectedFolders())
+        {
+            throw XCTSkip("refusing to run: \(refusal)")
+        }
+        // A fresh folder of this run under the out folder; nothing is ever removed.
+        let out = try Self.makeRunFolder(in: base)
         let folder = out.appendingPathComponent(meeting.lastPathComponent, isDirectory: true)
-        try? FileManager.default.removeItem(at: folder)
         let metadata = try JSONDecoder().decode(
             MeetingMetadata.self, from: Data(contentsOf: meeting.appendingPathComponent("metadata.json")))
         let binary = env["PHONON_GEMMA_LIVE_ENGINE"].map { URL(fileURLWithPath: $0) }

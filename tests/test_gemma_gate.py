@@ -2,6 +2,7 @@
 script share are the ones its report documents."""
 
 import importlib.util
+import json
 import os
 
 _spec = importlib.util.spec_from_file_location(
@@ -52,3 +53,19 @@ def test_word_error_rate_ignores_case_punctuation_and_normalisation():
 def test_script_share_counts_vowel_signs_as_letters():
     assert gate.script_share("কাজ ok", "bn") == 3 / 5
     assert gate.script_share("12, 34.", "bn") is None
+
+
+def test_mute_ranges_match_the_bars_dictation_sample_ranges():
+    path = os.path.join(os.path.dirname(__file__), "..", "fixtures", "meeting_dictation_ranges.json")
+    with open(path, encoding="utf-8") as handle:
+        fixture = json.load(handle)
+    meta = fixture["metadata"]
+    got = [[r["start_sample"], r["end_sample"]] for r in gate.mute_ranges(meta, "mic")]
+    assert got == fixture["expected_mic_ranges"]
+    assert all(isinstance(v, int) for pair in got for v in pair)
+    assert gate.mute_ranges(meta, "system") == []
+    # the re-anchor: host 10 s is mic second 7.5 (7000 + 0.5 s), host 9 s is 8.0 (5000 + 3 s)
+    assert gate.mic_seconds(meta, 10_000_000_000) == 7.5
+    assert gate.mic_seconds(meta, 9_000_000_000) == 8.0
+    # before every anchor: the first one, so a negative second (clamped to sample 0 above)
+    assert gate.mic_seconds(meta, 500_000_000) == -0.5

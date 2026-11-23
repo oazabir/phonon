@@ -632,7 +632,16 @@ enum MeetingCleanupMemory {
         return nil
     }
 
-    /// Free, inactive, purgeable and speculative pages: what the system can hand out now.
+    /// Reclaimable pages: free, inactive and purgeable. The kernel's `free_count` already holds
+    /// the speculative pages (`vm_stat` prints "Pages free" as free_count - speculative_count and
+    /// the speculative ones on their own line), so they are not added again; the engine's
+    /// `reclaimable_bytes_vm_stat` counts the same pages from vm_stat's text
+    /// (fixtures/memory_counts.json checks both).
+    static func reclaimablePages(freeIncludingSpeculative free: UInt64, inactive: UInt64, purgeable: UInt64) -> UInt64 {
+        free + inactive + purgeable
+    }
+
+    /// Reclaimable memory (`reclaimablePages`): what the system can hand out without paging.
     static func availableBytes() -> UInt64? {
         var stats = vm_statistics64()
         var count = mach_msg_type_number_t(
@@ -643,9 +652,9 @@ enum MeetingCleanupMemory {
             }
         }
         guard result == KERN_SUCCESS else { return nil }
-        let pages =
-            UInt64(stats.free_count) + UInt64(stats.inactive_count) + UInt64(stats.purgeable_count)
-            + UInt64(stats.speculative_count)
+        let pages = reclaimablePages(
+            freeIncludingSpeculative: UInt64(stats.free_count), inactive: UInt64(stats.inactive_count),
+            purgeable: UInt64(stats.purgeable_count))
         return pages * UInt64(vm_kernel_page_size)
     }
 }
