@@ -374,6 +374,22 @@ Speaker embeddings are largely language independent, so diarization is expected 
 on Bangla; the same arXiv study covers Bangla diarization and is required reading for the
 spike.
 
+**Results (2026-11-15 and 2026-11-16, the owner's own Bangla and English call; superseding the "no
+public head-to-head" and "untested" wording above).** The call is about 6.4 minutes, its microphone
+track is silent, so only the call track was used, cut into 39 ten-second clips. There is no reference
+transcript, so no word error rate: quality was judged by the share of output letters in the Bengali
+script and by reading. Parakeet v3 produced no Bangla; Whisper large-v3-turbo invented text (277 s for
+382 s of audio); Omnilingual CTC 300M (CoreML and MLX), 1B and 3B (MLX, real-time factor 0.06 for 300M and
+1B, 0.16 for 3B): 13%, 25% and 71% Bengali-script characters, 3B under-transcribing about 10 of 39 clips;
+LFM3-Audio-2B (4-bit): Bengali is not among its languages, output romanised or in other scripts, 3 clips
+looped; Gemma 4 E2B (section 11.9): 87% to 89%. Gemma 4 E2B Q4_0 on llama.cpp was chosen (owner, 2026-11-17)
+and is built: `2026-11-17-gemma-meeting-languages-design.md`. Measured later through the real engine with the
+pinned llama.cpp b12132 (2026-11-23, 16 GB M3): 89.3% Bengali-script letters over the whole call (95.6% if
+the sentences the guards flagged are left out; the 90% gate is missed by 0.7 points on a code-switched
+call), speed 0.14 to 0.16 of the audio length plus 4 to 11 s to load, silence sends nothing. Bangla word
+error is still unmeasured (it needs about 10 clips corrected by hand). The other languages in the picker are
+unverified except English.
+
 ### 11.2 Translation to English
 
 An on-request action on a finished non-English transcript: "Translate to English". The
@@ -564,6 +580,24 @@ Gemma 4 E2B understands Bangla well enough to justify relaxing the limit. If it 
 model could cover Bangla translation, summaries, action items and possibly speech
 recognition, loaded only after a call and unloaded afterwards. Needs a newer `mlx-lm` than
 the 0.31.3 the refiner pins, to be checked.
+
+**Results (2026-11-15 to 2026-11-23; this supersedes "I did not find whether Bengali is among the
+35+", "nor the length limit" and "Untested" above).** Google publishes no per-language speech list; the
+audio limit is 30 s per clip. On the same 39 clips of the owner's call (section 11.1): the MLX 4-bit build
+(`mlx-community/gemma-4-e2b-it-4bit`, 3.58 GB; needed the original model's audio processor settings,
+the conversion's were broken) gave 87% Bengali-script characters with fluent sentences, numbers and
+English words handled, 6.4 s per 10 s clip including load, a few stray CJK, Myanmar or Devanagari
+characters, and invented text on silence and noise. The llama.cpp build
+(`ggml-org/gemma-4-E2B-it-GGUF`, Q4_0 2.71 GB plus the audio part Q8_0 0.53 GB, run with `llama-server
+--jinja --reasoning off` and `input_audio`) was about as good: 89%, punctuation, 6 stray characters
+against 19, 0.8 to 2.2 s per clip warm; 2 clips came back in English and 1 noisy clip looped to about
+2,000 characters, which the output guards now catch. **Gemma 4 E2B Q4_0 on llama.cpp was chosen.** The
+pinned b12132 release runs it (127 characters in 2.3 s for a 10 s clip, server about 1.9 GB resident).
+Through the engine (2026-11-23): peak resident 2.1 to 3.4 GB, real-time factor 0.14 to 0.16, model load
+4 to 11 s. The 1 GB limit on language models was relaxed for it by the owner's decision. Cleanup and
+action items run on the same server; with a job running, dictation was measured 88 to 466 ms slower at
+the median on a swapping 16 GB Mac, accepted by the owner with a memory gate and Pause and Stop
+controls (SPEC "Meeting notes (macOS)").
 
 Cache cleanup done: removed LFM3-1.7B and Qwen3-1.7B-4bit from the Hugging Face cache
 (4.5 GB). `hf cache prune` must not be run: its preview lists Phonon's own refiner and

@@ -34,9 +34,22 @@ releases provide a Developer ID-signed and notarized DMG.
 - A refiner trained on the owner's own dictations, under
   `~/Library/Application Support/Phonon/models/refiner/`, replaces the
   download on that Mac only. It is never published.
-- Gemma 4 E2B is no longer downloaded. A developer can still compare against
-  it with `PHONON_POLISH_MODEL=mlx-community/gemma-4-e2b-it-4bit` and
+- Dictation polish no longer uses Gemma 4 E2B. A developer can still compare
+  against it with `PHONON_POLISH_MODEL=mlx-community/gemma-4-e2b-it-4bit` and
   `PHONON_POLISH_REVISION=238767527555cb75a05732a84dff5d6ba0dd6809`.
+- Meeting notes in other languages, and action items, use Gemma 4 E2B on a
+  second first-use download of 3,398,849,280 bytes (3.4 GB), separate from the
+  4.9 GB above: `gemma-4-E2B-it-Q4_0.gguf` (2,841,481,184 bytes) and
+  `mmproj-gemma-4-E2B-it-Q8_0.gguf` (557,368,096 bytes) from Hugging Face
+  `ggml-org/gemma-4-E2B-it-GGUF`, pinned to revision
+  `2a8538c2e2d4687953a86c422c7c623cfd022880`, each checked against the sha256
+  in `crates/phonon-gemma/src/assets.rs`, into `models/gemma-4-e2b-it-q4_0/`
+  under Phonon's data folder. It runs on llama.cpp b12132, the release meeting
+  cleanup already downloads (`runtime/llama-b12132-macos-arm64`, 16.7 MB,
+  fetched once and shared). The download is click-only: the app shows its size
+  in a sheet and fetches nothing until the user presses Download, never at
+  launch and never for a job. Macs under 12 GiB of memory are not offered it.
+  Downloads resume after an interruption and are checked before use.
 - Production Phonon does not redistribute FluidVoice or its private MLX helper,
   and does not depend on either. The fluid-1 baseline remains reachable behind
   `PHONON_POLISH_BACKEND=fluid` and `phonon bench --baseline` for local

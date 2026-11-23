@@ -72,6 +72,27 @@ Meeting transcript cleanup on macOS runs the unmodified llama.cpp release
 `0f7b107b860d3e9b7066ddc2b90e2f417641a4fd5f37355a603a1e52a98dc461`, MIT; the
 archive carries its own `LICENSE`). It is not bundled: the app downloads it on
 first use into `Application Support/Phonon/runtime/llama-b12132-macos-arm64/`.
+The same unmodified release runs Gemma 4 E2B for meeting transcription in other
+languages, cleanup and action items (`llama-server`, on 127.0.0.1 only).
+
+## Gemma 4 E2B (meeting languages and action items, macOS)
+
+- Source: <https://huggingface.co/ggml-org/gemma-4-E2B-it-GGUF>, revision
+  `2a8538c2e2d4687953a86c422c7c623cfd022880`
+- Upstream model: Google Gemma 4 E2B instruction-tuned,
+  <https://huggingface.co/google/gemma-4-E2B-it>; the GGUF files are ggml-org's
+  conversion.
+- License: Apache-2.0, as stated by `license: apache-2.0` in the model card at
+  that revision (checked 2026-11-23). Phonon downloads the files unchanged.
+- Files: `gemma-4-E2B-it-Q4_0.gguf`, 2,841,481,184 bytes, SHA-256
+  `8e30dff3ac4c8434c49a7036fa15564bdbb6044e42bf04550bf1a096ad7e6a52`;
+  `mmproj-gemma-4-E2B-it-Q8_0.gguf` (audio part), 557,368,096 bytes, SHA-256
+  `042cc2561806cd3b5cb5efb25cab76911e3100c43cc09d854904f921924b1429`
+  (`crates/phonon-gemma/src/assets.rs`).
+
+Not bundled: the app downloads them on first use, after the user presses
+Download, into `Application Support/Phonon/models/gemma-4-e2b-it-q4_0/`. They
+run locally; no audio or text is sent anywhere.
 
 ## mlx-lm LFM3 model definition
 

@@ -517,6 +517,139 @@ Cleanup (bar/Sources/MeetingCleanup.swift, MeetingCleaner.swift, MeetingCleanupR
 - Logs: meeting ids, chunk counts, kept-raw reasons and timings, never text. `MeetingCleanupLiveCheck` (opt in by
   environment, public chunks only) runs the real runtime and checks the validator against reference verdicts.
 
+Languages, Gemma transcription, cleanup, action items (2026-11-23; design 2026-11-17-gemma-meeting-languages,
+sections 1-16; crates `phonon-gemma` and `phonon-fetch`, bar `MeetingLanguages`, `GemmaModelLink`,
+`MeetingActions`, `MeetingProcessing`). English is unchanged: Parakeet, then the refiner and LoRA cleanup above.
+
+- Language: settings.json `meeting_language` (string, default "en", an unknown key to older builds, no schema
+  bump), written whenever a language is picked at any start point and used by every start, including a call
+  that starts by itself. metadata.json gains optional `language` (the code the meeting uses; missing reads as
+  "en"). The picker is at: the hover start button on the idle capsule (a chip beside the play button), the
+  Record popup and the rule cards (Always / Just this once ... show the chip; Always stores the rule only),
+  Notes "Start note taker", and Settings › Notes; the ϕ menu item starts with the remembered language.
+  Notes "Transcribe in…" transcribes a meeting again in another language: the run works in a `retranscribe`
+  staging folder inside the meeting, swapped in only when it is complete (the old transcript stays until then),
+  and the old cleaned copy is removed (action items are found again for the new text).
+- The list: 43 rows in `crates/phonon-gemma/data/languages.json`, the one source (Rust reads it; the bar's
+  `MeetingLanguageTable.swift` is generated from it by `scripts/gen_languages_swift.sh`). Each row has code, name,
+  engine (`parakeet` or `gemma`), script, `verified`, optional `aliases` and `prompt_name`. English is first and
+  the only `parakeet` row; the last row is Auto, shown as "Detect for me". Only English and Bengali are
+  `verified`; every other row is shown with a "beta" tag. The picker is searchable (names, codes, aliases). A
+  language that proves unusable is removed by editing the JSON.
+- 12 GiB rule: under 12 GiB of physical memory (an 8 GB Mac) the Gemma languages are greyed out with "Needs a
+  Mac with 16 GB of memory", no download is offered, and a stored Gemma language is shown (and recorded) as
+  English. The engine enforces it too (`too_small`, `MIN_PHYSICAL_MEMORY`).
+- Transcripts in a Gemma language: the bar sends `{"cmd":"meeting_span",...,"engine":"gemma","language":"bn",
+  "mute":[{"start_sample","end_sample"}]}` (the same span planner, no give-back: a Gemma sentence has no real word
+  end). `mute` is the track's dictation ranges (metadata `dictations`, 0.1 s widened each side, merged, in the
+  track's own samples); the engine silences them before Gemma hears anything, in place of the word-time filter
+  (a malformed `mute` fails the span). The engine (`gemma.rs`) cuts the span into clips of about 10 s (never over
+  15 s; at the quietest frame within 2 s of 10 s), drops a clip with no 20 ms frame above -50 dBFS or under 5
+  speech frames, pads each clip 150 ms, cuts a pause of 0.5 s or more to 0.2 s, and sends one request per clip to
+  `llama-server` (OpenAI-style `input_audio`, temperature 0, `max_tokens` = clip seconds x 12, thinking off).
+  Guards (`guard.rs`) on every answer: a repeated 3-6 word run 4 or more times (or a counting run, or one
+  character repeated) is a loop and cut at the first repeat; output over the cap; wrong script (under 50% of
+  the letters in the language's script); an empty answer; letters of scripts the language does not use are
+  removed. A clip that fails is asked once more with "Output only the transcript, in <script> script, no
+  translation." and, if it fails again, is kept as it came (the cut text only for a loop) with `"suspect":true` on
+  its sentences (additive, also in transcript.json). Sentences are split at . ? ! and the ideographic and Devanagari full stops with times
+  shared out by character count over the clip, so times are estimates and `words` is absent. The answer carries
+  `model` "gemma-4-e2b-it-q4_0", `language`, and counts (`clips`, `retried`, `retry_reasons`). Silence sends
+  nothing, and the server is not even started for a silent track. Same dictation holds as Parakeet's: nothing
+  goes to the server while a dictation is under way, a request in flight finishes, and the server is paused with
+  SIGSTOP between requests while a key is held.
+- Download (`GemmaModelLink`, `GemmaDownloadSheet`): the first Gemma job, "Find action items" on an English
+  meeting, and Settings › Notes "Language model" open a sheet, "Transcribing <Language> needs a 3.4 GB language
+  model on this Mac. Download now?" (3,398,849,280 bytes: the model and its audio part; the runtime is shared
+  with cleanup). `{"cmd":"gemma_fetch"}` has one sender in the bar, `GemmaModelLink.download()`, called only by
+  the sheet's Download button: a click, never at launch, never by a job. A call that starts by itself records
+  normally and its transcript waits ("Waiting for the language model") until the model is installed. Pins are in
+  DISTRIBUTION.md.
+- The Gemma server (`phonon-gemma` `server.rs`, started by `phonon-core` `gemma.rs`): the pinned llama.cpp
+  b12132 `llama-server` on 127.0.0.1, `-ngl 99 --jinja --reasoning off -c 4096`, its output sent to a log of
+  counts and timings (no text). Started by the first Gemma job after the memory gate, stopped by `gemma_release`,
+  after 5 minutes without a job, at engine shutdown and at the next start for a leftover (recorded pid). It runs
+  on the GPU; peak resident size measured 2.1-3.4 GB.
+- Memory gate (`memory_gate_decision`, checked before every server start, including a restart after a
+  release; never during a request): start only when the memory pressure is not critical, reclaimable RAM
+  (free + inactive + purgeable) is at least 1.0 GB, and RAM plus effective swap is at least 3.6 GB (effective
+  swap = `vm.swapusage` free + min(4 GiB, max(0, free disk - 5 GiB))). A reading that cannot be taken fails
+  closed (wait). The job re-checks every second; after 30 minutes it fails with "Not enough free memory and swap to
+  load the language model (needs about 3.6 GB, has about X.X GB). Close some apps and tap Retry." and the audio
+  stays. The `gemma` event carries a `memory` object while a job waits or runs (every 2 s):
+  `{"level":"normal|warning|critical","reclaimable_bytes","swap_free_bytes","disk_free_bytes","need_bytes",
+  "ok","reason"}`; absent when the host is idle.
+- Cleanup of a non-English meeting is Gemma's (`GemmaCleanupCheck.swift`, `GemmaCleanupChunks.swift`), through
+  `llm_complete` and `EngineLlmRuntime`: the same chunk, progress and fallback machinery, a Gemma system prompt
+  (keep every speaker line and label, in order; remove fillers and false starts; fix misrecognitions; keep the
+  language and script; never translate or add), no TL;DR. Chunks count words, but characters for Chinese,
+  Japanese and Thai (300-450 characters, a turn split from 200 or at 250), sentence ends include the ideographic, full-width, Arabic and Devanagari marks (U+3002,
+  U+FF01, U+FF1F, U+061F, U+0964, U+0965); every chunk fits the 4096-token context by a conservative estimate and is halved until it does, and a
+  single-line chunk is cut in two for the second pass. The checks (`GemmaCleanupLimits`) are language-aware (words
+  for spaced scripts, character bigrams for Chinese, Japanese and Thai): chunk content recall at least 0.75, a
+  long line (12 words, 20 bigrams) at least 0.6, at most 7.0 new words per 100 (a cleaned word within 2 edits,
+  3+ letters, of a raw word the answer dropped is a correction, not a new word), at most 1.3x the input's length;
+  labels in order and no line lost as for English. The model's answer is cut by `finish_reason` "length", which
+  `llm_complete` returns as an error (never a truncated answer); when every chunk's answer is an error the meeting
+  fails with the engine's message instead of writing an all-raw cleaned file. The cleaned file records the model.
+  English meetings keep the refiner with the LoRA adapter until Gemma passes the same blind comparison.
+- Action items (`MeetingActions.swift`, `NoteActions*.swift`): after cleanup, from Gemma, over the cleaned
+  transcript (the raw one if none) as numbered turns in windows of about 2,000 estimated tokens (a long turn is
+  split in numbered parts), with a short note of the items already found. Output `actions.json`
+  `{"schema_version":1,"model","language","created_at","source","items":[{"kind":"action"|"followup","owner",
+  "task","due"|null,"turn","quote"}]}` (`turn` is the raw transcript turn; `source` hashes what the model saw, so
+  a new transcript or cleanup makes the file stale, and it is run again). The progress file is
+  actions.partial.json. Checks on every item (`ActionChecker`), an item that fails is dropped, never repaired:
+  the quote (3 words, 4 characters in Chinese, Japanese and Thai) must be in the turn it names on word
+  boundaries after normalisation, and the task must share a content word with it; a `due` not in the quote
+  becomes null; an owner is `You`, `Call`, a name said as a whole word in some turn, or else `unassigned`;
+  the same owner and task is kept once. An answer that is not JSON gets one repair try; a window that still
+  fails fails the job. Notes shows the section above the transcript, grouped by owner, each item with a "from
+  12:40" link that seeks the player and scrolls to the turn, a copy button, "No action items found" when empty.
+  English meetings get them too, but only when the model is installed: with it absent Notes shows a "Find action
+  items" button that opens the download sheet; nothing is ever downloaded for it without the click.
+- Progress indicator (design section 16; `MeetingProcessing.swift`, `MeetingProgressPanel.swift`): while a
+  meeting is transcribed, cleaned or searched for action items, or waits for the model, memory or a dictation, a
+  non-activating panel at the top right of the first screen shows the meeting's app (else "Note taker"), the
+  stage, a progress bar (indeterminate while waiting), "+N queued", and a memory line sampled every 2 s: pressure
+  and reclaimable memory give "Memory is fine. No slowdown expected.", "Memory is getting tight. Other apps may
+  feel slower. Pause to free memory." or "Memory is very tight. Expect slowdowns. Pause or stop to free memory."
+  (and "Memory is fine. No slowdown from this." while no model is loaded). Pause stops sending work and sends
+  `gemma_release`; the item the release cuts short is put back (the error `meeting model released` is a pause, not
+  a failure) and sent again on Resume, from the saved cursor, through the memory gate again. Stop ends that
+  meeting's processing for now: its progress files keep a user-stopped marker so nothing restarts at launch, and
+  Notes offers the Transcribe / Clean up / Find action items button again. A quit while paused resumes at the
+  next launch; a quit after Stop does not. "Done" hides after 4 s; a failure stays until dismissed.
+  Known trade-off (owner's decision 2026-11-23): on a 16 GB Mac under memory pressure, dictation was
+  measured 88-466 ms slower at the median with a job running (three runs on one heavily swapping Mac; the gate
+  was +10 ms); accepted, with the memory
+  gate, the release after calls and the Pause and Stop controls as the mitigation.
+- Engine commands and events (JSON lines): `meeting_span` also takes `engine` ("parakeet" default | "gemma",
+  which needs a `language`), `language` and `mute`; `{"cmd":"gemma_status"}` is answered by `{"type":"gemma",
+  "state":"absent|downloading|ready|loading|error|too_small","pct","bytes":3398849280,"msg"[,"memory"]}` and the
+  same event is sent on every change; `{"cmd":"gemma_fetch"}` downloads what is missing (never by itself);
+  `{"cmd":"gemma_release"}` stops the server now (a request in flight and the jobs queued before it answer the
+  error `meeting model released`); `{"cmd":"llm_complete","id","system","user","max_tokens"}` answers
+  `{"type":"llm_complete","id","text"}` or an `error` (text only, one at a time after any Gemma span before it,
+  held while a dictation runs).
+- Developer switches (never set by the app): `PHONON_DATA_ROOT` (the engine's and the sidecars' data folder
+  instead of Application Support/Phonon, for checks that must not touch the real one; not read by `phonon-audio`),
+  `PHONON_GEMMA_MEMORY_GATE=off` (no memory gate; exactly "off") or `=fake` with `PHONON_GEMMA_FAKE_MEMORY`
+  (`ram=..,swap=..,disk=..,pressure=..` or `@<file>`, read at every check; a missing value fails closed).
+- What runs where: `phonon-gemma` (language table, prompts, clips, guards, sentences, HTTP client, server
+  control, pinned assets) and `phonon-fetch` (the pinned, resumable, hash-checked downloads `phonon-win` also
+  uses) build on Windows and Linux too; meeting capture, the cleanup and action orchestration and Notes are
+  macOS (Swift) only, and Windows and Linux have no meeting capture.
+- Gates (report of 2026-11-23; counts and timings only, nothing private in the repository): on the owner's call
+  (about 6.4 minutes, code-switched Bangla and English, a silent microphone track) the Bengali share of letters
+  is 89.3% (gate 90%), speed 0.14-0.16 of the audio length plus 4-11 s to load, 4-15 clips retried per run;
+  `gemma_release` frees the server in 0.3-0.4 s; the server log held no transcript or prompt text. Spoken
+  fixtures made with macOS `say` (10 sentences each): Spanish word error 4.0%, Hindi 13.3%, Arabic 2.7%, Bengali
+  28.2%, Japanese character error 2.5%, Chinese 26.7% (Mainland speech answered partly in Traditional characters).
+  Not measured: Bangla word error (needs hand-corrected clips), the owner's comparison of cleaned chunks, English
+  meetings live, the app-level dictation latency on a quiet Mac. Procedure and the 10 clips to correct:
+  tests/gemma_fixtures/README.md.
+
 ## Competing dictation apps
 
 Two apps holding fn taps means both record and both insert. Phonon detects
