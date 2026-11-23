@@ -95,7 +95,12 @@ mod tests {
         let runtime = &LLAMA_RUNTIME_MAC_ARM64;
         assert_eq!(runtime.dir, "runtime/llama-b12132-macos-arm64");
         assert_eq!(runtime.sentinel, "llama-server");
-        assert_eq!(runtime.unpack, Unpack::Archive { strip_to: "llama-b12132" });
+        assert_eq!(
+            runtime.unpack,
+            Unpack::Archive {
+                strip_to: "llama-b12132"
+            }
+        );
         let archive = &runtime.assets[0];
         assert_eq!(archive.name, "llama-b12132-bin-macos-arm64.tar.gz");
         assert_eq!(
@@ -151,7 +156,10 @@ mod tests {
         let paths = installed_paths(&root).expect("all three files exist");
         assert_eq!(paths.server, server);
         assert_eq!(paths.model, model_dir.join("gemma-4-E2B-it-Q4_0.gguf"));
-        assert_eq!(paths.mmproj, model_dir.join("mmproj-gemma-4-E2B-it-Q8_0.gguf"));
+        assert_eq!(
+            paths.mmproj,
+            model_dir.join("mmproj-gemma-4-E2B-it-Q8_0.gguf")
+        );
         assert_eq!(paths.log, root.join("logs/gemma-server.log"));
         fs::remove_file(&server).unwrap();
         assert!(installed_paths(&root).is_none());

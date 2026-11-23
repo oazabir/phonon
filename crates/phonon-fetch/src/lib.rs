@@ -934,7 +934,10 @@ mod tests {
         let component = component_for(url, &body);
         let root = fresh_dir("phonon-fetch-progress-test");
         let mut reports = Vec::new();
-        fetch_component(&component, &root, &agent(), &mut |p| reports.push(p.clone())).unwrap();
+        fetch_component(&component, &root, &agent(), &mut |p| {
+            reports.push(p.clone())
+        })
+        .unwrap();
         let last = reports.last().expect("at least one progress report");
         assert_eq!(last.percent(), 100);
         assert_eq!(last.done_bytes, body.len() as u64);

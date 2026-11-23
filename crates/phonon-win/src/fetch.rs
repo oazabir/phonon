@@ -12,8 +12,8 @@ use anyhow::Result;
 use crate::http;
 use crate::paths;
 
-pub use phonon_fetch::Progress;
 use phonon_fetch::Component;
+pub use phonon_fetch::Progress;
 
 /// Where a component ends up once it is installed.
 pub fn component_dir(component: &Component) -> PathBuf {
