@@ -489,3 +489,42 @@ Modified: `Cargo.toml` (workspace members), `crates/phonon-win/src/{fetch,manife
 
 - Spec coverage: picker and remembered language (9–11), all-language list (1, 10), Gemma ASR with clips, guards, mute, sentences (2–4, 7–8), download sheet and consent (12), cleanup (13), action items and English action items (14–15), 8 GB and memory gate and timeout (8, 10–11), cross-platform crate and fetch extraction (1–6), runtime verification (0), gates and corrected-clips report (16), docs (17). Spec "Phases" 0–6 map to this plan's Phases 0–6.
 - Names used across tasks: `ServerPaths`, `GemmaServer`, `GemmaHost`, `SpanEngine`, `MeetingLanguages`, `GemmaModelLink`, `EngineLlmRuntime`, `MeetingActions`, `ActionChecker`, `NoteActionRows` — each defined once in its Interfaces block.
+
+---
+
+## Phase 7 — Processing indicator (addendum 2026-11-23; spec section 16)
+
+### Task 18: Floating progress indicator with pause, resume and stop
+
+**Files:**
+- Create: `bar/Sources/MeetingProcessing.swift` (pure state, status aggregation, controller), `bar/Sources/MemoryPressureMonitor.swift`, `bar/Sources/MeetingProgressPanel.swift` (NSPanel + SwiftUI view), `bar/Tests/MeetingProcessingTests.swift`
+- Modify: `bar/Sources/MeetingTranscriber.swift`, `MeetingCleaner.swift`, `MeetingActions.swift` (pause support), `bar/Sources/PhononBar.swift` (wiring), `crates/phonon-core/src/gemma.rs` (release while a request is in flight), tests in `crates/phonon-core/src/gemma_tests.rs`
+
+**Interfaces:**
+- Produces:
+  ```swift
+  enum MeetingProcessingStage: Equatable { case transcribing, cleaning, findingActions }
+  enum MeetingProcessingState: Equatable { case running, waitingForModel, waitingForMemory, waitingWhileDictating, paused, finished, failed(String) }
+  struct MeetingProcessingStatus: Equatable { meetingID: String; title: String; stage: MeetingProcessingStage; state: MeetingProcessingState; fraction: Double?; queued: Int }
+  enum MemoryPressureLevel: Equatable { case normal, warning, critical }
+  struct MemoryLine: Equatable { level: MemoryPressureLevel; text: String; slowdown: Bool }
+  @MainActor final class MeetingProcessingController: ObservableObject {
+      @Published private(set) var status: MeetingProcessingStatus?
+      @Published private(set) var memory: MemoryLine
+      func pause(); func resume(); func stop(); func dismiss()
+  }
+  ```
+  The `MemoryPressureMonitor` reads `sysctlbyname("kern.memorystatus_vm_pressure_level")` (1 normal, 2 warning, 4 critical) and reclaimable memory (reuse `MeetingCleanupMemory.availableBytes()`), injectable for tests; `MemoryLine.text` is exactly the three strings in spec section 16 (plus the "no slowdown from this" variant).
+- Pause semantics in each queue (`MeetingTranscriber`, `MeetingCleaner`, `MeetingActions`): `var isPaused: Bool`; while paused no new span/chunk/window is sent; an in-flight item that comes back with the engine's "released" error is put back, not failed, and not counted as a retry; `resume()` continues from the saved cursor; `stop(meetingID:)` cancels the meeting's remaining work and writes the progress file with a user-stopped marker (the existing `error` field with a fixed text, e.g. "Stopped. Transcribe again to continue.", so `resumePending` does not restart it) and removes it from the waiting/parked lists.
+- Engine: `{"cmd":"gemma_release"}` while a request is in flight aborts it now: the server is stopped (SIGCONT then SIGTERM then SIGKILL after 3 s as `stop()` does), the in-flight job is answered with an error whose text is exactly `meeting model released`, and queued jobs are answered the same way; a later job starts the server again normally.
+
+- [ ] **Step 1: Write failing tests** (exact assertions):
+  - Rust: `release_aborts_a_request_in_flight_and_answers_it_released` (fake server that stalls; the answer arrives within 6 s with `meeting model released`, no child left), `a_job_after_a_release_starts_the_server_again`.
+  - Swift status aggregation: `status_shows_the_transcribing_fraction_by_track_samples`, `status_shows_cleaning_by_chunks_and_actions_by_windows`, `status_is_nil_when_nothing_is_active`, `status_shows_queued_count`, `waiting_states_map_to_the_right_text` (waitingForModel, waitingForMemory from the engine's `loading` "Waiting for memory", waitingWhileDictating from the engine's `dictation` quiet=false).
+  - Memory line: `memory_line_texts_for_normal_warning_critical`, `low_reclaimable_memory_counts_as_critical_when_the_model_is_loaded`, `slowdown_flag_is_false_when_the_model_is_not_loaded_and_pressure_is_normal`.
+  - Controls: `pause_stops_sending_spans_and_releases_the_model` (a recording `send` sees exactly one `gemma_release` and no further `meeting_span`), `a_released_error_while_paused_requeues_the_item_without_failing_the_meeting`, `resume_sends_the_same_span_again`, `stop_marks_the_meeting_not_finished_and_it_does_not_restart_at_launch` (`resumePending` skips it; the Notes state offers Transcribe), `stop_cancels_cleaning_and_actions_too`, `pause_on_the_english_path_stops_spans_without_releasing_the_gemma_model_when_it_is_not_loaded`, `dismiss_hides_a_finished_or_failed_status`, `the_panel_hides_a_few_seconds_after_finished`.
+  - Panel layout (pure): `panel_frame_is_top_right_below_the_menu_bar_and_inside_the_visible_frame` for several screen frames including one with a notch (use `visibleFrame`).
+- [ ] **Step 2: Run** the failing tests (`cargo test -p phonon-core gemma`, `cd bar && swift test --filter MeetingProcessingTests`): FAIL.
+- [ ] **Step 3: Implement** the engine release change first, then the pause/stop support in the three queues, then `MeetingProcessingController` (aggregates `transcriber.jobs`, `cleaner.jobs`, `actions.jobs`, `GemmaModelLink.state`, the engine `dictation` quiet event and the memory monitor; picks the active meeting; hides 4 s after finished), then the panel (non-activating `NSPanel` like `PillPanel`, never key, level above normal windows, top-right of `NSScreen.main.visibleFrame` with 12 pt margins, SwiftUI view: title, stage text, progress bar with percent, memory line with a colour dot (green/amber/red), buttons Pause/Resume, Stop, and Dismiss when finished or failed), and the wiring in `PhononBar.swift`. Do not launch the app.
+- [ ] **Step 4: Run** the tests again plus the full `swift test` and `cargo test -p phonon-core -p phonon-gemma`: PASS.
+- [ ] **Step 5: Commit** `feat(notes): floating progress with pause, resume and stop`.

@@ -390,3 +390,57 @@ the `fetch.rs` extraction goes; window size and merge rules for long-meeting act
     times out after 30 minutes.
 11. The Bangla error-rate gate reports to the owner and does not hold up building; languages that trip
     guards stay visible as beta.
+
+## 16. Processing progress indicator with pause, resume and stop (added 2026-11-23, owner's request)
+
+**Decision (owner, 2026-11-23): option A for the dictation-latency gate.** The measured slowdown while a
+meeting job runs on a 16 GB Mac (about +120 to +470 ms median dictation latency; the +10 ms gate failed,
+probably memory pressure) is accepted and documented as a known trade-off, with these mitigations: the
+memory gate (section 5.4, corrected to count reclaimable memory and to require normal memory pressure), the
+server loaded only after calls and released as soon as the queues are idle, and the controls below so the
+user can free the memory at any moment.
+
+**What the owner asked for**
+1. A floating progress indicator in the top-right corner while meeting processing is going on.
+2. It says whether memory pressure is high and whether regular work will slow down.
+3. A Pause button that stops the processing and unloads the Gemma model, freeing memory and CPU.
+4. A Resume button.
+5. A Stop button that cancels the processing so it can be done later.
+
+**Design (my calls where the owner left them open)**
+- **When it shows:** while any meeting is being transcribed, cleaned up or searched for action items, or is
+  waiting for the model or for memory. Not for dictation. It appears when the first job starts and hides a few
+  seconds after the last one finishes ("Done"), or stays with the error text and a dismiss button on failure.
+  With several meetings queued it shows the current one and "+N queued".
+- **Where and how:** a small non-activating panel (never takes focus or the keyboard), top-right of the main
+  display below the menu bar, about 320 x 96 pt, same style as the capsule's panels, not draggable.
+- **Content:** title (the meeting's app name, else "Note taker"), stage text ("Transcribing", "Cleaning up",
+  "Finding action items", "Waiting for the language model", "Waiting for memory", "Waiting while you dictate",
+  "Paused"), a progress bar with a percentage (transcribing: track samples done / total as `fraction`;
+  cleaning: chunks done / total; actions: windows done / total; the bar is indeterminate while waiting), and a
+  memory line.
+- **Memory line (sampled every 2 s):** macOS memory-pressure level (`kern.memorystatus_vm_pressure_level`: 1
+  normal, 2 warning, 4 critical) plus reclaimable memory:
+  - normal and enough free memory: "Memory is fine. No slowdown expected."
+  - warning: "Memory is getting tight. Other apps may feel slower. Pause to free memory."
+  - critical (or less reclaimable memory than the model needs): "Memory is very tight. Expect slowdowns. Pause
+    or stop to free memory."
+  - when the model is not loaded (paused, waiting, or text stages finished): "Memory is fine. No slowdown
+    from this." while pressure is normal.
+- **Pause:** stops sending new work (the transcriber stops sending spans, the cleaner and the action step stop
+  starting chunks/windows), asks the engine to stop the Gemma server NOW (`gemma_release`, which the engine
+  must honour while a request is in flight: the request ends with a "released" error), and treats the
+  in-flight item's "released" error as paused, not failed: the item is put back and re-sent on Resume (progress
+  files already resume at the cursor). The model memory is freed and the CPU/GPU load stops. For the English
+  Parakeet path, Pause stops sending spans (the model is the dictation model, not unloaded). The state is
+  shown as "Paused" with a Resume button.
+- **Resume:** continues from the saved cursor; the first request reloads the model (4 to 11 s) and goes
+  through the memory gate again.
+- **Stop:** cancels the meeting's remaining processing; the progress files are kept with a user-stopped marker
+  so nothing restarts by itself at the next launch; Notes shows the meeting as not finished with its existing
+  "Transcribe" / "Transcribe in..." button (resumes from the cursor) and the model is released. "Do it later".
+- **Quit while paused:** processing resumes at the next launch like any interrupted job (the model is not
+  loaded until then). **Quit after Stop:** nothing restarts.
+- **Dictation:** the HUD shows "Waiting while you dictate" when the engine is holding the job for a dictation.
+- **Out of scope:** auto-pausing on critical memory pressure, a Settings switch to hide the HUD (the Stop
+  button hides the current run's HUD), dragging the panel.
