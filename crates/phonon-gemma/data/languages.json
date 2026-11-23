@@ -32,7 +32,7 @@
   {"code": "el", "name": "Greek", "engine": "gemma", "script": "Greek", "verified": false},
   {"code": "ru", "name": "Russian", "engine": "gemma", "script": "Cyrillic", "verified": false},
   {"code": "uk", "name": "Ukrainian", "engine": "gemma", "script": "Cyrillic", "verified": false},
-  {"code": "zh", "name": "Chinese", "prompt_name": "Simplified Chinese", "engine": "gemma", "script": "Han", "verified": false},
+  {"code": "zh", "name": "Chinese", "prompt_name": "Simplified Chinese", "asr_prompt": "请将以下语音转写为简体中文文本。仅输出转写内容。", "engine": "gemma", "script": "Han", "verified": false},
   {"code": "ja", "name": "Japanese", "engine": "gemma", "script": "Kana", "verified": false},
   {"code": "ko", "name": "Korean", "engine": "gemma", "script": "Hangul", "verified": false},
   {"code": "id", "name": "Indonesian", "engine": "gemma", "script": "Latin", "verified": false},

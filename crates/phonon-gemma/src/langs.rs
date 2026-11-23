@@ -42,6 +42,10 @@ pub struct Language {
     /// The name the ASR prompts use: `prompt_name` in the JSON when present (zh: "Simplified
     /// Chinese", asking for Simplified characters), else `name`.
     pub prompt_name: &'static str,
+    /// The whole ASR prompt, used instead of the template when present (`asr_prompt` in the
+    /// JSON; zh: the instruction written in Simplified Chinese, which keeps the answers in
+    /// Simplified characters where naming the script in English did only partly).
+    pub asr_prompt: Option<&'static str>,
     pub engine: Engine,
     pub script: Script,
     pub verified: bool,
@@ -55,6 +59,8 @@ struct Row {
     name: String,
     #[serde(default)]
     prompt_name: Option<String>,
+    #[serde(default)]
+    asr_prompt: Option<String>,
     engine: Engine,
     script: Script,
     verified: bool,
@@ -76,6 +82,7 @@ pub fn languages() -> &'static [Language] {
             .map(|r| Language {
                 code: leak(r.code),
                 prompt_name: leak(r.prompt_name.unwrap_or_else(|| r.name.clone())),
+                asr_prompt: r.asr_prompt.map(leak),
                 name: leak(r.name),
                 engine: r.engine,
                 script: r.script,

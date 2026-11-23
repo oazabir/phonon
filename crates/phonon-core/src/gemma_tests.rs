@@ -366,9 +366,10 @@ fn strict_prompt_names_the_script_or_none_for_auto() {
          Output only the transcript, no translation."
     );
     assert_eq!(strict_prompt("xx"), strict_prompt("auto"));
+    // a language's own ASR prompt (zh, in Chinese): the strict sentence is appended to it
     assert_eq!(
         strict_prompt("zh"),
-        "Transcribe the following speech segment in Simplified Chinese into Simplified Chinese text. \
+        "请将以下语音转写为简体中文文本。仅输出转写内容。 \
          Output only the transcript, in Simplified Chinese script, no translation."
     );
 }
