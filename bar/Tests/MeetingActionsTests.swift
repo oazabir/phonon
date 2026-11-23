@@ -343,6 +343,24 @@ final class MeetingActionsTests: XCTestCase {
         XCTAssertTrue(user.contains("[1] Call: I'll send it."))
     }
 
+    /// The checker drops quotes under 3 words ("will email"): the prompt asks for the clause.
+    func test_the_prompt_asks_for_the_whole_clause_as_the_quote() {
+        XCTAssertTrue(
+            MeetingActionsPrompt.system(language: "en").contains(
+                "quote: the whole clause the item comes from (several words, at least three), including any due "
+                    + "date, copied exactly from that turn."))
+    }
+
+    /// A lowercase "call" is not the Call speaker: it maps to unassigned as "you" does; "Call" stays.
+    func test_a_lowercase_call_owner_is_unassigned() {
+        let turns = [0: "Okay, I'll send the deck tomorrow."]
+        XCTAssertEqual(ActionChecker.owner("Call", turns: turns), "Call")
+        for raw in ["call", "CALL", " call "] {
+            XCTAssertEqual(ActionChecker.owner(raw, turns: turns), "unassigned", raw)
+        }
+        XCTAssertTrue(ActionChecker.genericOwners.contains("call"))
+    }
+
     func test_a_code_fenced_answer_parses() {
         let answer = """
             Here are the items:
@@ -690,6 +708,38 @@ final class MeetingActionsTests: XCTestCase {
         await waitUntil("english actions") { done.contains("en2") }
         XCTAssertEqual(engine.actionRequests.count, 2)
         XCTAssertNotNil(MeetingActionsFile.load(from: english2))
+    }
+
+    /// I9: an English meeting whose cleanup ends while the model's server is starting (`loading`)
+    /// is not skipped as "not installed": its job waits and runs once the model is ready.
+    @MainActor
+    func test_an_english_meeting_finishing_while_gemma_loads_queues_its_actions() async throws {
+        let engine = FakeEngine()
+        engine.ready = false
+        let link = link(engine, ready: true)
+        link.handle(["type": "gemma", "state": "loading", "msg": "Starting the meeting model"])
+        XCTAssertEqual(link.state, .loading)
+        let actions = MeetingActions(
+            runtime: engine.runtime, gemmaReady: { link.state == .ready },
+            gemmaInstalled: { [.ready, .loading].contains(link.state) })
+        actions.setEngineReady(true)
+        let (english, _) = try meeting("en-loading", language: "en", texts: englishTexts)
+        actions.enqueue(directory: english)
+        await settle()
+        XCTAssertEqual(actions.jobs["en-loading"], .queued)
+        XCTAssertEqual(engine.actionRequests.count, 0, "nothing asked before ready")
+        var done: [String] = []
+        actions.onFinished = { done.append($0) }
+        engine.ready = true
+        link.handle(["type": "gemma", "state": "ready"])
+        actions.gemmaStateChanged()
+        await waitUntil("ran") { done == ["en-loading"] }
+        XCTAssertEqual(engine.actionRequests.count, 1)
+        // absent is still a skip
+        link.handle(["type": "gemma", "state": "absent"])
+        let (other, _) = try meeting("en-absent", language: "en", texts: englishTexts)
+        actions.enqueue(directory: other)
+        XCTAssertNil(actions.jobs["en-absent"])
     }
 
     @MainActor

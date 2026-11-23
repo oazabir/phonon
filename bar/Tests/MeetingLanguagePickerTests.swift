@@ -297,7 +297,7 @@ final class MeetingLanguagePickerTests: XCTestCase {
         transcriber.send = sent
         transcriber.setEngineReady(true)
         store.onTranscribeMeeting = { transcriber.enqueue(directory: $0) }
-        store.onRetranscribeMeeting = { transcriber.enqueue(directory: $0, replace: true) }
+        store.onRetranscribeMeeting = { transcriber.enqueue(directory: $0, replace: true, restoring: $1) }
         return transcriber
     }
 
@@ -320,6 +320,57 @@ final class MeetingLanguagePickerTests: XCTestCase {
         ])
         XCTAssertNotEqual(try Data(contentsOf: transcriptFile), before, "replaced once complete")
         XCTAssertEqual(MeetingTranscript.load(from: note.directory)?.model, "gemma-test")
+    }
+
+    /// I8: a "Transcribe in..." replacement that ends without its swap (stopped, failed) puts
+    /// metadata.json's language back, so the old transcript's Clean up and action items keep
+    /// their language.
+    func testAStoppedOrFailedRetranscriptionLeavesTheLanguageAsBefore() throws {
+        func language(_ note: MeetingNote) throws -> String? {
+            let data = try Data(contentsOf: note.directory.appendingPathComponent("metadata.json"))
+            return (try JSONSerialization.jsonObject(with: data) as? [String: Any])?["language"] as? String
+        }
+        // stopped
+        var note = try writeMeetingWithAudio("meeting_stop", language: "en", transcript: true)
+        note.transcript = MeetingTranscript.load(from: note.directory)
+        var sent: [[String: Any]] = []
+        var transcriber = wiredTranscriber { sent.append($0) }
+        store.transcribeMeeting(note, language: "bn", physicalMemory: 16 * gib)
+        XCTAssertEqual(try language(note), "bn", "the run reads its language from metadata.json")
+        transcriber.stop(meetingID: "meeting_stop")
+        XCTAssertEqual(try language(note), "en")
+
+        // failed
+        note = try writeMeetingWithAudio("meeting_fail", language: "hi", transcript: true)
+        note.transcript = MeetingTranscript.load(from: note.directory)
+        sent = []
+        transcriber = wiredTranscriber { sent.append($0) }
+        store.transcribeMeeting(note, language: "bn", physicalMemory: 16 * gib)
+        XCTAssertEqual(try language(note), "bn")
+        transcriber.handle(["type": "meeting_span", "id": sent[0]["id"] as! String, "error": "model went away"])
+        XCTAssertEqual(transcriber.jobs["meeting_fail"], .failed("model went away"))
+        XCTAssertEqual(try language(note), "hi")
+
+        // a key that was absent stays absent
+        note = try writeMeetingWithAudio("meeting_nokey", language: nil, transcript: true)
+        note.transcript = MeetingTranscript.load(from: note.directory)
+        sent = []
+        transcriber = wiredTranscriber { sent.append($0) }
+        store.transcribeMeeting(note, language: "bn", physicalMemory: 16 * gib)
+        transcriber.stop(meetingID: "meeting_nokey")
+        XCTAssertNil(try language(note))
+
+        // swapped: the new language stays
+        note = try writeMeetingWithAudio("meeting_swap", language: "en", transcript: true)
+        note.transcript = MeetingTranscript.load(from: note.directory)
+        sent = []
+        transcriber = wiredTranscriber { sent.append($0) }
+        store.transcribeMeeting(note, language: "bn", physicalMemory: 16 * gib)
+        transcriber.handle([
+            "type": "meeting_span", "id": sent[0]["id"] as! String, "model": "gemma-test",
+            "sentences": [["start": 1.0, "end": 2.0, "text": "Hello."]],
+        ])
+        XCTAssertEqual(try language(note), "bn")
     }
 
     func testAMeetingWaitingForTheModelCanBeSwitchedToEnglishFromNotes() throws {

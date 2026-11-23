@@ -142,6 +142,7 @@ enum ActionChecker {
     static let genericOwners: Set<String> = [
         "me", "i", "we", "us", "you", "someone", "somebody", "everyone", "everybody", "team", "the team", "they",
         "them", "he", "she", "all", "both", "nobody", "none", "null", "n/a", "unknown", "speaker", "other",
+        "call",
     ]
     /// A quote shorter than this says nothing about a task: at least 3 words in a spaced script,
     /// 4 characters in Chinese, Japanese or Thai.
@@ -364,7 +365,8 @@ enum MeetingActionsPrompt {
         + "- owner: ONLY a name the speakers actually said (\"Priya will send it\": Priya); You or Call when that speaker "
         + "volunteered (\"I'll send it\": the speaker's side); otherwise unassigned. Never guess a name.\n"
         + "- Never invent a task or a due date. due: only as spoken in the quote, else null.\n"
-        + "- turn: the number N of the turn the item comes from. quote: words copied exactly from that turn.\n"
+        + "- turn: the number N of the turn the item comes from. quote: the whole clause the item comes from "
+        + "(several words, at least three), including any due date, copied exactly from that turn.\n"
         + "- Do not list again an item already found earlier.\n"
         + "- If there is nothing, answer []."
 
@@ -516,6 +518,9 @@ final class MeetingActions {
     }
     private let runtime: MeetingCleanupRuntime
     private let gemmaReady: () -> Bool
+    /// The model's files are installed (`ready`, or `loading`: its server is starting): what
+    /// decides whether an English meeting's automatic job is queued or skipped.
+    private let gemmaInstalled: () -> Bool
     private var waiting: [URL] = []
     private var parked: [URL] = []
     private var currentID: String?
@@ -524,9 +529,12 @@ final class MeetingActions {
     private var engineReady = false
     private var gateWaiters: [CheckedContinuation<Void, Never>] = []
 
-    init(runtime: MeetingCleanupRuntime, gemmaReady: @escaping () -> Bool) {
+    init(
+        runtime: MeetingCleanupRuntime, gemmaReady: @escaping () -> Bool, gemmaInstalled: (() -> Bool)? = nil
+    ) {
         self.runtime = runtime
         self.gemmaReady = gemmaReady
+        self.gemmaInstalled = gemmaInstalled ?? gemmaReady
     }
 
     var isIdle: Bool { currentID == nil && waiting.isEmpty && parked.isEmpty }
@@ -584,7 +592,8 @@ final class MeetingActions {
 
     /// Find the action items of the meeting in `directory` (after its cleanup, a resume, or a
     /// Notes button). Nothing when it has them already or has no turns. An English meeting is
-    /// skipped while the model is not installed, unless a quit interrupted its job.
+    /// skipped while the model is not installed (`loading` counts as installed: the job waits
+    /// for `ready`), unless a quit interrupted its job.
     func enqueue(directory: URL) {
         let id = directory.lastPathComponent
         guard currentID != id, !waiting.contains(where: { $0.lastPathComponent == id }) else { return }
@@ -594,7 +603,9 @@ final class MeetingActions {
         else { return }
         let existing = MeetingActionsProgress.load(from: output)
         let language = MeetingCleaner.language(of: directory)
-        if language == MeetingLanguages.defaultCode && !gemmaReady() && !(existing != nil && existing?.error == nil) {
+        if language == MeetingLanguages.defaultCode && !gemmaInstalled()
+            && !(existing != nil && existing?.error == nil)
+        {
             NSLog("phonon meeting actions: \(id) skipped (language model not installed)")
             return
         }

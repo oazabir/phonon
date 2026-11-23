@@ -292,6 +292,32 @@ final class MeetingProcessingTests: XCTestCase {
         XCTAssertEqual(one?.stage, .transcribing)
     }
 
+    /// M5: a meeting that only waits for a model nobody is fetching shows no panel (Notes has
+    /// the waiting row with Download); one waiting on a download or a load does.
+    func test_status_is_nil_for_a_meeting_parked_on_an_absent_model() {
+        for dormant in [GemmaState.absent, .error("x"), .unknown, .tooSmall] {
+            XCTAssertNil(
+                MeetingProcessingStatusBuilder.status(
+                    inputs(transcription: ["g": .waitingForModel], gemma: dormant, gemmaMeetings: ["g"])),
+                "\(dormant)")
+            XCTAssertNil(
+                MeetingProcessingStatusBuilder.status(
+                    inputs(actions: ["e": .queued], gemma: dormant)), "an action job parked on \(dormant)")
+        }
+        for live in [GemmaState.loading, .downloading(0.3)] {
+            XCTAssertEqual(
+                MeetingProcessingStatusBuilder.status(
+                    inputs(transcription: ["g": .waitingForModel], gemma: live, gemmaMeetings: ["g"]))?.state,
+                .waitingForModel, "\(live)")
+        }
+        // other work still shows, and the parked meeting is not counted as queued
+        let mixed = MeetingProcessingStatusBuilder.status(
+            inputs(
+                transcription: ["g": .waitingForModel, "e": .running(0.2)], gemma: .absent, gemmaMeetings: ["g"]))
+        XCTAssertEqual(mixed?.meetingID, "e")
+        XCTAssertEqual(mixed?.queued, 0)
+    }
+
     func test_waiting_states_map_to_the_right_text() {
         func text(_ i: MeetingProcessingInputs) -> String? {
             MeetingProcessingStatusBuilder.status(i).map { MeetingProcessingText.stage($0, memory: i.memory) }
@@ -381,10 +407,24 @@ final class MeetingProcessingTests: XCTestCase {
     }
 
     func test_low_reclaimable_memory_counts_as_critical_when_the_model_is_loaded() {
-        let low = MemoryLine.make(level: .normal, reclaimableBytes: 3_000_000_000, modelLoaded: true)
-        XCTAssertEqual(low, MemoryLine(level: .critical, text: MemoryLine.veryTight, slowdown: true))
+        // loaded: the model's own memory is taken already, so only the 1.0 GB hard floor counts
+        // (Task 16 measured 1.87-3.58 GB reclaimable during runs on a 16 GB Mac)
         XCTAssertEqual(
-            MemoryLine.make(level: .normal, reclaimableBytes: 3_600_000_000, modelLoaded: true).level, .normal)
+            MemoryLine.make(level: .normal, reclaimableBytes: 2_000_000_000, modelLoaded: true),
+            MemoryLine(level: .normal, text: "Memory is fine. No slowdown expected.", slowdown: false))
+        XCTAssertEqual(
+            MemoryLine.make(level: .normal, reclaimableBytes: 800_000_000, modelLoaded: true),
+            MemoryLine(level: .critical, text: MemoryLine.veryTight, slowdown: true))
+        XCTAssertEqual(
+            MemoryLine.make(level: .normal, reclaimableBytes: 1_000_000_000, modelLoaded: true).level, .normal)
+        // waiting to load: the 3.6 GB load need is the bar
+        XCTAssertEqual(
+            MemoryLine.make(level: .normal, reclaimableBytes: 3_000_000_000, modelLoaded: false, waitingToLoad: true),
+            MemoryLine(level: .critical, text: MemoryLine.veryTight, slowdown: true))
+        XCTAssertEqual(
+            MemoryLine.make(
+                level: .normal, reclaimableBytes: 3_600_000_000, modelLoaded: false, waitingToLoad: true
+            ).level, .normal)
         // not loaded: the model takes nothing, so low reclaimable memory is not this job's doing
         XCTAssertEqual(
             MemoryLine.make(level: .normal, reclaimableBytes: 3_000_000_000, modelLoaded: false),
@@ -397,7 +437,7 @@ final class MeetingProcessingTests: XCTestCase {
         // an English meeting on the dictation model: the line never counts Gemma as loaded
         let folder = try recording("en1", language: "en", mic: 150)
         let h = Harness(meetings: meetings)
-        h.sample = MemorySample(level: .normal, reclaimableBytes: 1 << 30)
+        h.sample = MemorySample(level: .normal, reclaimableBytes: 800_000_000)  // under the 1.0 GB floor
         h.monitor.sampleNow()
         h.transcriber.enqueue(directory: folder)
         XCTAssertEqual(h.controller.status?.state, .running)

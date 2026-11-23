@@ -86,6 +86,10 @@ final class NoteActionsTests: XCTestCase {
         XCTAssertNil(rows[1].due)
         XCTAssertNil(rows[2].seekSeconds, "a turn that is not there")
         XCTAssertEqual(rows[2].timeLabel, "")
+        // the link's VoiceOver label
+        XCTAssertEqual(rows[0].seekAccessibilityLabel, "Play from 12:40")
+        XCTAssertEqual(rows[1].seekAccessibilityLabel, "Play from 1:05")
+        XCTAssertNil(rows[2].seekAccessibilityLabel)
     }
 
     func test_a_negative_turn_has_no_seek() {
@@ -207,7 +211,25 @@ final class NoteActionsTests: XCTestCase {
     func test_state_is_finding_while_a_job_is_queued_or_running() {
         XCTAssertEqual(state(transcript: transcript(), job: .queued), .finding)
         XCTAssertEqual(state(transcript: transcript(), job: .running(0.4)), .finding)
-        XCTAssertEqual(state(transcript: transcript(), job: .queued, gemma: .downloading(0.3)), .finding)
+        XCTAssertEqual(state(transcript: transcript(), job: .running(0.4), gemma: .loading), .finding)
+    }
+
+    /// A job parked for the model reads as the Notes waiting line, not "Finding action items…".
+    func test_a_queued_job_with_the_model_not_ready_shows_the_wait_line() {
+        XCTAssertEqual(
+            state(transcript: transcript(), job: .queued, gemma: .downloading(0.3)),
+            .waitingForModel("Downloading the language model… 30%"))
+        for gemma in [GemmaState.absent, .loading, .unknown] {
+            XCTAssertEqual(
+                state(transcript: transcript(), job: .queued, gemma: gemma),
+                .waitingForModel(GemmaWaitLine.text(state: gemma, message: "")), "\(gemma)")
+        }
+        XCTAssertEqual(
+            NoteActionsState.resolve(
+                transcript: transcript(), file: nil, job: .queued, gemma: .loading,
+                gemmaMessage: GemmaModelLink.waitingForMemory),
+            .waitingForModel("Waiting for memory"))
+        XCTAssertEqual(state(transcript: transcript(), job: .queued, gemma: .ready), .finding)
     }
 
     func test_state_is_failed_with_the_message() {

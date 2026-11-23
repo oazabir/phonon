@@ -354,7 +354,10 @@ struct NotesView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
-        .onAppear { store.loadMeetings() }
+        .onAppear {
+            store.loadMeetings()
+            store.refreshGemmaStatus()
+        }
     }
 }
 

@@ -51,6 +51,20 @@ final class MeetingCleaner {
     private var currentLanguage = MeetingLanguages.defaultCode
     /// The engine's last refusal in the running Gemma meeting (its own words).
     private var lastEngineError: String?
+    /// An engine answer no retry can change (`isTerminalEngineError`): the meeting fails with it
+    /// at once, with no second try and no remaining chunks.
+    private var terminalEngineError: String?
+
+    /// The engine's errors that say the model cannot run for this meeting now (its memory wait
+    /// timed out, it is not installed, this Mac is too small, the host has no data root): each
+    /// try waits up to the engine's 30-minute memory wait, so asking again per chunk could keep
+    /// a meeting waiting for hours.
+    nonisolated static func isTerminalEngineError(_ message: String) -> Bool {
+        [
+            "Not enough free memory and swap", "not installed", "Needs a Mac with 16 GB", "too_small",
+            "The meeting model is unavailable",
+        ].contains { message.contains($0) }
+    }
     private var task: Task<Void, Never>?
     private var runtime: MeetingCleanupRuntime?
     private var dictationQuiet = false
@@ -334,6 +348,10 @@ final class MeetingCleaner {
                 if Task.isCancelled { return nil }
                 if case EngineLlmError.engine(let message) = error {
                     lastEngineError = message
+                    if Self.isTerminalEngineError(message) {
+                        terminalEngineError = message
+                        return .rejected("runtime error")
+                    }
                 } else {
                     lastEngineError = error.localizedDescription
                 }
@@ -364,6 +382,7 @@ final class MeetingCleaner {
             return fail(id, output: output, progress: progress, message: refusal)
         }
         lastEngineError = nil
+        terminalEngineError = nil
         // English: the adapter's chunks exactly; other languages by their own units.
         let chunks = MeetingCleanupChunker.chunks(transcript.turns, language: currentLanguage)
         let total = Double(max(1, chunks.count))
@@ -401,6 +420,11 @@ final class MeetingCleaner {
             guard var outcome = await answer(chunk, runtime: made.runtime, id: id, output: output, progress: progress),
                 !Task.isCancelled
             else { return }
+            if let terminal = terminalEngineError {
+                // the chunk is not done: a retry (the button, a later enqueue) asks it again
+                NSLog("phonon meeting cleanup: \(id) stopped: the engine cannot run the model now")
+                return fail(id, output: output, progress: progress, message: terminal)
+            }
             var retried: String?
             // Second pass (GOAL N13): a rejected answer is asked again as two halves, each
             // checked by the same validator; a half that still fails keeps its raw lines.

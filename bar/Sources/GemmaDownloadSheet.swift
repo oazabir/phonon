@@ -17,9 +17,34 @@ struct GemmaDownloadSheetModel: Equatable {
         }
     }
 
+    /// What a button (or Esc) does.
+    enum Action: Equatable {
+        case download
+        /// Back to English: only for a sheet a language pick opened, before a download runs.
+        case useEnglish
+        /// The action-items offer declined: no meeting waits for the model.
+        case notNow
+        /// The sheet closes and nothing else changes (a download keeps going).
+        case close
+    }
+
+    struct ButtonSpec: Equatable {
+        var title: String
+        var action: Action
+        var enabled = true
+    }
+
     var reason: Reason
     var state: GemmaState
     var bytes: Int64 = GemmaModelLink.downloadBytes
+    /// The sheet came from a language pick (Notes or Settings picker), not from the Settings
+    /// row or a Notes waiting row: only then is "Use English" offered.
+    var fromLanguagePick = false
+
+    private var downloading: Bool {
+        if case .downloading = state { return true }
+        return false
+    }
 
     static func sizeText(_ bytes: Int64) -> String {
         let formatter = ByteCountFormatter()
@@ -39,21 +64,54 @@ struct GemmaDownloadSheetModel: Equatable {
         return "\(subject) needs a \(Self.sizeText(bytes)) language model on this Mac. Download now?"
     }
 
-    /// "Download", "Retry" after an error, nothing while it downloads.
+    /// "Download", "Retry" after an error, nothing while it downloads or once the model is
+    /// installed (`loading`: its server is starting).
     var primaryTitle: String? {
         switch state {
-        case .downloading: return nil
+        case .downloading, .loading, .ready, .tooSmall: return nil
         case .error: return "Retry"
-        default: return "Download"
+        case .unknown, .absent: return "Download"
         }
     }
 
-    /// A meeting language falls back to English; an action-items offer is just declined.
-    var secondaryTitle: String {
+    /// Download waits until the engine has said where the model stands.
+    var primaryEnabled: Bool { state != .unknown }
+
+    /// A language pick falls back to English and an action-items offer is declined, both only
+    /// before a download runs; nil otherwise.
+    var secondaryTitle: String? {
+        guard !downloading else { return nil }
         switch reason {
-        case .language: return "Use English"
+        case .language: return fromLanguagePick ? "Use English" : nil
         case .actionItems: return "Not now"
         }
+    }
+
+    /// The neutral way out: "Hide" while the download runs (it keeps going), else "Close".
+    /// Absent where "Not now" already says it (an action-items offer before a download).
+    var closeTitle: String? {
+        if downloading { return "Hide" }
+        if case .actionItems = reason { return nil }
+        return "Close"
+    }
+
+    /// What Esc does: never a settings change.
+    var cancelAction: Action {
+        if !downloading, case .actionItems = reason { return .notNow }
+        return .close
+    }
+
+    /// The buttons, left to right (the primary last).
+    var buttons: [ButtonSpec] {
+        var out: [ButtonSpec] = []
+        if let title = closeTitle { out.append(ButtonSpec(title: title, action: .close)) }
+        if let title = secondaryTitle {
+            out.append(ButtonSpec(title: title, action: reason == .actionItems ? .notNow : .useEnglish))
+        }
+        if let title = primaryTitle {
+            out.append(ButtonSpec(title: title, action: .download, enabled: primaryEnabled))
+        }
+        return out
     }
 
     var progress: Double? {
@@ -71,10 +129,11 @@ struct GemmaDownloadSheetModel: Equatable {
     }
 
     /// False where there is nothing to offer: a Mac too small for the model (the picker greys
-    /// the languages there) and a model that is already installed.
+    /// the languages there) and a model that is already installed (`ready`, or `loading`: its
+    /// server is starting).
     var opens: Bool {
         switch state {
-        case .tooSmall, .ready: return false
+        case .tooSmall, .ready, .loading: return false
         default: return true
         }
     }
@@ -84,16 +143,19 @@ struct GemmaDownloadSheetModel: Equatable {
 struct GemmaSheetRequest: Identifiable, Equatable {
     let id = UUID()
     var reason: GemmaDownloadSheetModel.Reason
+    var fromLanguagePick = false
 }
 
 /// "Transcribing Bengali needs a 3.4 GB language model on this Mac. Download now?" with the
-/// Download and Use English buttons, the download's progress, and Retry after an error.
+/// Download button (Retry after an error), Close (Hide while downloading; Esc), Use English
+/// after a language pick, and the download's progress.
 struct GemmaDownloadSheet: View {
     @ObservedObject var store: NativeAppStore
     let request: GemmaSheetRequest
 
     private var model: GemmaDownloadSheetModel {
-        GemmaDownloadSheetModel(reason: request.reason, state: store.gemmaState)
+        GemmaDownloadSheetModel(
+            reason: request.reason, state: store.gemmaState, fromLanguagePick: request.fromLanguagePick)
     }
 
     var body: some View {
@@ -115,19 +177,20 @@ struct GemmaDownloadSheet: View {
             }
             HStack(spacing: 10) {
                 Spacer()
-                Button(model.secondaryTitle) {
-                    if case .actionItems = model.reason {
-                        store.dismissGemmaSheet()
+                ForEach(model.buttons, id: \.title) { spec in
+                    if spec.action == .download {
+                        Button(spec.title) { store.performGemmaSheetAction(.download) }
+                            .buttonStyle(PillButtonStyle(primary: true))
+                            .keyboardShortcut(.defaultAction)
+                            .disabled(!spec.enabled)
+                    } else if spec.action == model.cancelAction {
+                        Button(spec.title) { store.performGemmaSheetAction(spec.action) }
+                            .buttonStyle(PillButtonStyle(primary: false))
+                            .keyboardShortcut(.cancelAction)
                     } else {
-                        store.useEnglishFromSheet()
+                        Button(spec.title) { store.performGemmaSheetAction(spec.action) }
+                            .buttonStyle(PillButtonStyle(primary: false))
                     }
-                }
-                .buttonStyle(PillButtonStyle(primary: false))
-                .keyboardShortcut(.cancelAction)
-                if let primary = model.primaryTitle {
-                    Button(primary) { store.downloadGemmaFromSheet() }
-                        .buttonStyle(PillButtonStyle(primary: true))
-                        .keyboardShortcut(.defaultAction)
                 }
             }
         }
@@ -222,5 +285,6 @@ struct GemmaSettingsRow: View {
                     .buttonStyle(PillButtonStyle(primary: false))
             }
         }
+        .onAppear { store.refreshGemmaStatus() }
     }
 }

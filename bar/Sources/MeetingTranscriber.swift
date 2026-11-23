@@ -27,6 +27,11 @@ final class MeetingTranscriber {
     ]
     /// Meetings whose current or queued run is a replacement for an existing transcript.
     private var replacing: Set<String> = []
+    /// The language metadata.json had before a "Transcribe in..." replacement wrote the new one
+    /// (`language`: nil when the key was absent), by meeting id: put back when the replacement
+    /// ends without its swap (stopped, failed, unreadable), so the old transcript keeps the
+    /// language its Clean up and action items are run in.
+    private var replacedLanguage: [String: MeetingLanguageRestore] = [:]
 
     private func staging(_ directory: URL) -> URL {
         outputDirectory(directory).appendingPathComponent(Self.stagingName, isDirectory: true)
@@ -37,8 +42,22 @@ final class MeetingTranscriber {
     }
 
     private func endReplacement(_ directory: URL) {
-        guard replacing.remove(directory.lastPathComponent) != nil else { return }
+        let id = directory.lastPathComponent
+        let restore = replacedLanguage.removeValue(forKey: id)
+        guard replacing.remove(id) != nil else { return }
         try? FileManager.default.removeItem(at: staging(directory))
+        if let restore { Self.writeLanguage(restore.language, in: directory) }
+    }
+
+    /// Set (or, for nil, remove) metadata.json's `language`, keeping its other keys.
+    private static func writeLanguage(_ language: String?, in directory: URL) {
+        let url = directory.appendingPathComponent("metadata.json")
+        guard let data = try? Data(contentsOf: url),
+            var object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        else { return }
+        object["language"] = language
+        guard let out = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]) else { return }
+        try? out.write(to: url, options: .atomic)
     }
     /// Whether the Gemma model can take a span now. A meeting in a Gemma language (anything but
     /// English) waits, as `.waitingForModel`, until it can; English meetings never ask.
@@ -131,8 +150,10 @@ final class MeetingTranscriber {
     /// `replace` transcribes again over a finished transcript: the run works in a staging folder
     /// and the old transcript (and its cleaned copy) stays until the new one is complete. A
     /// meeting parked for the Gemma model is taken out of the park and lined up again, so a new
-    /// language (its metadata.json is read again when it starts) takes effect.
-    func enqueue(directory: URL, replace: Bool = false) {
+    /// language (its metadata.json is read again when it starts) takes effect. `restoring`: the
+    /// language metadata.json had before this replacement's new one, put back if the
+    /// replacement ends without its swap (the first one given is kept while it is replacing).
+    func enqueue(directory: URL, replace: Bool = false, restoring: MeetingLanguageRestore? = nil) {
         let id = directory.lastPathComponent
         guard current?.id != id, !waiting.contains(where: { $0.lastPathComponent == id }) else {
             return
@@ -142,6 +163,9 @@ final class MeetingTranscriber {
         let hasTranscript = FileManager.default.fileExists(
             atPath: output.appendingPathComponent(MeetingTranscript.fileName).path)
         if replace {
+            if let restoring, replacedLanguage[id] == nil, !replacing.contains(id) {
+                replacedLanguage[id] = restoring
+            }
             replacing.insert(id)
             try? FileManager.default.removeItem(at: staging(directory))
         } else if hasTranscript {
@@ -242,6 +266,7 @@ final class MeetingTranscriber {
             try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
             try progress.save(to: output)
         } catch {
+            endReplacement(directory)
             jobs[id] = .failed("Could not save transcription progress: \(error.localizedDescription)")
             startNext()
             return
@@ -439,7 +464,13 @@ final class MeetingTranscriber {
             return false
         }
         for name in Self.derivedFiles { try? files.removeItem(at: real.appendingPathComponent(name)) }
+        replacedLanguage[job.id] = nil  // swapped: the new language is the transcript's now
         endReplacement(job.directory)
         return true
     }
+}
+
+/// The `language` a meeting's metadata.json had before a replacement (nil: no key).
+struct MeetingLanguageRestore: Equatable {
+    var language: String?
 }

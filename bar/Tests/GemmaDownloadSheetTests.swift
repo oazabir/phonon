@@ -23,11 +23,14 @@ final class GemmaDownloadSheetTests: XCTestCase {
     // MARK: The sheet's strings
 
     func testTheSheetCopyForALanguage() {
-        let model = GemmaDownloadSheetModel(reason: .language("Bengali"), state: .absent)
+        let model = GemmaDownloadSheetModel(reason: .language("Bengali"), state: .absent, fromLanguagePick: true)
         XCTAssertEqual(
             model.body, "Transcribing Bengali needs a 3.4 GB language model on this Mac. Download now?")
         XCTAssertEqual(model.primaryTitle, "Download")
         XCTAssertEqual(model.secondaryTitle, "Use English")
+        XCTAssertEqual(model.closeTitle, "Close")
+        XCTAssertEqual(model.cancelAction, .close, "Esc never changes the language")
+        XCTAssertEqual(model.buttons.map(\.title), ["Close", "Use English", "Download"])
         XCTAssertNil(model.progressText)
         XCTAssertNil(model.progress)
         XCTAssertNil(model.errorText)
@@ -49,6 +52,8 @@ final class GemmaDownloadSheetTests: XCTestCase {
             model.body, "Finding action items needs a 3.4 GB language model on this Mac. Download now?")
         XCTAssertEqual(model.primaryTitle, "Download")
         XCTAssertEqual(model.secondaryTitle, "Not now", "English is no way out of an action-items offer")
+        XCTAssertEqual(model.cancelAction, .notNow)
+        XCTAssertEqual(model.buttons.map(\.title), ["Not now", "Download"])
     }
 
     func testTheSheetShowsProgressWhileDownloading() {
@@ -56,15 +61,25 @@ final class GemmaDownloadSheetTests: XCTestCase {
         XCTAssertNil(model.primaryTitle, "the download is already running")
         XCTAssertEqual(model.progress, 0.425)
         XCTAssertEqual(model.progressText, "Downloading… 43%")
-        XCTAssertEqual(model.secondaryTitle, "Use English")
+        XCTAssertNil(model.secondaryTitle)
         XCTAssertTrue(model.opens)
+        // the only button while it downloads is the neutral one: the sheet hides, the download goes on
+        for reason in [GemmaDownloadSheetModel.Reason.language("Bengali"), .actionItems] {
+            for pick in [false, true] {
+                let downloading = GemmaDownloadSheetModel(
+                    reason: reason, state: .downloading(0.4), fromLanguagePick: pick)
+                XCTAssertEqual(downloading.buttons, [.init(title: "Hide", action: .close)], "\(reason) \(pick)")
+                XCTAssertEqual(downloading.cancelAction, .close)
+            }
+        }
         XCTAssertEqual(
             GemmaDownloadSheetModel(reason: .actionItems, state: .downloading(0)).progressText,
             "Downloading… 0%")
     }
 
     func testTheSheetShowsTheErrorWithRetry() {
-        let model = GemmaDownloadSheetModel(reason: .language("Bengali"), state: .error("no space left"))
+        let model = GemmaDownloadSheetModel(
+            reason: .language("Bengali"), state: .error("no space left"), fromLanguagePick: true)
         XCTAssertEqual(model.errorText, "no space left")
         XCTAssertEqual(model.primaryTitle, "Retry")
         XCTAssertEqual(model.secondaryTitle, "Use English")
@@ -73,7 +88,7 @@ final class GemmaDownloadSheetTests: XCTestCase {
 
     func testTheSheetOpensOnlyWhereThereIsSomethingToDownload() {
         for (state, opens) in [
-            (GemmaState.unknown, true), (.absent, true), (.downloading(0.1), true), (.loading, true),
+            (GemmaState.unknown, true), (.absent, true), (.downloading(0.1), true), (.loading, false),
             (.error("x"), true), (.ready, false), (.tooSmall, false),
         ] {
             XCTAssertEqual(GemmaDownloadSheetModel(reason: .actionItems, state: state).opens, opens, "\(state)")
@@ -194,5 +209,85 @@ final class GemmaDownloadSheetTests: XCTestCase {
         store.gemmaState = .ready
         store.closeGemmaSheetIfDone()
         XCTAssertNil(store.gemmaSheet)
+    }
+
+    // MARK: Final wave (I6): a neutral way out, Use English only after a pick
+
+    func testASheetFromTheSettingsRowOrANotesRowOffersNoEnglish() {
+        let model = GemmaDownloadSheetModel(reason: .forLanguage(MeetingLanguages.auto), state: .absent)
+        XCTAssertNil(model.secondaryTitle)
+        XCTAssertEqual(model.buttons.map(\.title), ["Close", "Download"])
+    }
+
+    func testEscFromASettingsOpenedSheetLeavesTheMeetingLanguage() {
+        store.setMeetingLanguage("bn")
+        store.gemmaState = .absent
+        store.requestGemmaSheet(.forLanguage(MeetingLanguages.auto))  // the Settings row
+        XCTAssertEqual(store.gemmaSheet?.fromLanguagePick, false)
+        store.escapeGemmaSheet()
+        XCTAssertNil(store.gemmaSheet)
+        XCTAssertEqual(store.settings.meetingLanguage, "bn")
+
+        // a pick's sheet: Esc closes it too, without going back to English
+        store.pickMeetingLanguage("hi")
+        XCTAssertEqual(store.gemmaSheet?.fromLanguagePick, true)
+        store.escapeGemmaSheet()
+        XCTAssertNil(store.gemmaSheet)
+        XCTAssertEqual(store.settings.meetingLanguage, "hi")
+    }
+
+    func testHidingTheSheetWhileDownloadingKeepsTheDownloadAndTheLanguage() {
+        var downloads = 0
+        store.onDownloadGemma = { downloads += 1 }
+        store.gemmaState = .absent
+        store.pickMeetingLanguage("bn")
+        store.performGemmaSheetAction(.download)
+        store.gemmaState = .downloading(0.2)
+        store.escapeGemmaSheet()
+        XCTAssertNil(store.gemmaSheet)
+        XCTAssertEqual(store.settings.meetingLanguage, "bn")
+        XCTAssertEqual(downloads, 1)
+    }
+
+    func testLoadingHasNoDownloadButtonAndUnknownDisablesIt() {
+        let loading = GemmaDownloadSheetModel(reason: .language("Bengali"), state: .loading, fromLanguagePick: true)
+        XCTAssertNil(loading.primaryTitle)
+        XCTAssertFalse(loading.buttons.contains { $0.action == .download })
+        XCTAssertFalse(loading.opens, "installed: the sheet closes as for ready")
+        let unknown = GemmaDownloadSheetModel(reason: .language("Bengali"), state: .unknown)
+        XCTAssertEqual(unknown.buttons.last, .init(title: "Download", action: .download, enabled: false))
+        XCTAssertTrue(GemmaDownloadSheetModel(reason: .language("Bengali"), state: .absent).primaryEnabled)
+        // an open sheet closes when the state turns to loading
+        store.gemmaState = .absent
+        store.pickMeetingLanguage("bn")
+        store.gemmaState = .loading
+        store.closeGemmaSheetIfDone()
+        XCTAssertNil(store.gemmaSheet)
+    }
+
+    func testAPickRefreshesTheModelStatusAndNeverFetches() {
+        var refreshes = 0
+        var downloads = 0
+        store.onRefreshGemma = { refreshes += 1 }
+        store.onDownloadGemma = { downloads += 1 }
+        store.gemmaState = .absent
+        store.pickMeetingLanguage("bn")
+        store.pickMeetingLanguage("en")
+        XCTAssertEqual(refreshes, 2)
+        XCTAssertEqual(downloads, 0)
+    }
+
+    /// `gemma_fetch` is written in one place in the app's sources: `GemmaModelLink.download()`.
+    func testGemmaFetchIsSentFromExactlyOnePlace() throws {
+        let sources = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().appendingPathComponent("Sources")
+        let files = try FileManager.default.contentsOfDirectory(at: sources, includingPropertiesForKeys: nil)
+            .filter { $0.pathExtension == "swift" }
+        var sends = 0
+        for file in files {
+            let text = try String(contentsOf: file, encoding: .utf8)
+            sends += text.components(separatedBy: "\"cmd\": \"gemma_fetch\"").count - 1
+        }
+        XCTAssertEqual(sends, 1)
     }
 }

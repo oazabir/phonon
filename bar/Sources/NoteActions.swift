@@ -27,6 +27,11 @@ enum NoteActionRows {
         var seekSeconds: Double?
         /// "from 12:40", empty when there is no turn to go to.
         var timeLabel: String
+
+        /// What VoiceOver says for the time link: "Play from 12:40"; nil without a turn.
+        var seekAccessibilityLabel: String? {
+            seekSeconds.map { "Play from \(FeedTime.clock($0))" }
+        }
     }
 
     /// You first, then the named people in the order they first appear, then Call, and
@@ -105,6 +110,9 @@ enum NoteActionsState: Equatable {
     case hidden
     /// Queued or running.
     case finding
+    /// Queued while the language model is not ready: the Notes waiting line for the model
+    /// (`GemmaWaitLine`), not "Finding action items…".
+    case waitingForModel(String)
     case failed(String)
     case ready([NoteActionRows.Group])
     /// A file with no items: "No action items found".
@@ -121,10 +129,12 @@ enum NoteActionsState: Equatable {
     /// much as any other, so the one rule is the model's state.
     static func resolve(
         transcript: MeetingTranscript?, file: MeetingActionsFile?, job: MeetingActionsJob?, gemma: GemmaState,
-        savedError: String? = nil
+        savedError: String? = nil, gemmaMessage: String = ""
     ) -> NoteActionsState {
         guard let transcript, !transcript.turns.isEmpty else { return .hidden }
         switch job {
+        case .queued? where gemma != .ready:
+            return .waitingForModel(GemmaWaitLine.text(state: gemma, message: gemmaMessage))
         case .queued?, .running?: return .finding
         case .failed(let message)?: return .failed(message)
         case nil: break

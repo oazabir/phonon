@@ -755,7 +755,9 @@ final class NativeAppStore: ObservableObject {
     var onTranscribeMeeting: ((URL) -> Void)?
     /// "Transcribe in..." on a meeting that has a transcript: transcribe again, keeping the old
     /// one until the new is complete.
-    var onRetranscribeMeeting: ((URL) -> Void)?
+    /// A "Transcribe in..." replacement: the meeting folder and the language its metadata.json
+    /// had before (put back if the replacement ends without its swap).
+    var onRetranscribeMeeting: ((URL, MeetingLanguageRestore) -> Void)?
     /// Meetings being cleaned, queued or failed this session (`MeetingCleaner`).
     @Published var meetingCleanup: [String: MeetingCleanupJob] = [:]
     /// Whether transcripts can be cleaned on this Mac (the meeting adapter installed or published).
@@ -784,6 +786,8 @@ final class NativeAppStore: ObservableObject {
     @Published var gemmaMessage = ""
     @Published var gemmaSheet: GemmaSheetRequest?
     var onDownloadGemma: (() -> Void)?
+    /// Asks the engine for the model's status (`GemmaModelLink.refresh`).
+    var onRefreshGemma: (() -> Void)?
     @Published var engineMessage = "Loading local models"
     @Published var selectedMicrophone = "Resolving…"
     @Published var availableMicrophones: [String] = []
@@ -938,7 +942,7 @@ final class NativeAppStore: ObservableObject {
     func actionsState(for note: MeetingNote) -> NoteActionsState {
         let state = NoteActionsState.resolve(
             transcript: note.transcript, file: note.actions, job: actionJobs[note.id], gemma: gemmaState,
-            savedError: note.actionsError)
+            savedError: note.actionsError, gemmaMessage: gemmaMessage)
         if case .offer = state, case .cleaning = cleanupState(note) { return .hidden }
         return state
     }
@@ -1007,6 +1011,7 @@ final class NativeAppStore: ObservableObject {
         let output = MeetingTranscriber.defaultOutput(note.directory)
         let hasTranscript = fileManager.fileExists(
             atPath: output.appendingPathComponent(MeetingTranscript.fileName).path)
+        var restore = MeetingLanguageRestore(language: nil)
         do {
             let data = try Data(contentsOf: url)
             guard var object = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
@@ -1015,6 +1020,7 @@ final class NativeAppStore: ObservableObject {
             }
             let previous = (try? JSONDecoder().decode(MeetingMetadata.self, from: data))?
                 .effectiveLanguage ?? MeetingLanguages.defaultCode
+            restore = MeetingLanguageRestore(language: object["language"] as? String)
             if previous != language {
                 try? fileManager.removeItem(
                     at: output.appendingPathComponent(MeetingTranscriptProgress.fileName))
@@ -1030,7 +1036,7 @@ final class NativeAppStore: ObservableObject {
         }
         loadMeetings()
         if hasTranscript {
-            onRetranscribeMeeting?(note.directory)
+            onRetranscribeMeeting?(note.directory, restore)
         } else {
             onTranscribeMeeting?(note.directory)
         }
@@ -1441,15 +1447,41 @@ final class NativeAppStore: ObservableObject {
     /// waits.
     func pickMeetingLanguage(_ code: String) {
         setMeetingLanguage(code)
+        refreshGemmaStatus()
         guard gemmaState == .absent, let language = MeetingLanguages.language(code), language.usesGemma
         else { return }
-        requestGemmaSheet(.forLanguage(language.code))
+        requestGemmaSheet(.forLanguage(language.code), fromLanguagePick: true)
+    }
+
+    /// Ask the engine where the model stands (cheap; never downloads): when Notes or Settings
+    /// appears and on a language pick.
+    func refreshGemmaStatus() {
+        onRefreshGemma?()
     }
 
     /// Show the download sheet, unless this Mac cannot run the model or already has it.
-    func requestGemmaSheet(_ reason: GemmaDownloadSheetModel.Reason) {
+    /// `fromLanguagePick`: a picker asked, so the sheet offers "Use English".
+    func requestGemmaSheet(_ reason: GemmaDownloadSheetModel.Reason, fromLanguagePick: Bool = false) {
         guard GemmaDownloadSheetModel(reason: reason, state: gemmaState).opens else { return }
-        gemmaSheet = GemmaSheetRequest(reason: reason)
+        gemmaSheet = GemmaSheetRequest(reason: reason, fromLanguagePick: fromLanguagePick)
+    }
+
+    /// A sheet button, or Esc (`GemmaDownloadSheetModel.cancelAction`).
+    func performGemmaSheetAction(_ action: GemmaDownloadSheetModel.Action) {
+        switch action {
+        case .download: downloadGemmaFromSheet()
+        case .useEnglish: useEnglishFromSheet()
+        case .notNow: dismissGemmaSheet()
+        case .close: gemmaSheet = nil
+        }
+    }
+
+    /// Esc on the open sheet.
+    func escapeGemmaSheet() {
+        guard let sheet = gemmaSheet else { return }
+        let model = GemmaDownloadSheetModel(
+            reason: sheet.reason, state: gemmaState, fromLanguagePick: sheet.fromLanguagePick)
+        performGemmaSheetAction(model.cancelAction)
     }
 
     /// The sheet's Download (or Retry): the one way a download starts.

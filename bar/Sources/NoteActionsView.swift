@@ -23,6 +23,13 @@ struct NoteActionsView: View {
                     Text("Finding action items…").foregroundStyle(EmberTheme.mute)
                 }
             }
+        case .waitingForModel(let line):
+            section(copy: nil) {
+                HStack(spacing: 10) {
+                    ProgressView().controlSize(.small)
+                    Text(line).foregroundStyle(EmberTheme.mute)
+                }
+            }
         case .failed(let message):
             section(copy: nil) {
                 VStack(alignment: .leading, spacing: 8) {
@@ -127,6 +134,7 @@ struct NoteActionsView: View {
                 }
                 .buttonStyle(.plain)
                 .help("Play from here and show the line in the transcript")
+                .accessibilityLabel(row.seekAccessibilityLabel ?? row.timeLabel)
             }
         }
     }

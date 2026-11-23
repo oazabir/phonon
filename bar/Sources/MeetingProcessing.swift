@@ -62,13 +62,17 @@ struct MemoryLine: Equatable {
 
     /// `modelLoaded`: the job's model sits in memory now (a running Gemma job, or the English
     /// cleanup's adapter); false while paused or waiting and for the English transcript, which
-    /// runs on the dictation model. Less reclaimable memory than the model needs while it is
-    /// loaded counts as critical.
+    /// runs on the dictation model. `waitingToLoad`: a job waits for memory to load its model.
+    /// Reclaimable memory under the bar counts as critical: once the model is loaded its memory
+    /// is already taken, so the bar is the RAM hard floor (1.0 GB, the least a job runs with);
+    /// only while waiting to load is it the load need (3.6 GB).
     static func make(
         level: MemoryPressureLevel, reclaimableBytes: UInt64?, modelLoaded: Bool,
-        needBytes: UInt64 = GemmaMemory.defaultNeedBytes
+        waitingToLoad: Bool = false, needBytes: UInt64 = GemmaMemory.defaultNeedBytes,
+        floorBytes: UInt64 = GemmaMemory.hardFloorBytes
     ) -> MemoryLine {
-        let short = modelLoaded && (reclaimableBytes.map { $0 < needBytes } ?? false)
+        let bar: UInt64? = modelLoaded ? floorBytes : (waitingToLoad ? needBytes : nil)
+        let short = bar.map { bar in reclaimableBytes.map { $0 < bar } ?? false } ?? false
         switch level {
         case .critical:
             return MemoryLine(level: .critical, text: veryTight, slowdown: true)
@@ -86,6 +90,8 @@ struct MemoryLine: Equatable {
 /// while a Gemma job waits or runs; absent while the host is idle).
 struct GemmaMemory: Equatable {
     nonisolated static let defaultNeedBytes: UInt64 = 3_600_000_000
+    /// The engine's `RAM_HARD_FLOOR_BYTES`: the least reclaimable RAM a job runs with.
+    nonisolated static let hardFloorBytes: UInt64 = 1_000_000_000
 
     /// nil: the engine could not read it.
     var level: MemoryPressureLevel?
@@ -221,15 +227,30 @@ enum MeetingProcessingStatusBuilder {
         }
     }
 
+    /// A model state nothing comes of by itself: not installed, failed, not known yet, or a Mac
+    /// too small. A meeting waiting only on it is not progressing, so the panel leaves it to
+    /// Notes (its waiting row has the Download button); `loading` and `downloading` show.
+    static func modelIsDormant(_ state: GemmaState) -> Bool {
+        switch state {
+        case .absent, .error, .unknown, .tooSmall: return true
+        case .downloading, .loading, .ready: return false
+        }
+    }
+
     /// The active meeting (a running job first, by meeting id, else the oldest waiting one) and
-    /// what it is doing; nil when no meeting has unfinished work.
+    /// what it is doing; nil when no meeting has unfinished work, or when every one only waits
+    /// for a dormant model (`modelIsDormant`).
     static func status(_ inputs: MeetingProcessingInputs) -> MeetingProcessingStatus? {
-        let all = entries(inputs)
+        let modelUsable = inputs.gemma == .ready || inputs.gemma == .loading
+        let all = entries(inputs).filter { entry in
+            let gemmaStage = entry.stage == .findingActions || inputs.describe(entry.id).usesGemma
+            let waitsForModel = entry.parked || (gemmaStage && !modelUsable)
+            return !(waitsForModel && !entry.running && modelIsDormant(inputs.gemma))
+        }
         guard let active = all.first(where: \.running) ?? all.first else { return nil }
         let meeting = inputs.describe(active.id)
         let gemmaStage = active.stage == .findingActions || meeting.usesGemma
         let state: MeetingProcessingState
-        let modelUsable = inputs.gemma == .ready || inputs.gemma == .loading
         let memoryBlocked =
             inputs.memory?.ok == false
             || (inputs.gemma == .loading && inputs.gemmaMessage == GemmaModelLink.waitingForMemory)
@@ -384,7 +405,15 @@ final class MeetingProcessingController: ObservableObject {
             if let live { lastLive = live }
             return
         }
-        guard let live else { return }  // "Done" stays until its timer, nothing stays nothing
+        guard let live else {
+            // "Done" stays until its timer, nothing stays nothing; a live line whose meeting now
+            // only waits for a dormant model goes (Notes shows it waiting)
+            if status?.state.isLive == true {
+                status = nil
+                lastLive = nil
+            }
+            return
+        }
         if status.map({ !$0.state.isLive }) ?? false { hideGeneration += 1 }
         lastLive = live
         if status != live { status = live }
@@ -463,7 +492,9 @@ final class MeetingProcessingController: ObservableObject {
             level = monitor.latest.level
             reclaimable = monitor.latest.reclaimableBytes
         }
-        let line = MemoryLine.make(level: level, reclaimableBytes: reclaimable, modelLoaded: modelLoaded)
+        let line = MemoryLine.make(
+            level: level, reclaimableBytes: reclaimable, modelLoaded: modelLoaded,
+            waitingToLoad: status?.state == .waitingForMemory)
         if line != memory { memory = line }
     }
 

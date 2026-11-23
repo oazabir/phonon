@@ -713,6 +713,34 @@ final class GemmaCleanupTests: XCTestCase {
         XCTAssertTrue(CleanedTranscript.load(from: folder)?.matches(transcript) == true)
     }
 
+    /// I10: a memory wait that timed out in the engine (each try can wait 30 minutes) fails the
+    /// meeting at once: one request, no second try, no other chunk.
+    @MainActor
+    func testAMemoryTimeoutOnTheFirstChunkFailsTheMeetingAfterOneRequest() async throws {
+        let (folder, transcript) = try meeting("meeting_bn", language: "bn")
+        XCTAssertGreaterThan(MeetingCleanupChunker.chunks(transcript.turns, language: "bn").count, 1)
+        let timeout =
+            "Not enough free memory and swap to load the language model (needs about 3.6 GB, has about 1.2 GB). "
+            + "Close some apps and tap Retry."
+        let engine = FakeEngine()
+        engine.reply = { command in ["type": "llm_complete", "id": command["id"] as! String, "error": timeout] }
+        let cleaner = cleaner(adapter: AdapterRuntime(), engine: engine)
+        var finished: [String] = []
+        cleaner.onFinished = { finished.append($0) }
+        cleaner.enqueue(directory: folder)
+        await waitUntil("failed") { cleaner.isIdle }
+        XCTAssertEqual(engine.completions.count, 1, "exactly one request")
+        XCTAssertEqual(cleaner.jobs["meeting_bn"], .failed(timeout))
+        XCTAssertEqual(MeetingCleanupProgress.load(from: folder)?.results, [], "the chunk is not done")
+        XCTAssertNil(CleanedTranscript.load(from: folder))
+        XCTAssertTrue(finished.isEmpty)
+        for terminal in ["The meeting model is not installed", "Needs a Mac with 16 GB of memory", "too_small"] {
+            XCTAssertTrue(MeetingCleaner.isTerminalEngineError(terminal), terminal)
+        }
+        XCTAssertFalse(MeetingCleaner.isTerminalEngineError("llama-server answered HTTP 500"))
+        XCTAssertFalse(MeetingCleaner.isTerminalEngineError(MeetingProcessingText.released))
+    }
+
     @MainActor
     func testAGemmaCleanupWaitsWhileTheModelIsNotReadyThenRunsOnce() async throws {
         let (bengali, transcript) = try meeting("meeting_bn", language: "bn")

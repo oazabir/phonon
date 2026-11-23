@@ -380,6 +380,38 @@ final class MeetingGemmaTranscribeTests: XCTestCase {
         XCTAssertNil(MeetingTranscriptProgress.load(from: folder), "the meeting's own progress marker is not created either")
     }
 
+    /// I8: a replacement whose progress cannot be saved when it starts ends its replacement
+    /// (no staging left, the old language back), as any other failed replacement does.
+    func testAReplacementThatCannotSaveItsProgressEndsTheReplacement() throws {
+        let folder = try writeMeeting("meeting_replace_nosave", language: "bn", mic: 10, dictated: false)
+        let old = try oldTranscript(in: folder)
+        var sent: [[String: Any]] = []
+        var ready = false
+        let transcriber = makeTranscriber { sent.append($0) }
+        transcriber.gemmaReady = { ready }
+        transcriber.enqueue(
+            directory: folder, replace: true, restoring: MeetingLanguageRestore(language: "hi"))
+        XCTAssertEqual(transcriber.jobs["meeting_replace_nosave"], .waitingForModel)
+        // a file where the staging folder goes: its progress cannot be saved
+        let staging = folder.appendingPathComponent(MeetingTranscriber.stagingName)
+        try Data("x".utf8).write(to: staging)
+        ready = true
+        transcriber.gemmaStateChanged()
+        guard case .failed(let message)? = transcriber.jobs["meeting_replace_nosave"] else {
+            return XCTFail("\(String(describing: transcriber.jobs["meeting_replace_nosave"]))")
+        }
+        XCTAssertTrue(message.hasPrefix("Could not save transcription progress"), message)
+        XCTAssertTrue(sent.isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: staging.path), "no staging left")
+        XCTAssertEqual(try Data(contentsOf: folder.appendingPathComponent(MeetingTranscript.fileName)), old)
+        let metadata = try JSONDecoder().decode(
+            MeetingMetadata.self, from: Data(contentsOf: folder.appendingPathComponent("metadata.json")))
+        XCTAssertEqual(metadata.language, "hi", "the language from before the replacement")
+        // ended: a plain Transcribe now skips the meeting (it has its transcript)
+        transcriber.enqueue(directory: folder)
+        XCTAssertTrue(sent.isEmpty)
+    }
+
     func testTheSwapRemovesTheCleanedCopyAndWhatCameFromTheOldTranscript() throws {
         let folder = try writeMeeting("meeting_replace_clean", language: "bn", mic: 10, dictated: false)
         _ = try oldTranscript(in: folder)

@@ -2449,7 +2449,8 @@ final class AppController: NSObject, NSApplicationDelegate {
         gemmaReady: { [weak self] in self?.gemmaLink.state == .ready })
     /// Action items and follow-ups after cleanup, on the same Gemma runtime.
     private lazy var meetingActions = MeetingActions(
-        runtime: engineLlm, gemmaReady: { [weak self] in self?.gemmaLink.state == .ready })
+        runtime: engineLlm, gemmaReady: { [weak self] in self?.gemmaLink.state == .ready },
+        gemmaInstalled: { [weak self] in [.ready, .loading].contains(self?.gemmaLink.state) })
     /// The floating progress panel's state and its Pause, Resume and Stop (spec section 16).
     private lazy var meetingProcessing = MeetingProcessingController(
         transcriber: meetingTranscriber, cleaner: meetingCleaner, actions: meetingActions, link: gemmaLink,
@@ -2560,6 +2561,7 @@ final class AppController: NSObject, NSApplicationDelegate {
             self?.appStore.gemmaMessage = message
         }
         appStore.onDownloadGemma = { [weak self] in self?.gemmaLink.download() }
+        appStore.onRefreshGemma = { [weak self] in self?.gemmaLink.refresh() }
         PromptTester.shared.send = { [weak self] command in self?.engine.send(command) }
         PromptTester.shared.isReady = { [weak self] in self?.enginesReady == true }
         meetingTranscriber.onJobsChanged = { [weak self] jobs in
@@ -2591,8 +2593,8 @@ final class AppController: NSObject, NSApplicationDelegate {
         appStore.onTranscribeMeeting = { [weak self] directory in
             self?.meetingTranscriber.enqueue(directory: directory)
         }
-        appStore.onRetranscribeMeeting = { [weak self] directory in
-            self?.meetingTranscriber.enqueue(directory: directory, replace: true)
+        appStore.onRetranscribeMeeting = { [weak self] directory, previous in
+            self?.meetingTranscriber.enqueue(directory: directory, replace: true, restoring: previous)
         }
         appStore.onCleanMeeting = { [weak self] directory in
             self?.meetingCleaner.enqueue(directory: directory)
