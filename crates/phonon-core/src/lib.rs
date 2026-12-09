@@ -134,6 +134,11 @@ pub enum EngineEvent {
         id: String,
         body: serde_json::Value,
     },
+    /// A dictation began with the name of an Indic language whose speech model is not downloaded
+    /// (`python3 asr_indic.py fetch <code>`): `{"type":"asr_language_missing","language":..}`.
+    AsrLanguageMissing {
+        language: String,
+    },
     /// Dictation started or stopped holding meeting work back (`meeting::QuietWatch`):
     /// `{"type":"dictation","quiet":..}`. The bar pauses its meeting cleanup while not quiet.
     DictationQuiet {
@@ -574,6 +579,9 @@ impl Engine {
                             partial,
                         });
                     }
+                }
+                AsrEvent::LanguageMissing { language } => {
+                    out.push(EngineEvent::AsrLanguageMissing { language })
                 }
                 AsrEvent::Segment { id, index, text } => {
                     if let Some(error) = self.commit_segment(id.as_deref(), index, text) {
@@ -2144,6 +2152,9 @@ fn emit_engine_event(ev: &EngineEvent) {
         })),
         EngineEvent::DraftResult { .. } => emit(&draft_json(ev).unwrap_or_default()),
         EngineEvent::MeetingSpan { .. } => emit(&meeting_span_json(ev).unwrap_or_default()),
+        EngineEvent::AsrLanguageMissing { language } => {
+            emit(&json!({"type": "asr_language_missing", "language": language}))
+        }
         EngineEvent::DictationQuiet { quiet } => emit(&json!({
             "type": "dictation",
             "quiet": quiet,

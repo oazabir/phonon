@@ -4,7 +4,7 @@
 # update; tests/test_sidecar_locks.py checks the lock matches this block and the engine's pin).
 # /// script
 # requires-python = "==3.12.*"
-# dependencies = ["parakeet-mlx==0.5.2", "onnx==1.23.2"]
+# dependencies = ["mlx-audio==0.6.10", "sherpa-onnx==2.0.4", "parakeet-mlx==0.5.2", "onnx==1.23.2"]
 # ///
 """JSONL ASR sidecar: load Parakeet MLX, transcribe wav paths.
 
@@ -39,6 +39,32 @@ def stream_refine_enabled() -> bool:
     settings.json `stream_refine` or its own environment."""
     value = os.environ.get("PHONON_STREAM_REFINE", "")
     return value.strip().lower() in ("1", "true", "on")
+
+
+COHERE_MODEL_ID = "CohereLabs/cohere-transcribe-2.0-nano"
+
+
+def memory_pressure_level() -> int:
+    """The kernel's memory pressure: 1 normal, 2 warning, 4 critical (0 if unreadable)."""
+    try:
+        import ctypes
+
+        value = ctypes.c_int(0)
+        size = ctypes.c_size_t(ctypes.sizeof(value))
+        libc = ctypes.CDLL("libc.dylib")
+        name = b"kern.memorystatus_vm_pressure_level"
+        if libc.sysctlbyname(name, ctypes.byref(value), ctypes.byref(size), None, 0) == 0:
+            return int(value.value)
+    except Exception:  # noqa: BLE001
+        return 0
+    return 0
+
+
+def asr_engine() -> str:
+    """"cohere" (Cohere Transcribe 2 Nano, with IndicConformer for Indic languages) or
+    "parakeet" (PHONON_ASR=parakeet: the previous recognizer, kept for one release)."""
+    value = os.environ.get("PHONON_ASR", "cohere").strip().lower()
+    return "parakeet" if value == "parakeet" else "cohere"
 
 
 def emit(obj: dict) -> None:
@@ -326,12 +352,17 @@ def transcribe_file(model, path: str):
 def stream_transcriber(model, req: dict):
     """StreamTranscriber over this model with stream_asr.SCHEME; stream_start may override its
     settings."""
-    from stream_asr import SCHEME, StreamTranscriber, words_of
+    from stream_asr import SCHEME, SCHEME_COHERE, StreamTranscriber, words_of
 
-    def transcribe_words(samples, offset_s):
-        return words_of(transcribe_samples(model, samples), offset_s)
+    session = model.new_session(req) if hasattr(model, "new_session") else None
+    if session is not None:
+        transcribe_words = session.words
+    else:
 
-    settings = dict(SCHEME)
+        def transcribe_words(samples, offset_s):
+            return words_of(transcribe_samples(model, samples), offset_s)
+
+    settings = dict(SCHEME_COHERE if session is not None else SCHEME)
     for key in (
         "pause_s",
         "before_s",
@@ -345,7 +376,9 @@ def stream_transcriber(model, req: dict):
             settings[key] = float(req[key])
     if req.get("round_every") is not None:
         settings["round_every"] = int(req["round_every"])
-    return StreamTranscriber(transcribe_words, **settings)
+    stream = StreamTranscriber(transcribe_words, **settings)
+    stream.session = session  # the language gate's state (None for Parakeet)
+    return stream
 
 
 def _takes_entries(fn) -> bool:
@@ -424,7 +457,127 @@ def model_source(model_id: str, revision: str | None) -> str:
     return converted_model(model_id, revision, onnx_dir, layout_dir, entry)
 
 
+class CohereBackend:
+    """The sidecar's `model` when the recognizer is Cohere: asr_router.Router over Cohere
+    Transcribe 2 Nano, with IndicConformer models loaded by language on a dictation's first word."""
+
+    def __init__(self, cohere, store):
+        try:
+            from asr_router import Router
+        except ImportError:
+            from sidecar.asr_router import Router
+        self.cohere = cohere
+        self.store = store
+        self.preprocessor_config = cohere.preprocessor_config
+        self.router = Router(cohere, store.load, notify=emit)
+
+    def transcribe_samples(self, samples):
+        return self.cohere.transcribe_samples(samples, self.router.default_language)
+
+    def new_session(self, req: dict):
+        # a warm IndicConformer model is the one thing this process can give back when the Mac
+        # is critically short of memory (level 4; level 2 "warning" is normal on a busy 16 GB Mac and would
+        # defeat keeping it warm); checked as a dictation starts, so a warm one is never dropped
+        # while it is being used
+        if memory_pressure_level() >= 4 and self.router.release_indic():
+            print("asr_server: memory pressure, IndicConformer released", file=sys.stderr)
+        language = req.get("language")
+        return self.router.session(language if isinstance(language, str) and language else None)
+
+    def status(self) -> dict:
+        return {
+            "type": "asr_status",
+            "engine": "cohere",
+            "default_language": self.router.default_language,
+            "indic_loaded": sorted(self.router.indic),
+            "indic_installed": [
+                code for code in self.store.available_languages() if self._installed(code)
+            ],
+        }
+
+    def _installed(self, code: str) -> bool:
+        try:
+            self.store.locate(code, log=lambda _m: None)
+            return True
+        except Exception:  # noqa: BLE001  (ModelMissing, or a pin problem: not usable)
+            return False
+
+
+def cohere_source() -> str:
+    """The pinned Cohere snapshot, downloaded and sha256-checked; a folder named by
+    PHONON_ASR_MODEL_DIR is used as it is."""
+    local = os.environ.get("PHONON_ASR_MODEL_DIR", "").strip()
+    if local and os.path.isdir(local):
+        return local
+    from huggingface_hub import snapshot_download
+
+    try:
+        import model_pins
+    except ImportError:
+        from sidecar import model_pins
+    revision = model_pins.pinned_revision(COHERE_MODEL_ID)
+    files = sorted(model_pins.expected_files(COHERE_MODEL_ID, revision))
+    return model_pins.verified_snapshot(
+        COHERE_MODEL_ID,
+        revision,
+        lambda: snapshot_download(COHERE_MODEL_ID, revision=revision, allow_patterns=files),
+        label="speech model",
+        only=files,
+    )
+
+
+def main_cohere() -> None:
+    emit({"type": "status", "phase": "loading", "pct": 0.05, "msg": f"importing ({COHERE_MODEL_ID})"})
+    try:
+        import mlx.core as mx
+        from asr_cohere import CohereModel
+        from asr_indic import IndicStore
+    except Exception as e:  # noqa: BLE001
+        emit({"type": "error", "msg": f"speech runtime import failed: {e}"})
+        return
+    emit({"type": "status", "phase": "loading", "pct": 0.15, "msg": "loading weights (MLX)"})
+    t0 = time.perf_counter()
+    try:
+        source = cohere_source()
+        try:
+            from cache_gc import prune_in_background
+        except ImportError:
+            from sidecar.cache_gc import prune_in_background
+        prune_in_background(COHERE_MODEL_ID, model_pins_revision(), "speech model")
+        model = CohereBackend(CohereModel(source), IndicStore())
+    except Exception as e:  # noqa: BLE001
+        emit({"type": "error", "msg": f"load failed: {e}"})
+        traceback.print_exc(file=sys.stderr)
+        return
+    try:
+        mx.set_cache_limit(1 << 30)  # see main(): the buffer cache would otherwise grow without bound
+        pin_weights(mx)
+    except Exception as e:  # noqa: BLE001
+        print(f"asr_server: could not size the MLX cache: {e}", file=sys.stderr)
+    emit(
+        {
+            "type": "status",
+            "phase": "loading",
+            "pct": 0.9,
+            "msg": f"weights resident in {time.perf_counter() - t0:.1f}s",
+        }
+    )
+    emit({"type": "ready", "model": COHERE_MODEL_ID})
+    serve(model, COHERE_MODEL_ID)
+
+
+def model_pins_revision() -> str | None:
+    try:
+        import model_pins
+    except ImportError:
+        from sidecar import model_pins
+    return model_pins.pinned_revision(COHERE_MODEL_ID)
+
+
 def main() -> None:
+    if asr_engine() == "cohere":
+        main_cohere()
+        return
     model_id = "Infatoshi/phonon-asr-parakeet-tdt-0.6b-v2-onnx"
     revision = None
     args = sys.argv[1:]
@@ -527,7 +680,11 @@ def main() -> None:
         }
     )
     emit({"type": "ready", "model": model_id})
+    serve(model, model_id)
 
+
+def serve(model, model_id: str) -> None:
+    """The command loop: one JSON line in, events out, until `shutdown` or end of input."""
     streamer = None
     stream_id = None
     segments = None  # StreamTranscriber while a segment stream is open
@@ -580,7 +737,7 @@ def main() -> None:
             close_stream()
             emit({"type": "status", "phase": "shutdown", "pct": 1.0, "msg": "bye"})
             break
-        if cmd == "stream_start" and req.get("segments"):
+        if cmd == "stream_start" and (req.get("segments") or not hasattr(model, "transcribe_stream")):
             close_stream()
             stream_id = req.get("id")
             segment_seq = 0
@@ -674,6 +831,9 @@ def main() -> None:
                     full = read_wav(path, model.preprocessor_config.sample_rate)
                     if full is not None and len(full) > segments.n:
                         tail = full[segments.n :]
+                session = getattr(segments, "session", None)
+                if session is not None:
+                    session.mark_final()
                 text = segments.finish(tail)
                 emit(
                     {
@@ -765,12 +925,15 @@ def main() -> None:
                     audio = decode_pcm16(
                         base64.b64encode(wav.readframes(wav.getnframes())).decode()
                     )
-                with model.transcribe_stream(context_size=(128, 64)) as demo_stream:
-                    for offset in range(0, len(audio), 6_400):
-                        demo_stream.add_audio(
-                            mx.array(audio[offset : offset + 6_400], dtype=mx.bfloat16)
-                        )
-                    text = (getattr(demo_stream.result, "text", "") or "").strip()
+                if not hasattr(model, "transcribe_stream"):
+                    text = (getattr(model.transcribe_samples(audio), "text", "") or "").strip()
+                else:
+                    with model.transcribe_stream(context_size=(128, 64)) as demo_stream:
+                        for offset in range(0, len(audio), 6_400):
+                            demo_stream.add_audio(
+                                mx.array(audio[offset : offset + 6_400], dtype=mx.bfloat16)
+                            )
+                        text = (getattr(demo_stream.result, "text", "") or "").strip()
                 emit(
                     {
                         "type": "result",
@@ -851,6 +1014,29 @@ def main() -> None:
                 emit(
                     {"type": "error", "id": rid, "msg": f"transcribe span failed: {e}"}
                 )
+            continue
+        if cmd == "asr_status":
+            emit(model.status() if hasattr(model, "status") else {"type": "asr_status", "engine": "parakeet"})
+            continue
+        if cmd == "asr_release":
+            # memory pressure or quit: the IndicConformer models go, Cohere stays
+            gone = model.router.release_indic() if hasattr(model, "router") else []
+            emit({"type": "asr_released", "languages": list(gone or [])})
+            continue
+        if cmd == "fetch_asr_language":
+            # an explicit request from the app: one IndicConformer language, with progress
+            code = str(req.get("language") or "")
+            try:
+                if not hasattr(model, "store"):
+                    raise ValueError("this speech engine has no downloadable languages")
+
+                def report(pct: float, code: str = code) -> None:
+                    emit({"type": "asr_language_progress", "language": code, "pct": pct})
+
+                model.store.fetch(code, report)
+                emit({"type": "asr_language_ready", "language": code})
+            except Exception as e:  # noqa: BLE001
+                emit({"type": "error", "msg": f"could not fetch {code}: {e}"})
             continue
         if cmd == "ping":
             emit({"type": "pong"})

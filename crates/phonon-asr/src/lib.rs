@@ -40,7 +40,16 @@ pub const ASR_MODEL_ID: &str = "Infatoshi/phonon-asr-parakeet-tdt-0.6b-v2-onnx";
 pub const ASR_MODEL_REVISION: &str = "76fbda42bfcf7be26cca2488f8fe38ea4328f755";
 /// The runtime is the inline dependency of sidecar/asr_server.py, installed from its hashed
 /// lock (`sidecar_run_args`); this copy is for display, and a test keeps the three in step.
-pub const ASR_RUNTIME_REQUIREMENT: &str = "parakeet-mlx==0.5.2";
+pub const ASR_RUNTIME_REQUIREMENT: &str = "mlx-audio==0.6.10";
+
+/// The macOS speech model: Cohere Transcribe 2 Nano on MLX (mlx-audio), with IndicConformer
+/// files for the Indic languages (`INDIC_MODEL_ID`, fetched per language on request). The sidecar
+/// downloads the pinned files itself and checks each against sidecar/model_pins.json; Parakeet
+/// (`ASR_MODEL_ID`, the model Windows and Linux run) stays selectable with PHONON_ASR=parakeet.
+pub const COHERE_MODEL_ID: &str = "CohereLabs/cohere-transcribe-2.0-nano";
+pub const COHERE_MODEL_REVISION: &str = "5c711e69110b7a9759876fe2e1ad4d831ab7bdc8";
+pub const INDIC_MODEL_ID: &str = "Docglasses-AI/indic-conformer-600m-sherpa-onnx-int8";
+pub const INDIC_MODEL_REVISION: &str = "9fa6d9a76a863c4449935086f56155d3bc3994c1";
 
 /// A local Parakeet folder used instead of the pinned download: the pinned MLX snapshot's layout (config.json,
 /// model.safetensors, tokenizer files), e.g. a fine-tuned model with its weights merged in. The sidecar loads it as
@@ -175,6 +184,7 @@ struct SidecarMsg {
     #[serde(default)]
     partial: bool,
     index: Option<usize>,
+    language: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -192,6 +202,11 @@ pub enum AsrEvent {
         text: String,
         seconds: f64,
         partial: bool,
+    },
+    /// A dictation began with the name of an IndicConformer language whose files are not on
+    /// this Mac: it was transcribed as the default language.
+    LanguageMissing {
+        language: String,
     },
     /// A speech segment closed by a pause during a segment stream, transcribed on its own.
     Segment {
@@ -286,6 +301,9 @@ impl AsrSidecar {
                         id: msg.id,
                         index: msg.index.unwrap_or(0),
                         text: msg.text.unwrap_or_default(),
+                    },
+                    "asr_language_missing" => AsrEvent::LanguageMissing {
+                        language: msg.language.unwrap_or_default(),
                     },
                     "error" => AsrEvent::Error {
                         id: msg.id,
@@ -492,7 +510,8 @@ impl Drop for AsrSidecar {
 mod tests {
     use super::{
         asr_model_args, screen_terms_command, sidecar_lock, sidecar_run_args, term_entries_command,
-        Waker, ASR_MODEL_ID, ASR_MODEL_REVISION,
+        Waker, ASR_MODEL_ID, ASR_MODEL_REVISION, COHERE_MODEL_ID, COHERE_MODEL_REVISION,
+        INDIC_MODEL_ID, INDIC_MODEL_REVISION,
     };
     use std::sync::mpsc;
 
@@ -542,6 +561,21 @@ mod tests {
         let pins: serde_json::Value =
             serde_json::from_str(include_str!("../../../sidecar/model_pins.json")).unwrap();
         assert_eq!(pins["models"][ASR_MODEL_ID]["revision"], ASR_MODEL_REVISION);
+        assert_eq!(
+            pins["models"][COHERE_MODEL_ID]["revision"],
+            COHERE_MODEL_REVISION
+        );
+        assert!(
+            pins["models"][COHERE_MODEL_ID]["files"]["model.safetensors"]["sha256"].is_string()
+        );
+        assert_eq!(
+            pins["models"][INDIC_MODEL_ID]["revision"],
+            INDIC_MODEL_REVISION
+        );
+        assert!(
+            pins["models"][INDIC_MODEL_ID]["files"]["indicconformer-bn.int8.onnx"]["sha256"]
+                .is_string()
+        );
         assert!(
             pins["models"][ASR_MODEL_ID]["files"]["encoder.int8.onnx.data"]["sha256"].is_string()
         );

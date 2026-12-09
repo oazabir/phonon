@@ -55,6 +55,17 @@ SCHEME = {
     "quiet_skip": True,  # and no rounds over that silence
 }
 
+# Cohere Transcribe 2 Nano decodes token by token, so a round costs about 17 ms per second of
+# audio (93 ms for 2 s, 369 ms for 20 s, 515 ms for 30 s; M-series, MLX, with word times).
+# Rounds stay under about 400 ms when no window passes about 22 s: commit past 15 s of
+# pending audio and keep 6 s of left context.
+SCHEME_COHERE = {
+    **SCHEME,
+    "before_s": 6.0,
+    "soft_max_s": 15.0,
+    "release_before_s": 6.0,
+}
+
 
 def words_of(result, offset_s: float) -> list[tuple[str, float]]:
     """Words with absolute start times from a parakeet-mlx AlignedResult."""

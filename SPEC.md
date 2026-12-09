@@ -937,6 +937,44 @@ guard (fall back to the transcript when the output is over twice or, past 8 word
 dictations is that user's alone and is never downloaded from or published to a hub.
 `phonon doctor` names the model in use.
 
+## Speech recognition on macOS: Cohere Transcribe 2 Nano and IndicConformer
+
+Design: `docs/superpowers/specs/2026-12-09-cohere-indic-live-asr-design.md`.
+
+The sidecar (`sidecar/asr_server.py`) runs **Cohere Transcribe 2 Nano** (450M, MLX through
+`mlx-audio`) for live text, dictation and meetings; `PHONON_ASR=parakeet` brings back the
+previous Parakeet path for one release (Windows and Linux still run Parakeet). Cohere hears 14
+languages (en fr de it es pt el nl pl zh ja ko vi ar), always with an explicit language code, and
+returns word times; `sidecar/asr_cohere.py` shapes its result like parakeet-mlx's so every reader
+(`sentences_of`, `words_of`, meeting spans) is unchanged.
+
+**Indic languages** (as bn brx doi gu hi kn kok ks mai ml mni mr ne or pa sa sat sd ta te ur) are
+heard by **IndicConformer 600M** (sherpa-onnx, int8, one ~660 MB file per language, CPU,
+`sidecar/asr_indic.py`). The files are not shipped or downloaded during a dictation:
+`python3 sidecar/asr_indic.py fetch bn` (or the sidecar's `fetch_asr_language` command) puts a
+pinned, sha256-checked file under `<data dir>/models/indic-conformer/<revision>/`.
+
+**Language by first word** (`sidecar/asr_router.py`, names in `sidecar/asr_languages.json`):
+a dictation always starts as English (setting `language` on `stream_start` overrides). If the
+first word Cohere hears is a language name and at least 0.25 s of quiet follows it (measured on
+the audio, not on a second word), the name is consumed and the rest is transcribed in that
+language: a Cohere language switches Cohere's language code and releases any warm Indic model;
+an Indic language loads its model (kept warm after the dictation) and the audio after the name
+goes to it. Otherwise nothing changes: "Spanish is a beautiful language" is dictation; a lone
+name at release is text; a name in neither list is text. Cohere wins a name in both lists. An
+Indic language whose file is missing is dictated as the default language and the sidecar emits
+`asr_language_missing` (the engine passes it on as `{"type":"asr_language_missing"}`).
+A warm Indic model is also dropped under critical kernel memory pressure (checked as a dictation starts)
+and on the `asr_release` command.
+
+Windows per engine (`stream_asr.SCHEME_COHERE`): a round costs about 17 ms per second of audio
+on Cohere, so commits come after 15 s of pending audio with 6 s of left context.
+
+Not carried over from Parakeet: dictionary boosting and screen-term biasing in the decoder
+(Cohere has no custom vocabulary; the correction model is the only place the dictionary acts).
+Pins: `sidecar/model_pins.json` (`CohereLabs/cohere-transcribe-2.0-nano`,
+`Docglasses-AI/indic-conformer-600m-sherpa-onnx-int8`), constants in `crates/phonon-asr`.
+
 ## Dictionary boosting in speech recognition (macOS, Metal Parakeet)
 
 The engine sends the ASR sidecar `{"cmd":"terms"}` at startup and on every `reload_dictionary`:
