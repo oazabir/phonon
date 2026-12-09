@@ -173,6 +173,9 @@ struct MeetingTranscriptProgress: Codable, Equatable {
     var model: String?
     var mic = TrackProgress()
     var system = TrackProgress()
+    /// The call was heard on the mic (CallEcho.swift): the finished transcript then drops
+    /// "You" sentences that repeat the call (CallRepeatFilter).
+    var echoHeard: Bool?
     /// The last failure, shown on Notes with the Transcribe button; cleared on a retry.
     var error: String?
 
@@ -186,6 +189,7 @@ struct MeetingTranscriptProgress: Codable, Equatable {
     enum CodingKeys: String, CodingKey {
         case schemaVersion = "schema_version"
         case model, mic, system, error
+        case echoHeard = "echo_heard"
     }
 
     subscript(track: MeetingTrack) -> TrackProgress {
@@ -318,15 +322,26 @@ enum TurnMerger {
         return turns
     }
 
+    /// Both tracks' sentences on the shared timeline; in a meeting with echo the mic's without
+    /// what repeats the call (`repeatedWords` of them left out).
+    static func tracks(
+        _ progress: MeetingTranscriptProgress, metadata: MeetingMetadata
+    ) -> (mic: [TimedSentence], call: [TimedSentence], repeatedWords: Int) {
+        let offsets = MeetingNote.timelineOffsets(metadata)
+        let rate = Double(max(1, metadata.sampleRate))
+        let mic = progress.mic.sentences.map { $0.shifted(by: Double(offsets.mic) / rate) }
+        let call = progress.system.sentences.map { $0.shifted(by: Double(offsets.system) / rate) }
+        guard progress.echoHeard == true else { return (mic, call, 0) }
+        let filtered = CallRepeatFilter.remove(mic, call: call)
+        return (filtered.kept, call, filtered.removedWords)
+    }
+
     /// The transcript of a finished progress file: each track's sentences moved onto the shared
     /// timeline by its start offset (the timeline the Notes player uses).
     static func transcript(
         _ progress: MeetingTranscriptProgress, metadata: MeetingMetadata, createdAt: Date = Date()
     ) -> MeetingTranscript {
-        let offsets = MeetingNote.timelineOffsets(metadata)
-        let rate = Double(max(1, metadata.sampleRate))
-        let mic = progress.mic.sentences.map { $0.shifted(by: Double(offsets.mic) / rate) }
-        let call = progress.system.sentences.map { $0.shifted(by: Double(offsets.system) / rate) }
+        let (mic, call, _) = tracks(progress, metadata: metadata)
         return MeetingTranscript(
             model: progress.model ?? "unknown",
             createdAt: ISO8601DateFormatter().string(from: createdAt),

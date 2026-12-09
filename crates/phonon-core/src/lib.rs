@@ -58,6 +58,7 @@ pub mod app_context;
 pub mod data;
 pub mod edits;
 pub mod gemma;
+pub mod keepwarm;
 pub mod meeting;
 pub mod pairs;
 mod paths;
@@ -77,6 +78,8 @@ use std::time::{Duration, Instant};
 
 const STARTUP_ASR_BATCH_ID: &str = "__phonon_startup_asr_batch__";
 const STARTUP_ASR_STREAM_ID: &str = "__phonon_startup_asr_stream__";
+/// The speech model's keep-warm request (keepwarm.rs): its transcript is dropped.
+const KEEP_WARM_ASR_ID: &str = "__phonon_keep_warm_asr__";
 const STARTUP_LLM_PRIME_ID: &str = "__phonon_startup_llm_prime__";
 const STARTUP_LLM_AUDIO_ID: &str = "__phonon_startup_llm_audio__";
 const STARTUP_LLM_ID: &str = "__phonon_startup_llm__";
@@ -173,6 +176,8 @@ pub struct Engine {
     startup_audio_demo_sent: bool,
     startup_audio_demo_passed: bool,
     startup_dictionary_demo_sent: bool,
+    /// When to run a short request through each model so an idle machine does not page them out.
+    keep_warm: keepwarm::KeepWarm,
     /// Refine while the speaker talks: segment streams in the ASR sidecar, each closed
     /// segment's transcript so far committed to the correction sidecar. settings.json
     /// `stream_refine` (default on), overridden by PHONON_STREAM_REFINE=0/1.
@@ -389,6 +394,7 @@ impl Engine {
             startup_audio_demo_sent: false,
             startup_audio_demo_passed: false,
             startup_dictionary_demo_sent: false,
+            keep_warm: keepwarm::KeepWarm::default(),
             stream_refine,
             segment_streams: HashMap::new(),
             stream_screen_text: None,
@@ -506,6 +512,8 @@ impl Engine {
                                 load_ms: None,
                             });
                         }
+                    } else if id.as_deref() == Some(KEEP_WARM_ASR_ID) {
+                        // the pass was the point; the text is the startup clip's again
                     } else if id.as_deref() == Some(STARTUP_ASR_STREAM_ID) {
                         if asr_smoke_passed(&text) {
                             self.asr_ready = true;
@@ -561,6 +569,11 @@ impl Engine {
                     }
                 }
                 AsrEvent::Error { id, msg } => {
+                    if id.as_deref() == Some(KEEP_WARM_ASR_ID) {
+                        // nobody is waiting on it: the next one tries again
+                        eprintln!("phonon engine: keep-warm speech pass failed: {msg}");
+                        continue;
+                    }
                     if self.meeting_spans.finish(id.as_deref()) {
                         // the id only: the message goes to the bar, which shows it on Notes
                         eprintln!(
@@ -1405,6 +1418,26 @@ impl Engine {
         }
     }
 
+    /// Called every poll. While no dictation or meeting span is using the models, runs the startup
+    /// clip through the speech model every `keepwarm::KEEP_WARM_EVERY`, so its weights stay in use
+    /// across a long idle (the first dictation after 10+ minutes took 8-10 s to show live text);
+    /// the sidecar also pins them (asr_server.py `pin_weights`). The correction model is left to
+    /// be paged out. The sidecar answers in order, so a dictation that starts meanwhile waits for
+    /// this pass alone, no longer than it would cold.
+    pub fn keep_warm_tick(&mut self) {
+        let now = Instant::now();
+        let free = self.stacks_ready()
+            && self.dictation.quiet(now)
+            && self.meeting_spans.in_flight().is_none();
+        if !self.keep_warm.due(now, free) {
+            return;
+        }
+        let fixture = self.root.join("assets/startup.wav");
+        if let Err(error) = self.asr.warmup_stream(&fixture, Some(KEEP_WARM_ASR_ID)) {
+            eprintln!("phonon engine: keep-warm speech pass not sent: {error:#}");
+        }
+    }
+
     fn recording_metadata_path(&self, id: Option<&str>) -> Option<std::path::PathBuf> {
         let recording_id = id.and_then(|id| self.recording_ids.get(id))?;
         data::corpus_dir()
@@ -1745,6 +1778,7 @@ pub fn run_engine_serve() -> Result<()> {
         for ev in eng.poll() {
             emit_engine_event(&ev);
         }
+        eng.keep_warm_tick();
         match cmd_rx.recv_timeout(Duration::from_millis(250)) {
             Ok(cmd_line) if cmd_line == STDIN_CLOSED => {
                 eprintln!("phonon engine: stdin closed, shutting down");

@@ -184,6 +184,13 @@ enum MeetingWaveform {
 }
 
 /// Plays a meeting: both tracks mixed on the shared timeline.
+///
+/// `playing` is what the button shows: true from the click that asks for
+/// sound (the composition takes a moment to build) until the player really
+/// stops, whether the user paused, the meeting ended, the output device went
+/// away or the window closed. At most one AVPlayer exists, and `generation`
+/// retires a start that was overtaken by a pause or a note change, so a second
+/// click while the first is still loading cannot leave a player nobody holds.
 @MainActor
 final class MeetingPlayer: ObservableObject {
     @Published private(set) var playing = false
@@ -191,73 +198,140 @@ final class MeetingPlayer: ObservableObject {
     @Published private(set) var failed = false
     private(set) var noteID: String?
     private var player: AVPlayer?
-    private var observer: Any?
+    private var timeObserver: Any?
+    private var rateObserver: NSObjectProtocol?
+    private nonisolated(unsafe) var windowObserver: NSObjectProtocol?
+    private var startTask: Task<Void, Never>?
+    private var generation = 0
+    /// Seeks issued and not yet finished; the play head is not read back from
+    /// the player meanwhile, or it would drag the scrubber back to where the
+    /// audio still was.
+    private var seeksInFlight = 0
     private var duration: Double = 0
+
+    init() {
+        // Closing the window only hides the Notes view, so `onDisappear` never
+        // fires for it and the audio would play on unseen.
+        windowObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.willCloseNotification, object: nil, queue: .main
+        ) { [weak self] notification in
+            guard !(notification.object is NSPanel) else { return }
+            MainActor.assumeIsolated { self?.pause() }
+        }
+    }
+
+    deinit {
+        if let windowObserver { NotificationCenter.default.removeObserver(windowObserver) }
+    }
+
+    /// True while the audio really is running (not just asked for).
+    var isAudible: Bool { (player?.rate ?? 0) != 0 }
 
     func load(_ note: MeetingNote) {
         guard note.id != noteID else { return }
-        stop()
+        pause()
+        discardPlayer()
         noteID = note.id
         duration = note.durationSeconds
         position = 0
         failed = false
-        player = nil
     }
 
     func toggle(_ note: MeetingNote) {
         load(note)
         if playing {
-            player?.pause()
-            playing = false
+            pause()
             return
         }
+        playing = true
         if let player {
+            if position >= duration - 0.05 {
+                position = 0
+                player.seek(to: .zero)
+            }
             player.play()
-            playing = true
-            return
+        } else {
+            begin(note)
         }
-        Task { await start(note) }
     }
 
     func seek(_ note: MeetingNote, to fraction: Double) {
         load(note)
         position = max(0, min(1, fraction)) * duration
-        player?.seek(
+        guard let player else { return }
+        seeksInFlight += 1
+        player.seek(
             to: CMTime(seconds: position, preferredTimescale: 600), toleranceBefore: .zero,
-            toleranceAfter: .zero)
+            toleranceAfter: .zero
+        ) { [weak self] _ in
+            Task { @MainActor in self?.seeksInFlight -= 1 }
+        }
     }
 
-    func stop() {
+    /// Stops the sound now and retires any start still loading.
+    func pause() {
+        generation += 1
+        startTask?.cancel()
+        startTask = nil
         player?.pause()
-        if let observer { player?.removeTimeObserver(observer) }
-        observer = nil
         playing = false
     }
 
-    private func start(_ note: MeetingNote) async {
-        guard let item = await Self.composition(note) else {
-            failed = true
-            return
+    func stop() { pause() }
+
+    private func discardPlayer() {
+        if let timeObserver { player?.removeTimeObserver(timeObserver) }
+        if let rateObserver { NotificationCenter.default.removeObserver(rateObserver) }
+        timeObserver = nil
+        rateObserver = nil
+        player = nil
+        seeksInFlight = 0
+    }
+
+    private func begin(_ note: MeetingNote) {
+        generation += 1
+        let mine = generation
+        startTask = Task { [weak self] in
+            let item = await Self.composition(note)
+            guard let self, mine == self.generation else { return }
+            guard let item else {
+                self.failed = true
+                self.playing = false
+                return
+            }
+            let player = AVPlayer(playerItem: AVPlayerItem(asset: item))
+            self.install(player)
+            if self.position > 0 && self.position < self.duration - 0.05 {
+                await player.seek(to: CMTime(seconds: self.position, preferredTimescale: 600))
+                guard mine == self.generation else { return }
+            } else {
+                self.position = 0
+            }
+            player.play()
         }
-        guard noteID == note.id else { return }
-        let player = AVPlayer(playerItem: AVPlayerItem(asset: item))
+    }
+
+    private func install(_ player: AVPlayer) {
+        discardPlayer()
         self.player = player
-        observer = player.addPeriodicTimeObserver(
+        timeObserver = player.addPeriodicTimeObserver(
             forInterval: CMTime(value: 1, timescale: 20), queue: .main
         ) { [weak self] time in
             MainActor.assumeIsolated {
-                guard let self else { return }
-                self.position = time.seconds
-                if self.position >= self.duration - 0.05 {
-                    self.playing = false
-                }
+                guard let self, self.seeksInFlight == 0 else { return }
+                self.position = min(time.seconds, self.duration)
             }
         }
-        if position > 0 {
-            await player.seek(to: CMTime(seconds: position, preferredTimescale: 600))
+        // The button follows the player: the end of the meeting, a device
+        // change or anything else that stops it flips the button back.
+        rateObserver = NotificationCenter.default.addObserver(
+            forName: AVPlayer.rateDidChangeNotification, object: player, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.player?.rate == 0 else { return }
+                self.playing = false
+            }
         }
-        player.play()
-        playing = true
     }
 
     /// The meeting's chunks laid on two composition tracks (mic, call); the
@@ -447,6 +521,8 @@ struct NoteDetail: View {
     @State private var peaks: [Float] = []
     /// Show the speech model's raw turns instead of the cleaned ones.
     @State private var showRaw = false
+    /// The transcript line an action item's link just jumped to; lit for a moment.
+    @State private var highlightedTurn: String?
 
     /// The lines listed (and copied) now.
     private func rows(_ ready: MeetingTranscript) -> [NoteTranscriptRows.Row] {
@@ -566,9 +642,15 @@ struct NoteDetail: View {
             VStack(alignment: .leading, spacing: 12) {
                 retranscribeBar
                 cleanupBar
-                LazyVStack(alignment: .leading, spacing: 12) {
+                LazyVStack(alignment: .leading, spacing: 4) {
                     ForEach(NoteScrollID.turns(rows(ready))) { turn in
                         turnRow(turn.row)
+                            .padding(.vertical, 4)
+                            .padding(.horizontal, 6)
+                            .background(
+                                RoundedRectangle(cornerRadius: 6)
+                                    .fill(EmberTheme.ember.opacity(highlightedTurn == turn.id ? 0.16 : 0)))
+                            .padding(.horizontal, -6)
                     }
                 }
             }
@@ -726,7 +808,15 @@ struct NoteDetail: View {
         guard case .ready(let ready) = transcript,
             let index = NoteActionRows.rowIndex(for: seconds, in: rows(ready))
         else { return }
-        withAnimation(Motion.quick) { proxy.scrollTo(NoteScrollID.turn(index), anchor: .top) }
+        let id = NoteScrollID.turn(index)
+        withAnimation(Motion.quick) {
+            proxy.scrollTo(id, anchor: .top)
+            highlightedTurn = id
+        }
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 1_800_000_000)
+            if highlightedTurn == id { withAnimation(Motion.quick) { highlightedTurn = nil } }
+        }
     }
 
     private func turnRow(_ turn: NoteTranscriptRows.Row) -> some View {

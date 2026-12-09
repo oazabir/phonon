@@ -233,6 +233,31 @@ def metal_asr_config() -> dict | None:
     return None
 
 
+PINNED_BYTES = 2 << 30  # the speech weights (~1.2 GB in bf16) plus the buffer cache's first part
+
+
+def pin_weights(mx) -> None:
+    """Keep the speech model's GPU memory resident (MLX's residency set, macOS 15+).
+
+    On a 16 GB Mac under memory pressure the OS paged this model out while it sat idle, and the
+    first dictation after 10+ minutes took 8-10 s to show live text while the weights came back
+    from swap. The correction model is left pageable on purpose: it is the larger one and a slow
+    first correction is the cheaper wait. PHONON_ASR_PIN_MB=0 turns this off; any other number
+    sets the size. Best effort: an older macOS or MLX just does not pin.
+    """
+    try:
+        megabytes = int(os.environ.get("PHONON_ASR_PIN_MB", PINNED_BYTES >> 20))
+        if megabytes <= 0 or not hasattr(mx, "set_wired_limit"):
+            return
+        info = mx.device_info() if hasattr(mx, "device_info") else mx.metal.device_info()
+        # never more than what the GPU may keep resident anyway
+        limit = min(megabytes << 20, int(info.get("max_recommended_working_set_size", 0)))
+        if limit > 0:
+            mx.set_wired_limit(limit)
+    except Exception as e:  # noqa: BLE001
+        print(f"asr_server: could not pin the speech weights: {e}", file=sys.stderr)
+
+
 def load_metal_asr(cfg: dict, source: str):
     """MetalParakeet over the bundled (or development) helper, or None when it does not pass its startup self-test
     on this Mac (the caller then loads the MLX model, as before)."""
@@ -453,6 +478,7 @@ def main() -> None:
         # 1 GB keeps short clips at 39.7 ms median (256 MB: 43.0 ms; clearing every call:
         # 51.6 ms; M4 Max, 52 clips under 4 s).
         mx.set_cache_limit(1 << 30)
+        pin_weights(mx)  # before the weights are materialized below, so they are what gets pinned
         if not metal:  # Metal: the self-test already ran windows through pa serve
             mx.eval(model.parameters())
         if stream_refine_enabled():  # MLX path (or Metal's fallback model)

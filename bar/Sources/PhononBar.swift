@@ -2402,6 +2402,10 @@ final class AppController: NSObject, NSApplicationDelegate {
     private var latestAcousticPreview = ""
     /// Live text is on for the open dictation, so partials show as its uncorrected tail.
     private var liveTextPass = false
+    /// Enter during the final correction pastes what the live card shows.
+    private let skipCorrectionKey = SkipCorrectionKey()
+    /// The pass whose correction Enter cut short: its late engine results are dropped.
+    private var skippedPass: String?
     private var liveTrace = LiveTextTrace()
     private var e2eTrace: E2ETrace?
     private var screenContextReady = true
@@ -2704,6 +2708,12 @@ final class AppController: NSObject, NSApplicationDelegate {
         liveHost.view.frame = NSRect(origin: .zero, size: LiveTextPanel.size)
         livePanel.contentView = liveHost.view
         liveTextPanel = livePanel
+        // Ordered in once and left there, like the capsule: a panel ordered in again per
+        // dictation did not show over another app's full-screen Space. With no words the
+        // view draws nothing and the panel ignores the mouse.
+        livePanel.setFrame(
+            LiveTextPanel.frame(screen: PillPanel.screenFrame()), display: false)
+        livePanel.orderFrontRegardless()
     }
 
     /// A draft of the open dictation: shown through the same final check as the paste. It
@@ -2753,8 +2763,8 @@ final class AppController: NSObject, NSApplicationDelegate {
 
     private func hideLiveText() {
         liveTrace.finish()
-        liveText.reset()
-        liveTextPanel?.orderOut(nil)
+        skipCorrectionKey.disarm()
+        liveText.reset()  // empties the card; the panel stays ordered in
     }
 
     private func setupModelStartupWindow() {
@@ -3037,6 +3047,27 @@ final class AppController: NSObject, NSApplicationDelegate {
         }
     }
 
+    /// Enter while the card says the spelling and formatting pass is running: what the card
+    /// shows is pasted now, as if it were the corrected text, and the correction's answer,
+    /// when it comes, is dropped. False (the key goes on to the app) when nothing waits.
+    private func skipCorrection() -> Bool {
+        guard processing, !isRecording, liveTextPass, liveText.isCorrecting, let id = activeId
+        else { return false }
+        let shown = liveText.shownWords.joined(separator: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !shown.isEmpty else { return false }
+        NSLog("phonon: Enter skips the correction (\(id))")
+        screenWaitWork?.cancel()
+        screenWaitWork = nil
+        pendingFinalPolish = nil
+        pendingTranscribe = nil
+        submittedTranscribe = nil
+        rawText = shown
+        handleEngine(["type": "result", "kind": "polish", "id": id, "text": shown])
+        skippedPass = id
+        return true
+    }
+
     private func recoverFromEngineExit() {
         guard !terminating else { return }
         enginesReady = false
@@ -3156,7 +3187,7 @@ final class AppController: NSObject, NSApplicationDelegate {
                     run(steps)
                     return
                 }
-                guard id == activeId else { return }
+                guard id == activeId, id != skippedPass else { return }
                 if e2eTrace?.passId == id {
                     e2eTrace?.asrResultNs = DispatchTime.now().uptimeNanoseconds
                     e2eTrace?.asrReportedMs = (ev["seconds"] as? Double).map { $0 * 1_000 }
@@ -3184,7 +3215,7 @@ final class AppController: NSObject, NSApplicationDelegate {
                     run(steps)
                     return
                 }
-                guard id == activeId else { return }
+                guard id == activeId, id != skippedPass else { return }
                 if e2eTrace?.passId == id {
                     e2eTrace?.polishResultNs = DispatchTime.now().uptimeNanoseconds
                     e2eTrace?.llmReportedWallMs = ev["latency_ms"] as? Double
@@ -3528,6 +3559,7 @@ final class AppController: NSObject, NSApplicationDelegate {
         activeWavPath = nil
         pass += 1
         activeId = "p\(pass)"
+        skippedPass = nil
         rawText = ""
         e2eTrace = E2ETrace(
             passId: activeId ?? "p\(pass)",
@@ -3654,6 +3686,9 @@ final class AppController: NSObject, NSApplicationDelegate {
         heldSeconds = recordingStartedAt.map { Date().timeIntervalSince($0) } ?? 0
         liveText.listening = false  // the dot goes; a pending tail waits for the final text
         liveText.showEndMark()
+        if liveTextPass {
+            skipCorrectionKey.arm { [weak self] in self?.skipCorrection() ?? false }
+        }
         stopScreenSwitchWatch()
         if streamActive {
             let streamId = activeId ?? "p\(pass)"

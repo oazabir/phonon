@@ -113,6 +113,22 @@ final class MeetingCleanupTests: XCTestCase {
         }
     }
 
+    /// An answer cut where the server stops it is checked the same as the whole one.
+    func testStoppingAtTheSummaryLineChangesNoVerdictOrLine() throws {
+        struct Fixture: Decodable { var cases: [FixtureCase] }
+        let data = try Data(contentsOf: Self.repo.appendingPathComponent("fixtures/meeting_cleanup_cases.json"))
+        for item in try JSONDecoder().decode(Fixture.self, from: data).cases {
+            let cut = MeetingCleanupPrompt.stop.reduce(item.output) { text, stop in
+                text.range(of: stop).map { String(text[..<$0.lowerBound]) } ?? text
+            }
+            XCTAssertFalse(cut.contains("TL;DR"), item.id)
+            let input = chunk(item.input)
+            XCTAssertEqual(
+                MeetingCleanupValidator.check(input, output: cut),
+                MeetingCleanupValidator.check(input, output: item.output), item.id)
+        }
+    }
+
     /// N13: a kept line must not be glued onto an earlier filler line of the same speaker. The
     /// answer below dropped "Right." and kept every word; the greedy walk matched Speaker 2's
     /// line to "Right." and then called the real line lost.
@@ -784,6 +800,14 @@ private final class Flag: @unchecked Sendable {
     func call() { lock.withLock { count += 1 } }
 }
 
+/// The body of the request a `@Sendable` stand-in was given.
+private final class Sent: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: Data?
+    var body: Data? { lock.withLock { value } }
+    func keep(_ data: Data?) { lock.withLock { value = data } }
+}
+
 final class LlamaServerRuntimeTests: XCTestCase {
     private var root: URL!
 
@@ -909,6 +933,24 @@ final class LlamaServerRuntimeTests: XCTestCase {
         guard case .success(let text) = outcome else { return XCTFail("answered: \(String(describing: outcome))") }
         XCTAssertEqual(text, "Speaker 1: Hi.")
         XCTAssertEqual(answered.calls, 1, "one request, not re-sent")
+    }
+
+    /// The TL;DR line is always dropped, so the server is told to stop before writing it.
+    @MainActor
+    func testTheRequestStopsAtTheSummaryLine() async throws {
+        let ready = Flag()
+        ready.set()
+        let sent = Sent()
+        let runtime = try runtime(ready: ready) { request in
+            sent.keep(request.httpBody)
+            return Self.reply
+        }
+        defer { runtime.stop() }
+        try await runtime.start()
+        _ = try await runtime.complete(system: "s", user: "u", maxTokens: 8)
+        let body = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: try XCTUnwrap(sent.body)) as? [String: Any])
+        XCTAssertEqual(body["stop"] as? [String], ["\nTL;DR", "\n**TL;DR"])
     }
 
     @MainActor

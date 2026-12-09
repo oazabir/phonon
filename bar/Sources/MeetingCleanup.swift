@@ -7,8 +7,9 @@ import Foundation
 // model plus the meeting LoRA adapter on a CPU llama.cpp process (MeetingCleanupRuntime.swift),
 // and every answer is checked before it is used: the same speakers in the same order, no
 // speaker line lost, the raw chunk's content words kept. A chunk that fails keeps its raw turns.
-// The model's TL;DR line is always dropped (its attribution failed the bar). The result is
-// transcript.cleaned.json next to transcript.json, which is never rewritten.
+// The model's TL;DR line is not used (its attribution failed the bar): the request stops at
+// it, and the checks drop one that comes anyway. The result is transcript.cleaned.json next to
+// transcript.json, which is never rewritten.
 
 /// One speaker line of a chunk: a raw turn, or a part of a long one.
 struct CleanupLine: Codable, Equatable {
@@ -42,6 +43,10 @@ enum MeetingCleanupPrompt {
         + "wording; then write one TL;DR line.\n"
         + "Writing mode: meeting (a speaker-labelled meeting transcript: keep every speaker line, "
         + "then one TL;DR line)."
+
+    /// Where the server stops an answer: the TL;DR line comes last and is always dropped, so it
+    /// is not generated.
+    static let stop = ["\nTL;DR", "\n**TL;DR"]
 
     /// The Gemma cleanup prompt (spec section 8), `{Language}` filled by `gemmaSystem`. No
     /// TL;DR line: the adapter's always failed the attribution bar and was dropped.

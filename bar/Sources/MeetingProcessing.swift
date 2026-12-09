@@ -59,6 +59,10 @@ struct MemoryLine: Equatable {
     static let fineNotLoaded = "Memory is fine. No slowdown from this."
     static let tight = "Memory is getting tight. Other apps may feel slower. Pause to free memory."
     static let veryTight = "Memory is very tight. Expect slowdowns. Pause or stop to free memory."
+    /// Paused: the language model is already unloaded, so pausing again frees nothing; the
+    /// pressure comes from other apps and this job adds none.
+    static let tightPaused = "Memory is getting tight. This is paused and holds none."
+    static let veryTightPaused = "Memory is very tight. This is paused and holds none."
 
     /// `modelLoaded`: the job's model sits in memory now (a running Gemma job, or the English
     /// cleanup's adapter); false while paused or waiting and for the English transcript, which
@@ -68,18 +72,21 @@ struct MemoryLine: Equatable {
     /// only while waiting to load is it the load need (3.6 GB).
     static func make(
         level: MemoryPressureLevel, reclaimableBytes: UInt64?, modelLoaded: Bool,
-        waitingToLoad: Bool = false, needBytes: UInt64 = GemmaMemory.defaultNeedBytes,
+        waitingToLoad: Bool = false, paused: Bool = false,
+        needBytes: UInt64 = GemmaMemory.defaultNeedBytes,
         floorBytes: UInt64 = GemmaMemory.hardFloorBytes
     ) -> MemoryLine {
         let bar: UInt64? = modelLoaded ? floorBytes : (waitingToLoad ? needBytes : nil)
         let short = bar.map { bar in reclaimableBytes.map { $0 < bar } ?? false } ?? false
         switch level {
         case .critical:
-            return MemoryLine(level: .critical, text: veryTight, slowdown: true)
+            return MemoryLine(
+                level: .critical, text: paused ? veryTightPaused : veryTight, slowdown: !paused)
         case _ where short:
             return MemoryLine(level: .critical, text: veryTight, slowdown: true)
         case .warning:
-            return MemoryLine(level: .warning, text: tight, slowdown: true)
+            return MemoryLine(
+                level: .warning, text: paused ? tightPaused : tight, slowdown: !paused)
         case .normal:
             return MemoryLine(level: .normal, text: modelLoaded ? fine : fineNotLoaded, slowdown: false)
         }
@@ -494,7 +501,7 @@ final class MeetingProcessingController: ObservableObject {
         }
         let line = MemoryLine.make(
             level: level, reclaimableBytes: reclaimable, modelLoaded: modelLoaded,
-            waitingToLoad: status?.state == .waitingForMemory)
+            waitingToLoad: status?.state == .waitingForMemory, paused: status?.state == .paused)
         if line != memory { memory = line }
     }
 

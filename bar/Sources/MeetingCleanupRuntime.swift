@@ -521,6 +521,7 @@ final class LlamaServerRuntime: MeetingCleanupRuntime {
         let body: [String: Any] = [
             "messages": [["role": "system", "content": system], ["role": "user", "content": user]],
             "temperature": 0, "max_tokens": maxTokens, "cache_prompt": false,
+            "stop": MeetingCleanupPrompt.stop,
             "chat_template_kwargs": ["enable_thinking": false],
         ]
         request.httpBody = try JSONSerialization.data(withJSONObject: body)

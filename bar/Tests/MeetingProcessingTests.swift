@@ -406,6 +406,20 @@ final class MeetingProcessingTests: XCTestCase {
         XCTAssertNil(GemmaMemory.parseLevel(nil))
     }
 
+    func test_paused_memory_line_does_not_advise_pausing_again() {
+        XCTAssertEqual(
+            MemoryLine.make(level: .warning, reclaimableBytes: 8 << 30, modelLoaded: false, paused: true),
+            MemoryLine(level: .warning, text: MemoryLine.tightPaused, slowdown: false))
+        XCTAssertEqual(
+            MemoryLine.make(level: .critical, reclaimableBytes: 8 << 30, modelLoaded: false, paused: true),
+            MemoryLine(level: .critical, text: MemoryLine.veryTightPaused, slowdown: false))
+        XCTAssertFalse(MemoryLine.tightPaused.contains("Pause"))
+        XCTAssertFalse(MemoryLine.veryTightPaused.contains("Pause or"))
+        // not paused: unchanged
+        XCTAssertEqual(
+            MemoryLine.make(level: .warning, reclaimableBytes: 8 << 30, modelLoaded: true).text, MemoryLine.tight)
+    }
+
     func test_low_reclaimable_memory_counts_as_critical_when_the_model_is_loaded() {
         // loaded: the model's own memory is taken already, so only the 1.0 GB hard floor counts
         // (Task 16 measured 1.87-3.58 GB reclaimable during runs on a 16 GB Mac)

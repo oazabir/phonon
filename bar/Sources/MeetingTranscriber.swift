@@ -18,6 +18,29 @@ final class MeetingTranscriber {
     /// Where a meeting's transcript files go by default: its own folder.
     nonisolated static func defaultOutput(_ directory: URL) -> URL { directory }
 
+    /// Whether a mic span holds the call played through the speakers (CallEcho.swift): the
+    /// meeting's transcript then drops "You" lines that repeat the call.
+    var echoHeard: @Sendable (MeetingSpan, MeetingMetadata, URL) -> Bool = {
+        MeetingEcho.heard(span: $0, metadata: $1, directory: $2)
+    }
+    /// Whether a span can be analysed at all (cheap: metadata and two file checks). Spans that
+    /// cannot go out at once.
+    var echoEligible: (MeetingSpan, MeetingMetadata, URL) -> Bool = {
+        MeetingEcho.canHear(span: $0, metadata: $1, directory: $2)
+    }
+    /// Runs the echo analysis (a minute of both tracks) off the main thread and hands its
+    /// result back on the main thread.
+    var runAnalysis: (@escaping @Sendable () -> Bool, @escaping @Sendable (Bool) -> Void) -> Void = {
+        work, done in
+        DispatchQueue.global(qos: .utility).async {
+            let result = work()
+            DispatchQueue.main.async { done(result) }
+        }
+    }
+    /// Bumped for every analysis started: a result for an older one (the engine went away and
+    /// the span was planned again) is dropped.
+    private var analysisToken = 0
+
     /// Where a re-transcription writes until it is complete (the old transcript stays beside it).
     static let stagingName = "retranscribe"
     /// Files made from a transcript, which a new transcript makes stale.
@@ -332,13 +355,55 @@ final class MeetingTranscriber {
                         ["start_sample": $0.lowerBound, "end_sample": $0.upperBound] as [String: Any]
                     }
                 }
-                send?(command)
+                let metadata = job.metadata
+                let directory = job.directory
+                // one span with echo marks the meeting: nothing more to find out
+                guard job.progress.echoHeard != true, echoEligible(span, metadata, directory) else {
+                    send?(command)
+                    return
+                }
+                analysisToken += 1
+                let token = analysisToken
+                let jobID = job.id
+                let heard = echoHeard
+                let plain = CommandBox(command)
+                runAnalysis({ heard(span, metadata, directory) }) { [weak self] echo in
+                    MainActor.assumeIsolated {
+                        self?.send(plain.command, echo: echo, token: token, job: jobID, span: spanID)
+                    }
+                }
                 return
             }
             job.progress[track].done = true
         }
         current = job
         finish(job)
+    }
+
+    /// A command carried through the analysis (written once, read back on the main thread).
+    private struct CommandBox: @unchecked Sendable {
+        let command: [String: Any]
+        init(_ command: [String: Any]) { self.command = command }
+    }
+
+    /// A mic span's analysis is back: note the echo and send the span, unless it is no longer
+    /// the one in flight.
+    private func send(_ command: [String: Any], echo: Bool, token: Int, job id: String, span spanID: String) {
+        guard token == analysisToken, engineReady, var job = current, job.id == id,
+            job.inFlight?.id == spanID
+        else { return }
+        // paused meanwhile: nothing goes out; Resume plans the span again from the cursor
+        guard !isPaused else {
+            job.inFlight = nil
+            current = job
+            return
+        }
+        if echo {
+            job.progress.echoHeard = true
+            current = job
+            NSLog("phonon meeting transcript: \(id) the call is heard on the mic")
+        }
+        send?(command)
     }
 
     /// `{"type":"meeting_span"}` from the engine.
@@ -434,7 +499,9 @@ final class MeetingTranscriber {
         NSLog(
             "phonon meeting transcript: \(job.id) done: \(transcript.turns.count) turns, "
                 + "\(transcript.wordCount) words, \(job.dictatedWordsRemoved) dictated words left out "
-                + "(\(job.metadata.dictations?.count ?? 0) dictations), \(job.spans) spans in "
+                + "(\(job.metadata.dictations?.count ?? 0) dictations), "
+                + "\(TurnMerger.tracks(job.progress, metadata: job.metadata).repeatedWords) echoed words left out, "
+                + "\(job.spans) spans in "
                 + String(format: "%.1f s", Date().timeIntervalSince(job.started)))
         if replacing.contains(job.id), !swapIn(job) {
             fail(job, message: "Could not replace the old transcript.")

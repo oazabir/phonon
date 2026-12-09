@@ -342,7 +342,7 @@ that already had detection on keeps its auto-start choice. Meetings/<id>/ holds 
 track's `<track>_start_offset_samples` places its sample 0 on the shared timeline; Notes shifts both so the
 earlier track starts at 0.
 - Rate (since 2026-11-10; `sample_rate` in metadata.json, older meetings are 48 kHz and read as before): 16 kHz is
-  what Parakeet consumes and what the call-echo gate of pull request #51 analyses (16 kHz frames, 220 Hz to 4 kHz,
+  what Parakeet consumes and what the call-echo detector analyses (16 kHz frames, 220 Hz to 4 kHz,
   delay to 2 ms), so nothing downstream loses anything. Two tracks are 230.5 MB per hour (720 chunks of 160,044
   bytes each) plus metadata.json, against 691 MB at 48 kHz (two real meetings measured 690.3 and 690.6 MB per hour by
   file sizes). The microphone's converter (AVAudioConverter, anti-aliased) goes straight to 16 kHz; ScreenCaptureKit
@@ -414,8 +414,20 @@ Transcripts (bar/Sources/MeetingTranscript.swift, MeetingTranscriber.swift; engi
 - Output: transcript.json `{"schema_version":1,"model","created_at","turns":[{"start_seconds","end_seconds",
   "speaker":"me"|"call","text"}]}`. Sentences of both tracks go onto the shared timeline by their offsets, in time
   order; consecutive sentences of one speaker make one turn. (English) Raw Parakeet text (the dictionary's in-decode boosting
-  applies on Metal), no correction model (the cleaned copy is a separate file, below). Everyone on the call is "call": no diarization yet. On speakers
-  the call can leak into "me".
+  applies on Metal), no correction model (the cleaned copy is a separate file, below). Everyone on the call is "call": no diarization yet.
+- Speaker echo (macOS, 2026-11-30). A call played through the speakers reaches the mic and is transcribed twice.
+  Before a mic span is sent, `MeetingEcho` (`CallEcho.swift`, off the main thread) looks for a delay
+  (-100..+500 ms) at which the mic follows the system track between 220 Hz and 4 kHz (the delay search of pull
+  request #51's gate). One span with it marks the meeting `echo_heard` in the progress file; later spans are not
+  analysed. It fails open: no delay that stands out (headphones), unknown track offsets, a re-anchored clock or
+  unreadable chunks count as no echo. The finished transcript of a marked meeting drops what repeats the call
+  (`CallRepeatFilter.swift`): a "You" sentence of 3 or more words whose words appear, in runs of 2 or more, in the
+  call's sentences within 5 s (all of them up to 5 words, else 70%); from a sentence that stays, a copied run of 8
+  or more words. So a sentence the user truly repeats at that moment can be lost on such a meeting; without echo
+  nothing is compared. The audio is never changed: muting the explained frames (the rest of #51's gate) left
+  fragments the model turned into invented "You" lines (one 83-minute call on speakers, 2026-11-30: of "You" words,
+  67% repeated the call with no fix, 35% muted, 12% muted and compared, 4% compared only). Not done: dictations
+  made during a meeting are not filtered. Opt-in check on a copy of a recording: `MeetingEchoLiveCheck`.
 - Dictations during the call (GOAL N9) are left out of "me": the bar records each dictation's capture, from the mic
   starting to the capture ending (committed, discarded or cut by the meeting's stop), as host times in
   metadata.json `dictations: [{"start_host_ns","end_host_ns"}]` (times only). The sidecar sends each sentence's
@@ -444,7 +456,8 @@ Cleanup (bar/Sources/MeetingCleanup.swift, MeetingCleaner.swift, MeetingCleanupR
   correction model (Q4_K_S-e4, sha256 0439996bda58…, the pinned refiner revision) removes fillers, stutters and
   false starts and fixes misrecognitions, keeping every speaker line in order. Blind judging preferred it to the
   uncorrected path 66-68% of the time (DEVLOG 2026-11-10 1:15 am). Its TL;DR line failed the attribution bar, so
-  it is always dropped and never shown.
+  it is never shown, and the request stops there (`stop`: a new line starting "TL;DR" or "**TL;DR") so it is not
+  generated; the checks still drop one that comes anyway.
 - When: after transcript.json is written, in the background, with no click (MeetingPipeline.swift joins the two
   queues). The transcriber hands the meeting to the cleaner (which writes its own progress file) before it drops
   transcript.partial.json, so a quit between the two is handed off at the next launch: a partial file beside a
@@ -507,6 +520,10 @@ Cleanup (bar/Sources/MeetingCleanup.swift, MeetingCleaner.swift, MeetingCleanupR
 - Notes: the cleaned text by default with a Cleaned / Raw switch (filler-only turns left out of Cleaned), "Cleaned
   on this Mac; N of M parts kept as heard" when some chunks fell back; "Cleaning up… N%" or "(paused while you
   dictate)" while it runs; Copy copies what is shown.
+- Speed of the stop at the TL;DR line (2026-11-30, M3 16 GB on battery, other work running, same runtime settings;
+  the figures below are from before it): on the 8 public chunks of fixtures/meeting_cleanup_cases.json, 3 rounds,
+  77.3 -> 64.2 s a pass (17% less), 2,239 -> 1,888 generated tokens, the same verdicts and cleaned lines. Through
+  `MeetingCleanupLiveCheck` (4 chunks, 560 words, two runs each way): 58.1 -> 50.5 s (13% less), the same turns.
 - Speed (Step 1, 2026-11-10, M4 Max on AC, CPU, 4 threads, nice 15, 16 public chunks, 2,192 words): 3.5-4.0 s per
   chunk, about 25 chunks and 1.5-2 min for a 20-minute 3,500-word meeting. A dictation-shaped `pe` request (300
   prompt, 60 generated tokens) took p50 480-510 ms with the cleanup running against 363-441 ms idle; with the
