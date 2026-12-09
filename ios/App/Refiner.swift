@@ -42,6 +42,7 @@ final class Refiner: @unchecked Sendable {
     /// Stock ggml behaviour for A/B runs (selftest --stock 1): workers at QOS_CLASS_DEFAULT and the stock repack
     /// chunking. Process-wide; set before the Refiner is created.
     static func setStock(_ stock: Bool) {
+        guard RefinerSupport.onThisDevice else { return }
         ggml_cpu_phonon_set(stock ? 0 : 1, stock ? 0 : 64)
     }
 
@@ -49,7 +50,9 @@ final class Refiner: @unchecked Sendable {
     /// 3 runs each, cached 621.5 ms vs 640.5 at 4 and 882.5 at 2; decode per token equal at 4 and 5 (18.6, 18.7).
     static let defaultThreads: Int32 = 5
 
+    /// nil without touching llama.cpp on a CPU the build does not support (RefinerSupport: no dot product on A12).
     init?(path: String, threads: Int32 = Refiner.defaultThreads, persistentPool: Bool = true) {
+        guard RefinerSupport.onThisDevice else { return nil }
         llama_backend_init()
         var mp = llama_model_default_params()
         mp.n_gpu_layers = 0
@@ -60,6 +63,11 @@ final class Refiner: @unchecked Sendable {
         cp.n_ubatch = 512
         cp.n_threads = threads
         cp.n_threads_batch = threads
+        // CPU only, as the comment above the class requires: n_gpu_layers = 0 keeps the weights on the CPU, but with
+        // op_offload on (the default) llama.cpp still sends large-batch ops (a long prompt's prefill) to the Metal
+        // device, which a backgrounded app may not use. The Mac meeting runtime and the Windows/Linux CPU server
+        // pass --device none for the same reason.
+        cp.op_offload = false
         guard let c = llama_init_from_model(m, cp) else {
             llama_model_free(m)
             return nil
@@ -118,12 +126,14 @@ final class Refiner: @unchecked Sendable {
     /// `vocab` is the dictionary's vocabulary line terms: "Vocabulary the speaker may use: ..." goes after the mode
     /// line (sidecar/polish_server.py refiner_system_prompt; Android refiner_jni.cpp headText), so it is part of the
     /// cached head, whose key is the head's tokens. Empty: the prompt is byte-identical to the one without a
-    /// dictionary. `spoken` is the transcript as heard (for the opener; default `raw`) and `dictionary` gives the
-    /// output its restored terms and exact replacements; a guard fallback is `raw` unchanged.
-    func refine(_ raw: String, mode: String, vocab terms: [String] = [], spoken: String? = nil,
-                dictionary: UserDictionary? = nil) -> Output {
-        let head = tokenize(RefinerPrompt.headText(mode: mode, vocab: terms))
-        var tail = tokenize("\(raw)<|im_end|>\n<|im_start|>assistant\n<think></think>")
+    /// dictionary. `before` is the text before the cursor in the host field: its Before-cursor line ends the head
+    /// (so a head with one is cached only until the next dictation) and the user turn goes through the join rule
+    /// (RefinerPrompt). `spoken` is the transcript as heard (for the opener; default `raw`) and `dictionary` gives
+    /// the output its restored terms and exact replacements; a guard fallback is `raw` unchanged.
+    func refine(_ raw: String, mode: String, vocab terms: [String] = [], before: String? = nil,
+                spoken: String? = nil, dictionary: UserDictionary? = nil) -> Output {
+        let head = tokenize(RefinerPrompt.headText(mode: mode, vocab: terms, before: before))
+        var tail = tokenize(RefinerPrompt.tailText(RefinerPrompt.userTurn(raw, before: before)))
         let tokens = head + tail
         let inputTokens = tokenize(raw).count
         let cap = Int(1.5 * Double(inputTokens)) + 32

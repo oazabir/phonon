@@ -52,6 +52,12 @@ final class Session: ObservableObject {
     private var task: SFSpeechRecognitionTask?
     private var heartbeat: Timer?
     private var utteranceStart = 0.0
+    /// The text before the cursor in the host field when this utterance began (the keyboard's IPC.beforeCursor),
+    /// for the refiner's Before-cursor line.
+    private var utteranceBefore: String?
+    /// The current utterance and the keyboard's token for it: a cancelled or superseded utterance's late
+    /// transcription is dropped, and each result goes back with its dictation's token (DictationFlow.swift).
+    private var gate = UtteranceGate()
 
     /// One finished dictation, newest first in `history` (kept on this iPhone only, last 50).
     struct Dictation: Codable, Identifiable, Equatable {
@@ -131,6 +137,7 @@ final class Session: ObservableObject {
     }
 
     private func cancelUtterance() {
+        gate.cancel()  // a transcription already running finishes, but its result is never delivered
         _ = sink.end()
         feed.set(nil)
         task?.cancel()
@@ -301,7 +308,9 @@ final class Session: ObservableObject {
 
     private func beginUtterance() {
         guard live else { return }
+        let gen = gate.begin(token: IPC.string(IPC.dictationToken))
         utteranceStart = IPC.now()
+        utteranceBefore = IPC.string(IPC.beforeCursor)
         sink.begin()  // also drives the keyboard's level meter on the Apple-recognizer fallback
         if useParakeet {
             request = nil
@@ -322,11 +331,11 @@ final class Session: ObservableObject {
             let final = result?.isFinal ?? false
             let failed = error != nil
             Task { @MainActor in
-                guard let self, self.request === r else { return }
+                guard let self, self.request === r, self.gate.isCurrent(gen) else { return }
                 if final, let text {
-                    self.refineAndDeliver(text)
+                    self.refineAndDeliver(text, gen: gen)
                 } else if failed {
-                    self.deliver("", raw: "", refined: nil)
+                    self.deliver("", raw: "", refined: nil, gen: gen)
                 }
             }
         }
@@ -335,12 +344,15 @@ final class Session: ObservableObject {
     }
 
     private func endUtterance() {
+        let gen = gate.generation
         if useParakeet {
             let samples = sink.end()
             setStatus("Transcribing")
             Task {
                 let text = (try? await parakeet.transcribe(samples)) ?? ""
-                if text.isEmpty { deliver("", raw: "", refined: nil) } else { refineAndDeliver(text) }
+                // cancelled (or a new utterance began) while it transcribed: nothing goes to the keyboard
+                guard gate.isCurrent(gen) else { return }
+                if text.isEmpty { deliver("", raw: "", refined: nil, gen: gen) } else { refineAndDeliver(text, gen: gen) }
             }
             return
         }
@@ -353,16 +365,8 @@ final class Session: ObservableObject {
 
     // MARK: refiner
 
-    @Published var mode = UserDefaults.standard.string(forKey: "mode") ?? "minimal" {
-        didSet {
-            UserDefaults.standard.set(mode, forKey: "mode")
-            if IPC.string(IPC.modeKey) != mode { IPC.set(mode, IPC.modeKey) }
-        }
-    }
+    @Published var mode = WritingMode.minimal.rawValue
     @Published var refinerStatus = "Refiner: not loaded"
-    @Published var useRefiner = UserDefaults.standard.object(forKey: "use_refiner") as? Bool ?? true {
-        didSet { UserDefaults.standard.set(useRefiner, forKey: "use_refiner") }
-    }
     private var refiner: Refiner?
     private let refineQueue = DispatchQueue(label: "sh.phonon.ios.refine", qos: .userInitiated)
     private var asrDoneAt = 0.0
@@ -373,6 +377,12 @@ final class Session: ObservableObject {
     }
 
     func loadRefiner() {
+        // an A12 iPhone (no dot product) never enters llama.cpp: refiner stays nil, so dictations take the
+        // dictionary-only path in refineAndDeliver
+        guard RefinerSupport.onThisDevice else {
+            refinerStatus = "Refiner: off, this iPhone's CPU has no dot product"
+            return
+        }
         guard refiner == nil, let url = Self.modelURL else { return }
         guard FileManager.default.fileExists(atPath: url.path) else {
             refinerStatus = "Refiner: no model at Documents/refiner.gguf"
@@ -404,9 +414,14 @@ final class Session: ObservableObject {
     /// Launched with --selftest: load the refiner, time it on fixed transcripts (each mode), write
     /// Documents/selftest.jsonl. No microphone, no recognizer.
     func selftest() {
+        guard RefinerSupport.onThisDevice else {
+            refinerStatus = "Self-test: refiner unsupported on this CPU"
+            return
+        }
         guard let url = Self.modelURL else { return }
         refinerStatus = "Self-test running"
         let cases = Self.selftestCases
+        let existingRefiner = self.refiner
         refineQueue.async {
             var rows: [[String: Any]] = []
             let t0 = Date()
@@ -422,7 +437,7 @@ final class Session: ObservableObject {
             let before = Self.threadPriorities()
             // shortlist-head experiment: --model NAME loads Documents/NAME (the product always loads refiner.gguf)
             let path = arg("--model").map { url.deletingLastPathComponent().appendingPathComponent($0).path } ?? url.path
-            guard let r = self.refiner ?? Refiner(path: path, threads: threads, persistentPool: usePool) else {
+            guard let r = existingRefiner ?? Refiner(path: path, threads: threads, persistentPool: usePool) else {
                 DispatchQueue.main.async { self.refinerStatus = "Self-test: model failed to load" }
                 return
             }
@@ -480,33 +495,42 @@ final class Session: ObservableObject {
         return hist
     }
 
-    private func refineAndDeliver(_ raw: String) {
+    private func refineAndDeliver(_ raw: String, gen: Int) {
         asrDoneAt = IPC.now()
         // the dictionary, as on the Mac and Android: exact replacements and phonetic pre-corrections before the
         // refiner, its vocabulary line in the refiner's prompt; an empty dictionary leaves raw and the prompt as they are
         let dict = dictionary
         let prepared = raw.isEmpty ? UserDictionary.Prepared(text: raw, vocab: []) : dict.prepare(raw)
-        guard useRefiner, let r = refiner, !raw.isEmpty else {
-            deliver(dict.isEmpty ? raw : dict.applyExact(prepared.text), raw: raw, refined: nil)
+        guard let r = refiner, !raw.isEmpty else {
+            deliver(dict.isEmpty ? raw : dict.applyExact(prepared.text), raw: raw, refined: nil, gen: gen)
             return
         }
         setStatus("Refining")
-        // the keyboard's mode chip wins: it is what the user picked for this text field
-        if let m = IPC.string(IPC.modeKey), WritingMode(rawValue: m) != nil, m != self.mode { self.mode = m }
+        // writing mode follows the focused host app sent by the keyboard
+        if let m = IPC.string(IPC.modeKey), WritingMode(rawValue: m) != nil {
+            self.mode = m
+        } else {
+            self.mode = WritingMode.minimal.rawValue
+        }
         let mode = self.mode
+        let before = utteranceBefore
         refineQueue.async {
-            let out = r.refine(prepared.text, mode: mode, vocab: prepared.vocab, spoken: raw,
+            let out = r.refine(prepared.text, mode: mode, vocab: prepared.vocab, before: before, spoken: raw,
                                dictionary: dict.isEmpty ? nil : dict)
-            DispatchQueue.main.async { self.deliver(out.text, raw: raw, refined: out) }
+            DispatchQueue.main.async { self.deliver(out.text, raw: raw, refined: out, gen: gen) }
         }
     }
 
-    private func deliver(_ text: String, raw: String? = nil, refined: Refiner.Output? = nil) {
+    /// Hands the result of utterance `gen` to the keyboard, with its dictation's token. A cancelled or superseded
+    /// utterance's result is dropped here: writing it would clear the current utterance's request and status.
+    private func deliver(_ text: String, raw: String? = nil, refined: Refiner.Output? = nil, gen: Int) {
+        guard gate.isCurrent(gen) else { return }
         request = nil
         task = nil
         let stopAt = IPC.double(IPC.stopAt)
         let ms = stopAt > 0 ? Int((IPC.now() - stopAt) * 1000) : nil
         IPC.set(text, IPC.resultText)
+        IPC.set(gate.token ?? "", IPC.resultToken)  // before the seq, which is what the keyboard reads first
         IPC.set(IPC.double(IPC.resultSeq) + 1, IPC.resultSeq)
         IPC.post(IPC.result)
         var row: [String: Any] = [

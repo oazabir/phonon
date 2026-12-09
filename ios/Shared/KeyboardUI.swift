@@ -11,6 +11,8 @@ protocol KeyboardHost: AnyObject {
     func cancelDictation()
     func undoDictation()
     func openApp()
+    /// The bar was tapped with the Phonon app not holding the mic: open it, then dictate once it is back.
+    func startViaApp()
 }
 
 enum KeyboardPhase: Equatable {
@@ -23,9 +25,8 @@ enum KeyboardPhase: Equatable {
 
 final class KeyboardModel: ObservableObject {
     @Published var phase: KeyboardPhase = .needsSession
-    @Published var status = "" { didSet { statusSeq += 1 } }
-    /// Bumped on every `status` assignment, so the bar shows a status again even when its text repeats.
-    @Published var statusSeq = 0
+    /// The last status ("Didn't catch that", "Cancelled"...): never drawn on the bar, read by VoiceOver in its hint.
+    @Published var status = ""
     @Published var levels: [CGFloat] = Array(repeating: 0, count: 28)
     @Published var mode: WritingMode = .minimal
     @Published var canUndo = false
@@ -33,12 +34,72 @@ final class KeyboardModel: ObservableObject {
     @Published var latched = false
     /// Bumped by the host when the text around the cursor changes (re-evaluates auto-capitalisation).
     @Published var contextVersion = 0
-    /// False while the keyboard is off screen; the idle fluid stops redrawing.
+    /// False while the keyboard is off screen; the light's widths hold still.
     @Published var visible = true
-    /// Low Power Mode: the idle fluid holds still.
+    /// Low Power Mode: the light's widths hold still.
     @Published var lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+    /// The dictation's stage for the talk bar's light (BarStages.swift), replaced at each real event.
+    @Published var beat = BarBeat.rest
+    /// The bar was pressed and the keyboard is asking the app (up to 0.4 s) before it listens: the bar is lit, so
+    /// the side button is already the X.
+    @Published var pendingMic = false
+    /// Reduce Motion or Low Power Mode (the view keeps it current): the stages use their no-motion look.
+    var reducedMotion = false
     weak var host: KeyboardHost?
     private var powerObserver: NSObjectProtocol?
+    private var restWork: DispatchWorkItem?
+
+    private var currentLevel: Double { VoiceLevel.smooth(levels) }
+
+    /// The button beside the bar: the X whenever a dictation is lit or pending, the settings circle otherwise.
+    var sideControl: TalkBarSideControl { TalkBarSideControl(phase: phase, beat: beat.stage, pending: pendingMic) }
+
+    /// The press: the bar lights this frame, before the mic, the app or the model have answered. The previous
+    /// dictation's levels are cleared, so its last loudness never feeds this ignite's decay.
+    func ignite() {
+        restWork?.cancel()
+        levels = Array(repeating: 0, count: levels.count)
+        beat = .ignite(at: Date())
+    }
+
+    /// The key was released or the bar tapped to finish: the light gathers while the text is written. Also from
+    /// rest while listening (the beat was lost, e.g. a start the keyboard did not light), so the gather still runs.
+    func startProcessing() {
+        switch beat.stage {
+        case .listening, .processing: break
+        case .rest where phase == .listening: break
+        default: return
+        }
+        restWork?.cancel()
+        beat = beat.processing(at: Date())
+    }
+
+    /// The keyboard went off screen. The light returns to rest only when no dictation is under
+    /// way, so one still running keeps its beat and its gather or fade still happen.
+    func offScreen(dictating: Bool) {
+        visible = false
+        guard !dictating else { return }
+        restWork?.cancel()
+        beat = .rest
+    }
+
+    /// The dictation ended (text inserted, empty result, error, cancelled, released before the app answered): the
+    /// core fades out, no pulse, then the resting bar.
+    func fadeOut() {
+        end(beat.fadeOut(at: Date(), level: currentLevel, reduceMotion: reducedMotion))
+    }
+
+    private func end(_ next: BarBeat) {
+        beat = next
+        restWork?.cancel()
+        guard let settle = next.settleSeconds(reduceMotion: reducedMotion) else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.beat == next else { return }
+            self.beat = .rest
+        }
+        restWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + settle + 0.05, execute: work)
+    }
 
     init() {
         powerObserver = NotificationCenter.default.addObserver(
@@ -92,10 +153,10 @@ struct KeyboardView: View {
     /// The side button is always there, so the bar never changes width: an X while dictating, a settings circle
     /// (opens Phonon) otherwise.
     private var toolbar: some View {
-        TalkBarStrip(control: TalkBarSideControl(phase: model.phase), onSide: {
+        TalkBarStrip(control: model.sideControl, onSide: {
             tick()
             press = .none
-            if let host = model.host { TalkBarSideControl(phase: model.phase).perform(on: host) }
+            if let host = model.host { model.sideControl.perform(on: host) }
         }) {
             talkBar
         }
@@ -106,35 +167,21 @@ struct KeyboardView: View {
 
     private var off: Bool { model.phase == .needsSession || model.phase == .needsAccess }
 
-    /// The states whose bar is the plain idle fluid, where a status can flash: app not running looks like ready.
-    private var resting: Bool { model.phase == .ready || model.phase == .needsSession }
-
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    /// A status shown over the resting bar for about 2 s ("Didn't catch that", "Cancelled"), then faded out;
-    /// `flashID` tells a stale timer from the current one.
-    @State private var flash: String?
-    @State private var flashID = 0
-
-    /// One capsule of fixed size in every state; only the fill changes. At rest it is a grey, softly blurred fluid
-    /// that drifts inside the capsule (no label). Dictating, it turns red, brighter with your voice, then breathes
-    /// while the text is written. With the app not running it looks the same (a tap opens Phonon). Only no Full
-    /// Access keeps a short label over a dimmed fluid, since it needs an instruction; at rest a new status shows the
-    /// same way for about 2 s.
+    /// One capsule of fixed size in every state; only the fill changes, and it shows colours only: a plain dark
+    /// capsule at rest, the ember light while dictating. No status text is drawn on it (VoiceOver still reads the
+    /// status in the hint). With the app not running it looks the same (a tap opens Phonon). Only no Full Access
+    /// keeps a short label, since it needs an instruction to recover.
     private var talkBar: some View {
         let animate = model.visible && !model.lowPower && !reduceMotion
         return TalkBarFill(state: TalkBarFill.Mode(phase: model.phase), level: voiceLevel, animate: animate,
-                           followLevel: !reduceMotion)
+                           followLevel: !reduceMotion, beat: model.beat)
+            .onAppear { model.reducedMotion = reduceMotion || model.lowPower }
+            .onChange(of: reduceMotion) { _, _ in model.reducedMotion = reduceMotion || model.lowPower }
+            .onChange(of: model.lowPower) { _, _ in model.reducedMotion = reduceMotion || model.lowPower }
             .overlay {
-                if model.phase == .needsAccess {
-                    barText(barLabel)
-                } else if let flash, resting {
-                    barText(flash).transition(.opacity)
-                }
-            }
-            .onChange(of: model.statusSeq) { _, _ in showStatus() }
-            .onChange(of: model.phase) { _, _ in
-                if !resting { clearFlash() }
+                if model.phase == .needsAccess { barText(barLabel) }
             }
             .contentShape(Capsule())
         .gesture(
@@ -143,14 +190,14 @@ struct KeyboardView: View {
                     guard micPressedAt == nil else { return }
                     micPressedAt = Date()
                     if off {
-                        model.host?.openApp()
+                        model.host?.startViaApp()
                     } else if model.phase == .listening {
                         press = .stopping  // locked on: this tap finishes it
                     } else if model.phase == .ready {
-                        clearFlash()
                         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
                         press = .starting
                         model.latched = false
+                        model.ignite()  // lit this frame, before the mic, the app or the model answer
                         model.host?.micDown()
                     }
                 }
@@ -189,33 +236,8 @@ struct KeyboardView: View {
             .padding(.horizontal, 16)
     }
 
-    /// Show the new status over the ready bar for about 2 s; a newer one replaces it and restarts the timer.
-    private func showStatus() {
-        guard resting, !model.status.isEmpty else {
-            clearFlash()
-            return
-        }
-        flashID += 1
-        let id = flashID
-        withAnimation(.easeOut(duration: 0.18)) { flash = model.status }
-        Task { @MainActor in
-            try? await Task.sleep(for: .seconds(2))
-            guard flashID == id else { return }
-            withAnimation(.easeOut(duration: 0.4)) { flash = nil }
-        }
-    }
-
-    /// Hide the status at once (a recording is starting) and void any pending fade.
-    private func clearFlash() {
-        flashID += 1
-        flash = nil
-    }
-
     /// The live input level the capsule lights with: the mean of the newest three meter samples.
-    private var voiceLevel: Double {
-        let tail = model.levels.suffix(3)
-        return tail.isEmpty ? 0 : Double(tail.reduce(0, +)) / Double(tail.count)
-    }
+    private var voiceLevel: Double { VoiceLevel.smooth(model.levels) }
 
     private var hint: String {
         switch model.phase {
@@ -477,12 +499,33 @@ struct TalkBarStrip<Bar: View>: View {
     }
 }
 
+/// The brightness the bar shows for the meter's recent samples (about 15 a second). The raw mean of the last three
+/// stepped the colour 15 times a second, which reads as flicker; this follows a rise quickly and a fall slowly, so
+/// the colour glides with the voice. Colour only: nothing here touches layout.
+enum VoiceLevel {
+    static let attack = 0.55
+    static let release = 0.12
+
+    static func smooth(_ levels: [CGFloat]) -> Double {
+        var v = 0.0
+        for l in levels {
+            let x = Double(max(0, min(1, l)))
+            v += (x - v) * (x > v ? attack : release)
+        }
+        return v
+    }
+}
+
 /// The button beside the talk bar: an X that cancels while dictating, a settings circle that opens Phonon otherwise.
+/// Dictating means the phase says so, the light is lit (listening or gathering, including the moment between the
+/// press and the app answering), or a press is waiting for the app.
 enum TalkBarSideControl: Equatable {
     case stop, settings
 
-    init(phase: KeyboardPhase) {
-        self = phase == .listening || phase == .working ? .stop : .settings
+    init(phase: KeyboardPhase, beat: BarStage = .rest, pending: Bool = false) {
+        let dictating = phase == .listening || phase == .working || beat == .listening || beat == .processing
+            || pending
+        self = dictating ? .stop : .settings
     }
 
     var symbol: String { self == .stop ? "xmark" : "gearshape.fill" }
@@ -497,8 +540,9 @@ enum TalkBarSideControl: Equatable {
 }
 
 /// The talk bar's fill. It takes exactly the frame it is given in every state and audio level; voice and state show
-/// only in colour and brightness. Idle: the grey fluid. Listening: a red band whose brightness follows the smoothed
-/// level. Working: the same red breathing on a 1.6 s cycle. No scale, size or layout ever depends on the level.
+/// only in brightness. Idle: a plain dark capsule. Then the stages of BarStages.swift: ignite on the press,
+/// listening (brightness follows the smoothed level), steady warm ember while the text is written, and a crisp
+/// fade back to rest when it is inserted. No scale, size or layout ever depends on the stage or the level.
 struct TalkBarFill: View {
     enum Mode: Equatable {
         case idle, noAccess, listening, working
@@ -515,98 +559,87 @@ struct TalkBarFill: View {
 
     let state: Mode
     let level: Double
-    /// False with Reduce Motion, Low Power Mode or the keyboard off screen: the fluid and the breath hold still.
+    /// False with Reduce Motion, Low Power Mode or the keyboard off screen: no moving widths (a steady medium core).
     var animate = true
-    /// False with Reduce Motion: listening is one static red, not driven by the level.
+    /// False with Reduce Motion: listening is one static brightness, not driven by the level.
     var followLevel = true
+    /// The stage the real events put the dictation in (BarStages.swift). While it is `.rest` the bar follows `state`:
+    /// listening is the lit bar, working the held core.
+    var beat = BarBeat.rest
+    /// Renders one instant (offscreen tests); nil follows the clock.
+    var frozenAt: Date?
+
+    @State private var settledBeat: BarBeat?
+
+    private var reduced: Bool { !animate || !followLevel }
+
+    /// The beat that draws: the model's, or the one `state` implies when no event set one (previews, tests).
+    private var drawn: BarBeat {
+        if beat.stage != .rest { return beat }
+        switch state {
+        case .listening: return BarBeat(stage: .listening, since: .distantPast)
+        case .working: return BarBeat(stage: .processing, since: .distantPast)
+        case .idle, .noAccess: return .rest
+        }
+    }
+
+    private var active: Bool { drawn.stage != .rest }
 
     var body: some View {
-        ZStack {
-            IdleFluid(animate: animate && !active, dim: state == .noAccess)
+        let drawn = drawn
+        // The clock runs only while a stage is still moving: the 0.10 s ignite and the 0.10 s fade.
+        // Steady processing and the resting bar need no frames of their own.
+        let moving = drawn.settleSeconds(reduceMotion: reduced).map { Date().timeIntervalSince(drawn.since) < $0 } ?? false
+        let running = frozenAt == nil && moving && settledBeat != drawn
+        return ZStack {
+            RestingBar()
                 .opacity(active ? 0 : 1)
             if active {
-                TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: state != .working || !animate)) { context in
-                    Self.ember(energy: energy(at: context.date))
+                TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !running)) { context in
+                    // a stopped clock hands over a stale date; the settled look is the stage's end, so ask the time
+                    Self.light(look(at: frozenAt ?? (running ? context.date : Date())))
                 }
                 .transition(.opacity)
             }
+        }
+        .task(id: drawn) {
+            guard let settle = drawn.settleSeconds(reduceMotion: reduced) else { return }
+            let left = settle - Date().timeIntervalSince(drawn.since)
+            if left > 0 { try? await Task.sleep(nanoseconds: UInt64((left + 0.05) * 1e9)) }
+            // a newer beat replaced this one mid-sleep: it is not settled, and its own task decides
+            guard !Task.isCancelled else { return }
+            settledBeat = drawn
         }
         .clipShape(Capsule(style: .continuous))
         .overlay(Capsule(style: .continuous).strokeBorder(Color.white.opacity(active ? 0.06 : 0), lineWidth: 0.5))
         .animation(followLevel ? .easeOut(duration: 0.18) : nil, value: active)
     }
 
-    private var active: Bool { state == .listening || state == .working }
-
-    /// 0...1: how bright the red is.
-    func energy(at date: Date) -> Double {
-        switch state {
-        case .idle, .noAccess: return 0
-        case .listening: return followLevel ? min(1, max(0.08, level)) : 0.55
-        case .working:
-            guard animate else { return 0.27 }
-            let breath = (sin(date.timeIntervalSinceReferenceDate * .pi * 2 / 1.6) + 1) / 2
-            return 0.18 + breath * 0.18
-        }
+    /// The light at `date`.
+    func look(at date: Date) -> BarLook {
+        drawn.look(at: date, level: followLevel ? level : 0.55, reduceMotion: reduced)
     }
 
-    /// Dark red at the ends, a red centre that brightens toward ember orange-red with energy; a soft core glow on
-    /// top. Colours only: both layers fill the given rectangle.
-    static func ember(energy e: Double) -> some View {
-        let edge = Color(red: 0.10 + 0.18 * e, green: 0.02 + 0.02 * e, blue: 0.01)
-        let mid = Color(red: 0.45 + 0.50 * e, green: 0.08 + 0.17 * e, blue: 0.03 + 0.06 * e)
+    /// Black at both ends, one warm light at the centre (the Mac capsule's colours): the look's stops, over black.
+    /// Colours only: both layers fill the given rectangle.
+    static func light(_ look: BarLook) -> some View {
+        let stops = look.stops.map {
+            Gradient.Stop(color: Color(red: $0.r, green: $0.g, blue: $0.b).opacity($0.a), location: $0.location)
+        }
         return ZStack {
             Rectangle().fill(.black)
-            LinearGradient(stops: [.init(color: edge, location: 0), .init(color: mid, location: 0.5),
-                                   .init(color: edge, location: 1)],
-                           startPoint: .leading, endPoint: .trailing)
-            EllipticalGradient(colors: [Color(red: 1, green: 0.55, blue: 0.30).opacity(0.10 + 0.55 * e), .clear],
-                               center: .center, startRadiusFraction: 0, endRadiusFraction: 0.5)
+            LinearGradient(stops: stops, startPoint: .leading, endPoint: .trailing)
         }
     }
 }
 
-/// The talk bar at rest: grey light drifting slowly inside a dark capsule, like smoke under frosted glass. Each blob
-/// is a radial gradient (soft by construction, so no blur pass or offscreen texture), redrawn at most 20 times a
-/// second and only while `animate` (keyboard on screen, no Reduce Motion, no Low Power Mode); otherwise it holds
-/// one still frame.
-struct IdleFluid: View {
-    let animate: Bool
-    var dim = false
-
-    /// x centre (fraction of width), drift amplitudes, angular speeds (rad/s, periods 7 to 15 s), phase, radius
-    /// (fraction of height), brightness.
-    private struct Blob { let x, ax, ay, sx, sy, phase, r, white: Double }
-    private static let blobs: [Blob] = [
-        Blob(x: 0.22, ax: 0.14, ay: 0.30, sx: 0.47, sy: 0.71, phase: 0.0, r: 1.25, white: 0.20),
-        Blob(x: 0.55, ax: 0.18, ay: 0.35, sx: 0.41, sy: 0.53, phase: 2.1, r: 1.45, white: 0.15),
-        Blob(x: 0.82, ax: 0.12, ay: 0.28, sx: 0.67, sy: 0.43, phase: 4.2, r: 1.10, white: 0.18),
-        Blob(x: 0.40, ax: 0.22, ay: 0.40, sx: 0.83, sy: 0.61, phase: 1.3, r: 0.80, white: 0.10),
-    ]
-
+/// The talk bar at rest: a plain dark capsule with a hairline edge. One flat colour, nothing soft or moving, so it
+/// draws once and never redraws.
+struct RestingBar: View {
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 20.0, paused: !animate)) { context in
-            let t = animate ? context.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 3600) : 0
-            Canvas { g, size in
-                g.fill(Path(CGRect(origin: .zero, size: size)), with: .color(Color(hex: 0x1D1D1F)))
-                let scale = dim ? 0.6 : 1
-                for b in Self.blobs {
-                    let c = CGPoint(x: size.width * (b.x + b.ax * sin(t * b.sx + b.phase)),
-                                    y: size.height * (0.5 + b.ay * cos(t * b.sy + b.phase)))
-                    let r = size.height * b.r
-                    // stretched sideways so the blobs read as a flowing band, not spots
-                    var blob = g
-                    blob.translateBy(x: c.x, y: c.y)
-                    blob.scaleBy(x: 2.2, y: 1)
-                    blob.fill(Path(ellipseIn: CGRect(x: -r, y: -r, width: 2 * r, height: 2 * r)),
-                              with: .radialGradient(Gradient(colors: [Color.white.opacity(b.white * scale),
-                                                                      Color.white.opacity(0)]),
-                                                    center: .zero, startRadius: 0, endRadius: r))
-                }
-            }
-        }
-        .clipShape(Capsule(style: .continuous))
-        .overlay(Capsule(style: .continuous).strokeBorder(Color.white.opacity(0.10), lineWidth: 0.5))
+        Capsule(style: .continuous)
+            .fill(Color(hex: 0x1D1D1F))
+            .overlay(Capsule(style: .continuous).strokeBorder(Color.white.opacity(0.10), lineWidth: 0.5))
     }
 }
 

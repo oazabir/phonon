@@ -77,8 +77,9 @@ website.
 
 ## The native refiner engine
 
-`engine/` holds its source (`pe.mm`, `gguf.cpp`, and the Metal shaders it
-compiles at startup). It links llama.cpp, MIT, at upstream commit
+`engine/` holds its source (`pe.mm`, `gguf.cpp`); the Metal shaders it
+compiles at startup are in `kernels/metal/refiner/` (`mk.metal`, `df.metal`), and
+the Parakeet helper's in `kernels/metal/asr/`. It links llama.cpp, MIT, at upstream commit
 `39febd2adb947b70da35e95f9351b3bf58ad170a` with
 `third_party/llama.cpp/phonon-engine.patch` applied. `scripts/build-engine.sh`
 fetches that commit, applies the patch and builds `target/engine/pe` for the
@@ -117,6 +118,6 @@ updated developer agreement to accept at developer.apple.com.
 
 The script refuses the placeholder refiner revision, builds the app with the
 engine, signs nested executables and the bundle with hardened runtime and
-secure timestamps, creates and signs `bar/dist/Phonon.dmg`, submits it to
+secure timestamps, creates and signs `macos/dist/Phonon.dmg`, submits it to
 Apple, saves the notarization log, staples the ticket, and verifies the final
 artifact with Gatekeeper.

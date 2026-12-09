@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Dictation latency in the engine, idle and while a Gemma meeting job runs (spec gate 3).
 #
-#   PHONON_DATA_ROOT=<scratch root> scripts/gemma_latency_check.sh <speech.wav> [--meeting <folder>] [-n 30]
+#   PHONON_DATA_DIR=<scratch root> scripts/gemma_latency_check.sh <speech.wav> [--meeting <folder>] [-n 30]
 #
 # Each dictation is `prewarm` (key down), a pause as long as the clip, `transcribe` (key up) and
 # `polish` of its text: the time from `transcribe` to the corrected text, as the engine sees it.

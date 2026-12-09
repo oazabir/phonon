@@ -23,7 +23,7 @@ What it does
 - `backup-settings` / `restore-settings`: saves `meeting_language` from `settings.json` and puts it
   back. Restoring quits the app, writes the value and relaunches it.
 - `quit` / `launch`: a graceful AppleScript quit, then SIGTERM of the one PhononBar pid if it is
-  still running after 15 s, then `open bar/dist/Phonon.app`.
+  still running after 15 s, then `open macos/dist/Phonon.app`.
 - `run`: backup, seed, restart, then screenshots of every on-screen Phonon window
   (`screencapture -l <window id>`, named `<step>-<n>-<window>.png`). Each screenshot must be
   non-blank (file size and pixel variance). If Accessibility allows it, the script then opens

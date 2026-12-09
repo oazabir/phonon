@@ -8,10 +8,19 @@ final class KeyboardViewController: UIInputViewController, KeyboardHost {
     private let model = KeyboardModel()
     private var seenSeq = 0
     private var waiting = false
-    private var pendingMic = false  // mic pressed, waiting for the app's pong before listening
+    /// mic pressed, waiting for the app's pong before listening (the model shows the X meanwhile)
+    private var pendingMic: Bool {
+        get { model.pendingMic }
+        set { model.pendingMic = newValue }
+    }
+    /// The dictation this keyboard is waiting for (DictationToken): a result with another token is not its own.
+    private var token: String?
+    /// This appearance wrote a start wish (the user is on the way to Phonon): only the next appearance acts on it.
+    private var wishedThisAppearance = false
     private var pongTimer: Timer?
     private var lastInsert: String?
     private var heightConstraint: NSLayoutConstraint?
+    private var hostPid: Int32 = 0  // the app being typed in, from its audit token (bundle id is hidden on iOS 26.7)
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -44,21 +53,31 @@ final class KeyboardViewController: UIInputViewController, KeyboardHost {
         IPC.observe(IPC.state) { [weak self] in
             guard let self, self.model.phase != .needsAccess else { return }
             let s = IPC.string(IPC.stateText) ?? ""
-            if self.waiting, s == "Refining" || s == "Transcribing" { self.model.phase = .working }
+            // a stop from the app's side (an audio interruption) gathers the light too, as a release does
+            if self.waiting, s == "Refining" || s == "Transcribing" {
+                self.model.startProcessing()
+                self.model.phase = .working
+            }
         }
     }
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
+        wishedThisAppearance = false  // a wish from the last appearance (sent to Phonon) may now start
         model.visible = true
         model.showGlobe = needsInputModeSwitchKey
-        model.mode = WritingMode(rawValue: IPC.string(IPC.modeKey) ?? "") ?? model.mode
+        let (host, _) = hostBundleID()
+        let resolved = WritingMode.forHostBundleID(host)
+        model.mode = resolved
+        IPC.set(resolved.rawValue, IPC.modeKey)
         checkSession()
     }
 
     override func viewDidDisappear(_ animated: Bool) {
         super.viewDidDisappear(animated)
-        model.visible = false  // stops the idle fluid's redraw
+        // a dictation still under way keeps its light, so the gather or fade
+        // still run when its result comes
+        model.offScreen(dictating: waiting || pendingMic)
     }
 
     override func textDidChange(_ textInput: UITextInput?) {
@@ -97,6 +116,7 @@ final class KeyboardViewController: UIInputViewController, KeyboardHost {
             model.phase = .ready
             model.status = ""
         }
+        resumeWishedStart()
     }
 
     // MARK: KeyboardHost
@@ -106,18 +126,45 @@ final class KeyboardViewController: UIInputViewController, KeyboardHost {
     func nextKeyboard() { advanceToNextInputMode() }
     var contextBefore: String { textDocumentProxy.documentContextBeforeInput ?? "" }
 
+    /// The bar was tapped while Phonon was not holding the mic: open Phonon, and dictate as soon as the keyboard is
+    /// back with a live session (the finger is long gone by then, so it runs latched, like a quick tap).
+    func startViaApp() {
+        guard hasFullAccess else { return openApp() }
+        IPC.set(IPC.now(), IPC.startWish)
+        wishedThisAppearance = true
+        openApp()
+    }
+
+    /// Acts on a start wish left by `startViaApp` when the session is alive and the wish is fresh, and not in the
+    /// appearance that wrote it: a pong arriving after the 0.4 s timeout sent the user to Phonon must not start a
+    /// dictation behind them. The keyboard's next appearance (back from Phonon) starts it without a second tap.
+    private func resumeWishedStart() {
+        let wanted = IPC.double(IPC.startWish)
+        guard wanted > 0 else { return }
+        let now = IPC.now()
+        if PendingStart.isStale(wantedAt: wanted, now: now) {
+            IPC.set(0, IPC.startWish)
+        } else if PendingStart.shouldResume(wantedAt: wanted, now: now, alive: IPC.sessionAlive,
+                                            wroteThisAppearance: wishedThisAppearance), !waiting {
+            IPC.set(0, IPC.startWish)
+            model.latched = true
+            beginListening()
+        }
+    }
+
     /// Keyboards cannot open URLs directly; the responder chain reaches the host's UIApplication.
     func openApp() {
         if !hasFullAccess {
             model.status = "Turn on Allow Full Access first"
             return
         }
-        var parts = URLComponents(string: "phonon://start")
+        hostPid = 0
         let (host, via) = hostBundleID()
-        // `via` says which lookup answered, so the app's Documents/return.jsonl shows it from a device run
-        parts?.queryItems = [URLQueryItem(name: "via", value: via)]
-        if let host { parts?.queryItems?.append(URLQueryItem(name: "host", value: host)) }
-        guard let url = parts?.url else { return }
+        // `via` says which lookup answered, so the app's Documents/return.jsonl shows it from a device run; the pid
+        // (and its process name, if the keyboard sandbox allows it) lets the app resolve the host when `host` is nil
+        let name = hostPid > 0 ? HostLookup.processName(pid: hostPid) : nil
+        guard let url = HostLookup.startURL(host: host, via: via + (name == nil ? "|noname" : ""), pid: hostPid,
+                                            processName: name) else { return }
         var r: UIResponder? = self
         while let next = r {
             if let app = next as? UIApplication {
@@ -129,13 +176,10 @@ final class KeyboardViewController: UIInputViewController, KeyboardHost {
         model.status = "Open the Phonon app and tap Start"
     }
 
-    /// The app the user is typing in, from UIKit private API: UIViewController's _hostApplicationBundleIdentifier
-    /// (present in iOS 26.5 and 26.7.1 UIKitCore), then the older _hostBundleID (iOS 26.3 and earlier).
-    /// Returns the id (nil when neither answers) and which selector answered, for the app's return log.
-    /// On the iOS 26.7.1 device both selectors answer nil (via=none on every real dictation, 2026-11-06), so the
-    /// fallback reads the host's audit token (_hostAuditToken, private) and asks Security for its code-signing
-    /// identifier, which is the bundle id for App Store apps. `via` also carries a short probe trail for the log.
+    /// Host app lookup using private UIKit/Security/RunningBoard selectors is disabled in App Store / Release builds
+    /// (Guideline 2.5.1) and strictly gated behind `PHONON_PRIVATE_RETURN` (never set in `project.yml`).
     private func hostBundleID() -> (String?, String) {
+        #if PHONON_PRIVATE_RETURN
         var trail: [String] = []
         for name in ["_hostApplicationBundleIdentifier", "_hostBundleID"] {
             let sel = NSSelectorFromString(name)
@@ -153,6 +197,26 @@ final class KeyboardViewController: UIInputViewController, KeyboardHost {
                 c = vc.parent
             }
         }
+        // other private spellings that exist in the 26.7.1 UIKitCore / UIKitServices strings, tried on every object
+        // that could carry them; only selectors that answer a string with a dot count, and the trail lists who answered
+        var holders: [(String, NSObject)] = [("self", self)]
+        var p: UIViewController? = parent
+        for d in 1..<4 { guard let vc = p else { break }; holders.append(("p\(d)", vc)); p = vc.parent }
+        if let ctx = extensionContext { holders.append(("ctx", ctx)) }
+        if let scene = view.window?.windowScene { holders.append(("scene", scene)) }
+        for (label, obj) in holders {
+            for name in ["_hostBundleIdentifier", "hostBundleIdentifier", "_hostBundleId", "hostBundleId",
+                         "_sourceBundleIdentifier"] {
+                let sel = NSSelectorFromString(name)
+                guard obj.responds(to: sel) else { continue }
+                let raw = obj.perform(sel)?.takeUnretainedValue()
+                if let id = raw as? String, id.contains("."), id != Bundle.main.bundleIdentifier,
+                   !id.hasPrefix((Bundle.main.bundleIdentifier ?? "-") + ".") {
+                    return (id, "\(name)@\(label)")
+                }
+                trail.append("\(name)@\(label)=\(raw.map { String(String(describing: $0).prefix(24)) } ?? "nil")")
+            }
+        }
         let tokSel = NSSelectorFromString("_hostAuditToken")
         var c: UIViewController? = self
         for depth in 0..<4 {
@@ -161,6 +225,7 @@ final class KeyboardViewController: UIInputViewController, KeyboardHost {
                 typealias F = @convention(c) (AnyObject, Selector) -> audit_token_t
                 let tok = unsafeBitCast(vc.method(for: tokSel), to: F.self)(vc, tokSel)
                 let pid = tok.val.5
+                hostPid = Int32(bitPattern: pid)
                 let (id, why) = Self.signingIdentifier(tok)
                 if let id, id.contains("."), id != Bundle.main.bundleIdentifier {
                     return (id, "_hostAuditToken@\(depth)")
@@ -181,34 +246,18 @@ final class KeyboardViewController: UIInputViewController, KeyboardHost {
         while let vc = c, chain.count < 4 { chain.append(String(describing: type(of: vc))); c = vc.parent }
         trail.append("chain=" + chain.joined(separator: ">"))
         return (nil, "none|" + trail.joined(separator: "|"))
+        #else
+        return (nil, "disabled")
+        #endif
     }
 
-    /// pid -> bundle id: RunningBoard's RBSProcessHandle (private), then proc_pidpath's ".app" folder name as a last
-    /// hint (that is the app's name, not its id, so it is only logged). Each step reports why it failed.
+    #if PHONON_PRIVATE_RETURN
+    /// pid -> bundle id (RunningBoard), then proc_pidpath's ".app" folder name as a last hint (that is the app's name,
+    /// not its id, so it is only logged). Each step reports why it failed.
     private static func bundleForPid(_ pid: pid_t) -> (String?, String) {
-        var why: [String] = []
-        if let idCls = NSClassFromString("RBSProcessIdentifier") as AnyObject?,
-           let hCls = NSClassFromString("RBSProcessHandle") as AnyObject? {
-            let mk = NSSelectorFromString("identifierWithPid:")
-            let get = NSSelectorFromString("handleForIdentifier:error:")
-            if idCls.responds(to: mk), hCls.responds(to: get) {
-                typealias Mk = @convention(c) (AnyObject, Selector, Int32) -> AnyObject?
-                // NSError ** is autoreleasing: a plain UnsafeMutablePointer makes Swift release the error it does not
-                // own, and the keyboard dies at the next autorelease pool pop (the Start tap, 2026-11-07, 08, 11)
-                typealias Get = @convention(c) (AnyObject, Selector, AnyObject, AutoreleasingUnsafeMutablePointer<NSError?>?) -> AnyObject?
-                if let ident = unsafeBitCast(idCls.method(for: mk), to: Mk.self)(idCls, mk, pid) {
-                    var err: NSError?
-                    if let handle = unsafeBitCast(hCls.method(for: get), to: Get.self)(hCls, get, ident, &err) as? NSObject {
-                        for path in ["bundle.identifier", "identity.embeddedApplicationIdentifier"] {
-                            if let id = handle.value(forKeyPath: path) as? String, id.contains(".") { return (id, "rbs:\(path)") }
-                        }
-                        why.append("rbs:noid")
-                    } else {
-                        why.append("rbs:err\(err?.code ?? 0)")
-                    }
-                } else { why.append("rbs:noident") }
-            } else { why.append("rbs:nosel") }
-        } else { why.append("rbs:nocls") }
+        let (id, rbs) = HostLookup.bundleForPid(pid)
+        if let id { return (id, rbs) }
+        var why = [rbs]
         if let sym = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "proc_pidpath") {
             typealias P = @convention(c) (Int32, UnsafeMutableRawPointer, UInt32) -> Int32
             var buf = [UInt8](repeating: 0, count: 4096)
@@ -240,6 +289,7 @@ final class KeyboardViewController: UIInputViewController, KeyboardHost {
         }
         return (sig as String, "ok")
     }
+    #endif
 
     func micDown() {
         if IPC.sessionAlive {
@@ -254,16 +304,25 @@ final class KeyboardViewController: UIInputViewController, KeyboardHost {
         pongTimer = Timer.scheduledTimer(withTimeInterval: 0.4, repeats: false) { [weak self] _ in
             guard let self, self.pendingMic else { return }
             self.pendingMic = false
+            self.model.fadeOut()  // the app never answered: the lit bar fades out
             self.model.phase = .needsSession
-            self.openApp()
+            self.startViaApp()
         }
     }
 
     private func beginListening() {
         waiting = true
+        if model.beat.stage != .listening { model.ignite() }  // a start that did not come from a press (resumed from the app)
         model.levels = Array(repeating: 0, count: model.levels.count)
         model.phase = .listening
+        if let host = hostBundleID().0 {
+            model.mode = WritingMode.forHostBundleID(host)
+        }
         IPC.set(model.mode.rawValue, IPC.modeKey)
+        IPC.set(contextBefore, IPC.beforeCursor)  // before start: the app reads it when the utterance begins
+        let t = DictationToken.make()
+        token = t
+        IPC.set(t, IPC.dictationToken)  // before start: the app reads it when the utterance begins
         IPC.post(IPC.start)
     }
 
@@ -271,20 +330,31 @@ final class KeyboardViewController: UIInputViewController, KeyboardHost {
         if pendingMic && !model.latched {  // a hold released before the app answered: nothing was recorded
             pendingMic = false
             pongTimer?.invalidate()
+            model.fadeOut()
             model.phase = .ready
             return
         }
         guard waiting else { return }
         IPC.set(IPC.now(), IPC.stopAt)
         IPC.post(IPC.stop)
+        model.startProcessing()  // the light starts gathering at the release, not when the app reports Transcribing
         model.phase = .working
     }
 
+    /// The X: ends the dictation, or the press still waiting for the app's pong (which then never starts one).
     func cancelDictation() {
-        guard waiting else { return }
-        waiting = false
+        guard waiting || pendingMic else { return }
+        if pendingMic {
+            pendingMic = false
+            pongTimer?.invalidate()
+        }
+        if waiting {
+            waiting = false
+            IPC.post(IPC.cancel)
+        }
+        token = nil  // a late result for it is not taken
         model.latched = false
-        IPC.post(IPC.cancel)
+        model.fadeOut()
         model.phase = .ready
         model.status = "Cancelled"
     }
@@ -307,7 +377,9 @@ final class KeyboardViewController: UIInputViewController, KeyboardHost {
         let seq = Int(IPC.double(IPC.resultSeq))
         guard seq != seenSeq else { return }
         seenSeq = seq
-        guard waiting else { return }
+        // only the result of the dictation this keyboard is waiting for: not a cancelled one's late result
+        guard waiting, DictationToken.accepts(result: IPC.string(IPC.resultToken), waitingFor: token) else { return }
+        token = nil
         waiting = false
         model.latched = false
         model.phase = IPC.sessionAlive ? .ready : .needsSession
@@ -320,6 +392,7 @@ final class KeyboardViewController: UIInputViewController, KeyboardHost {
             text = text.replacingOccurrences(of: "\n", with: " ")
         }
         guard !text.isEmpty else {
+            model.fadeOut()  // nothing to paste: the core fades
             model.status = "Didn't catch that"
             return
         }
@@ -327,6 +400,7 @@ final class KeyboardViewController: UIInputViewController, KeyboardHost {
         let lead = before.isEmpty || before.hasSuffix(" ") || before.hasSuffix("\n") ? "" : " "
         let insert = lead + text + " "
         textDocumentProxy.insertText(insert)
+        model.fadeOut()  // the text is in the field: the core fades back to rest, no pulse
         model.contextVersion += 1
         lastInsert = insert
         model.canUndo = true

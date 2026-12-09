@@ -5,17 +5,20 @@ import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
+import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.view.Window
+import android.view.WindowInsets
 import android.view.inputmethod.InputMethodManager
 import android.widget.Button
 import android.widget.EditText
-import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -24,7 +27,7 @@ import android.widget.TextView
  * The app's home, the iPhone app's wording and structure (ios/App/PhononApp.swift ContentView): the Phonon header;
  * "Set up the keyboard" until the keyboard is on and chosen, the mic allowed and the speech model in place; a field to
  * try the keyboard in (the iPhone's session card has no Android counterpart: this keyboard records the mic itself);
- * the writing mode; the dictionary; the models' status. In the Mac's ember palette when the phone is in dark mode, a
+ * the dictionary; the models' status. In the Mac's ember palette when the phone is in dark mode, a
  * light version of it otherwise. It asks for the mic once (a keyboard cannot prompt) and starts the model download.
  */
 class TestActivity : Activity() {
@@ -33,7 +36,6 @@ class TestActivity : Activity() {
     private var cellular: Button? = null
     private lateinit var setupCard: View
     private lateinit var setupRows: LinearLayout
-    private lateinit var modeRows: LinearLayout
     private lateinit var dictTitle: TextView
     private val dp get() = resources.displayMetrics.density
 
@@ -61,15 +63,19 @@ class TestActivity : Activity() {
     }
 
     override fun onCreate(b: Bundle?) {
+        requestWindowFeature(Window.FEATURE_NO_TITLE)
         super.onCreate(b)
-        actionBar?.hide()
         c = Palette((resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES)
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 1)
         }
+        val baseLeft = px(18)
+        val baseTop = px(8)
+        val baseRight = px(18)
+        val baseBottom = px(32)
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(px(18), px(8), px(18), px(32))
+            setPadding(baseLeft, baseTop, baseRight, baseBottom)
         }
         root.addView(header())
 
@@ -96,10 +102,6 @@ class TestActivity : Activity() {
         })
         root.addView(card("Try it", tryRows), gap())
 
-        modeRows = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; id = R.id.modes }
-        root.addView(card("Writing mode", modeRows), gap())
-        renderModes()
-
         root.addView(card("Dictionary", dictionaryRow()), gap())
 
         // the models' status (the iPhone's footer), with the mobile-data override while the text model waits for Wi-Fi
@@ -121,15 +123,52 @@ class TestActivity : Activity() {
             addView(cellular)
         }, gap())
 
-        val scroll = ScrollView(this).apply { addView(root); setBackgroundColor(c.window) }
-        // targetSdk 35 draws edge to edge, and without the inset frame the first rows sat under the status bar
-        setContentView(FrameLayout(this).apply {
-            fitsSystemWindows = true
+        val scroll = ScrollView(this).apply {
+            addView(root)
             setBackgroundColor(c.window)
-            addView(scroll)
-        })
+            clipToPadding = false
+        }
+        // Edge-to-edge on API 29-35: apply system bar, display cutout, and IME insets directly to scroll content
+        // instead of legacy fitsSystemWindows so status bar icons sit cleanly unobstructed.
+        scroll.setOnApplyWindowInsetsListener { _, insets ->
+            if (Build.VERSION.SDK_INT >= 30) {
+                val bars = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
+                val ime = insets.getInsets(WindowInsets.Type.ime())
+                root.setPadding(
+                    baseLeft + bars.left,
+                    baseTop + bars.top,
+                    baseRight + bars.right,
+                    baseBottom + maxOf(bars.bottom, ime.bottom)
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                root.setPadding(
+                    baseLeft + insets.systemWindowInsetLeft,
+                    baseTop + insets.systemWindowInsetTop,
+                    baseRight + insets.systemWindowInsetRight,
+                    baseBottom + insets.systemWindowInsetBottom
+                )
+            }
+            insets
+        }
+        setContentView(scroll)
+        if (Build.VERSION.SDK_INT >= 30) {
+            window.setDecorFitsSystemWindows(false)
+        } else {
+            @Suppress("DEPRECATION")
+            window.decorView.systemUiVisibility = window.decorView.systemUiVisibility or
+                View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
+                View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
+                View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+        }
+        @Suppress("DEPRECATION")
+        if (Build.VERSION.SDK_INT < 35) {
+            window.statusBarColor = Color.TRANSPARENT
+            window.navigationBarColor = Color.TRANSPARENT
+        }
         window.decorView.setBackgroundColor(c.window)
         lightSystemBars()
+        scroll.requestApplyInsets()
         ModelFetch.addListener(onModels)
         ModelFetch.start(this)
     }
@@ -242,37 +281,6 @@ class TestActivity : Activity() {
                 setOnClickListener { action.second() }
             })
         }
-
-    // ---------- writing mode ----------
-
-    private fun renderModes() {
-        modeRows.removeAllViews()
-        val current = WritingModes.get(this)
-        for ((i, m) in WritingModes.ALL.withIndex()) {
-            val on = m.key == current
-            modeRows.addView(LinearLayout(this).apply {
-                id = 1000 + i
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                setPadding(0, px(6), 0, px(6))
-                isSelected = on
-                contentDescription = "${m.title}. ${m.blurb}${if (on) " Selected." else ""}"
-                addView(LinearLayout(this@TestActivity).apply {
-                    orientation = LinearLayout.VERTICAL
-                    addView(text(m.title, 15f, c.ink, bold = true))
-                    addView(text(m.blurb, 12f, c.mute))
-                }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-                addView(TextView(this@TestActivity).apply {
-                    text = if (on) "✓" else ""; textSize = 15f; typeface = Typeface.DEFAULT_BOLD; setTextColor(c.ember)
-                    gravity = Gravity.CENTER
-                }, LinearLayout.LayoutParams(px(24), ViewGroup.LayoutParams.WRAP_CONTENT))
-                setOnClickListener {
-                    WritingModes.set(this@TestActivity, m.key)
-                    renderModes()
-                }
-            })
-        }
-    }
 
     // ---------- dictionary ----------
 

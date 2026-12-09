@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Writes bar/Sources/MeetingLanguageTable.swift from crates/phonon-gemma/data/languages.json,
+# Writes macos/Sources/MeetingLanguageTable.swift from crates/phonon-gemma/data/languages.json,
 # the one source of the meeting language list (the Rust engine embeds the same JSON).
 # Run it after editing the JSON; MeetingLanguageTests fails if the table has drifted.
 set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-python3 -I - "$root/crates/phonon-gemma/data/languages.json" "$root/bar/Sources/MeetingLanguageTable.swift" <<'PY'
+python3 -I - "$root/crates/phonon-gemma/data/languages.json" "$root/macos/Sources/MeetingLanguageTable.swift" <<'PY'
 import json, sys
 
 src, dst = sys.argv[1], sys.argv[2]

@@ -3,6 +3,7 @@ import UIKit
 
 @main
 struct PhononApp: App {
+    @UIApplicationDelegateAdaptor(SourceAppDelegate.self) private var appDelegate
     @StateObject private var session = Session()
     private let args = ProcessInfo.processInfo.arguments
 
@@ -22,6 +23,19 @@ struct PhononApp: App {
             .tint(Ember.ember)
             .task {
                 if args.contains("--selftest") { session.selftest() }
+                #if PHONON_PRIVATE_RETURN
+                if args.contains("--probe-return") {
+                    BackToCaller.probe()
+                    if args.contains("--probe-open") {  // open Settings by bundle id, as the return does for a host
+                        try? await Task.sleep(for: .seconds(2))
+                        let r = BackToCaller.openBundleForProbe("com.apple.Preferences")
+                        BackToCaller.logProbe(["event": "probe_open", "ok": r,
+                                               "state": UIApplication.shared.applicationState.rawValue])
+                        try? await Task.sleep(for: .seconds(1.5))
+                        BackToCaller.logProbe(["event": "probe_open_after", "state": UIApplication.shared.applicationState.rawValue])
+                    }
+                }
+                #endif
             }
             .onOpenURL { url in
                 // the keyboard opens phonon://start when the session is not running: start the mic, then go straight
@@ -29,13 +43,12 @@ struct PhononApp: App {
                 guard url.host == "start" else { return }
                 // capture the breadcrumb's action now: it belongs to this activation and can be gone after the
                 // async mic start
-                let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
-                let host = items.first(where: { $0.name == "host" })?.value
-                let via = items.first(where: { $0.name == "via" })?.value
-                let target = BackToCaller.capture(host: host, via: via)
+                let hint = HostLookup.parse(url)
+                let target = BackToCaller.capture(hint: hint)
                 Task {
                     await session.start()
                     guard session.live else { return }  // still down (a call holds the mic): stay here
+                    IPC.post(IPC.pong)  // tell a keyboard that is already running: the mic is up, dictate now
                     session.backHint = !(await BackToCaller.go(target))
                 }
             }
@@ -43,12 +56,38 @@ struct PhononApp: App {
     }
 }
 
-/// When another app opens Phonon, iOS shows a "◀ App" breadcrumb in the status bar. Public API has no way to follow
-/// it, so this sends the breadcrumb's own action (UIKit private: _systemNavigationAction, iOS 14+), checked at runtime.
-/// Returns false when it is unavailable; the caller then shows a hint to tap the breadcrumb.
-/// App Store review risk: private UIKit selector. Fine for TestFlight/dev builds; revisit before a store release.
-/// Fallback when the breadcrumb action is refused: reopen the host by bundle id (LSApplicationWorkspace, private).
-/// Every step is logged to Documents/return.jsonl so a device test shows which path worked.
+/// Scene callbacks that carry the opener of a URL (UIOpenURLContext.options.sourceApplication), which SwiftUI's
+/// onOpenURL does not show. When the keyboard's open is attributed to the host app (not to the keyboard), that id is
+/// the app to return to. Logged to return.jsonl as `source` either way, so a device run says whether it answers.
+final class SourceAppDelegate: NSObject, UIApplicationDelegate {
+    func application(_ application: UIApplication, configurationForConnecting connectingSceneSession: UISceneSession,
+                     options: UIScene.ConnectionOptions) -> UISceneConfiguration {
+        let config = UISceneConfiguration(name: nil, sessionRole: connectingSceneSession.role)
+        config.delegateClass = SourceSceneDelegate.self
+        return config
+    }
+}
+
+final class SourceSceneDelegate: NSObject, UIWindowSceneDelegate {
+    func scene(_ scene: UIScene, willConnectTo session: UISceneSession, options: UIScene.ConnectionOptions) {
+        Self.note(options.urlContexts, from: "connect")
+    }
+
+    func scene(_ scene: UIScene, openURLContexts URLContexts: Set<UIOpenURLContext>) {
+        Self.note(URLContexts, from: "open")
+    }
+
+    private static func note(_ contexts: Set<UIOpenURLContext>, from: String) {
+        for c in contexts where c.url.host == "start" {
+            BackToCaller.recordSource(c.options.sourceApplication, from: from)
+        }
+    }
+}
+
+/// When another app opens Phonon, iOS shows a "◀ App" breadcrumb in the status bar. Public API has no way to trigger
+/// it programmatically, so in App Store / Release builds `go(_:)` returns `false` cleanly and the UI shows the native
+/// breadcrumb-tap instruction. Private-API auto-return is strictly gated behind `PHONON_PRIVATE_RETURN` (never set in
+/// `project.yml`).
 enum BackToCaller {
     struct Target {
         var bundle: String?
@@ -63,6 +102,15 @@ enum BackToCaller {
         return id
     }
 
+    /// The sourceApplication of the newest phonon://start, with when it arrived.
+    nonisolated(unsafe) private static var source: (id: String?, at: Double)?
+
+    static func recordSource(_ id: String?, from: String) {
+        source = (id, Date().timeIntervalSince1970)
+        log(["event": "source", "from": from, "source": id ?? "nil"])
+    }
+
+    #if PHONON_PRIVATE_RETURN
     /// The breadcrumb action as UIKit announced it (UIApplicationSystemNavigationActionChangedNotification, private):
     /// it can arrive after onOpenURL and be cleared again by the time the app polls for it.
     @MainActor private static var announced: NSObject?
@@ -89,6 +137,23 @@ enum BackToCaller {
 
     /// Call as soon as the URL arrives. `host` is the keyboard's guess at the app it was typing in, if it had one;
     /// `via` is which keyboard lookup produced it.
+    @MainActor static func capture(hint: HostLookup.Hint) -> Target {
+        var t = capture(host: hint.host, via: hint.via)
+        if t.bundle == nil, let src = source, Date().timeIntervalSince1970 - src.at < 5, let id = valid(src.id) {
+            t.bundle = id
+            log(["event": "source_used", "bundle": id])
+        }
+        guard t.bundle == nil, let pid = hint.pid else { return t }
+        // the keyboard could not name the host (iOS 26.7 hides it): resolve its pid here, then its process name
+        let (rbs, why) = HostLookup.bundleForPid(pid)
+        let pname = hint.processName ?? HostLookup.processName(pid: pid)
+        let known = HostLookup.bundle(forProcessName: pname)
+        t.bundle = valid(rbs) ?? valid(known)
+        log(["event": "resolve", "pid": Int(pid), "rbs": rbs ?? "", "why": why, "pname": pname ?? "",
+             "pname_from_keyboard": hint.processName != nil, "table": known ?? "", "bundle": t.bundle ?? ""])
+        return t
+    }
+
     @MainActor static func capture(host: String?, via: String? = nil) -> Target {
         var t = Target(bundle: valid(host))
         let app = UIApplication.shared
@@ -158,6 +223,32 @@ enum BackToCaller {
         return left
     }
 
+    /// Launched with --probe-return: what this iOS lets the app do toward returning to another app, written to
+    /// Documents/return.jsonl. Side-effect free: the bundle-id open is aimed at Phonon itself.
+    @MainActor static func probe() {
+        let pid = getpid()
+        let (own, ownWhy) = HostLookup.bundleForPid(pid)
+        let (init1, init1Why) = HostLookup.bundleForPid(1)
+        let ws = NSClassFromString("LSApplicationWorkspace") as AnyObject?
+        log(["event": "probe", "ios": UIDevice.current.systemVersion,
+             "workspace_class": ws != nil,
+             "workspace_open_sel": ws?.responds(to: NSSelectorFromString("defaultWorkspace")) ?? false,
+             "state": UIApplication.shared.applicationState.rawValue,
+             "own_name": HostLookup.processName(pid: pid) ?? "nil", "pid1_name": HostLookup.processName(pid: 1) ?? "nil",
+             "own_rbs": own ?? "nil", "own_rbs_why": ownWhy, "pid1_rbs": init1 ?? "nil", "pid1_rbs_why": init1Why,
+             "nav_action": current() != nil])
+        // --probe-pid N: can the app name another process by its pid (what the start link carries)?
+        let a = ProcessInfo.processInfo.arguments
+        if let i = a.firstIndex(of: "--probe-pid"), i + 1 < a.count, let other = Int32(a[i + 1]) {
+            let (id, why) = HostLookup.bundleForPid(other)
+            log(["event": "probe_pid", "pid": Int(other), "name": HostLookup.processName(pid: other) ?? "nil",
+                 "rbs": id ?? "nil", "why": why])
+        }
+    }
+
+    @MainActor static func openBundleForProbe(_ id: String) -> Bool { openBundle(id) }
+    static func logProbe(_ row: [String: Any]) { log(row) }
+
     private static func openBundle(_ bundle: String) -> Bool {
         guard let cls = NSClassFromString("LSApplicationWorkspace") as AnyObject?,
               cls.responds(to: NSSelectorFromString("defaultWorkspace")),
@@ -168,6 +259,25 @@ enum BackToCaller {
         typealias F = @convention(c) (AnyObject, Selector, NSString) -> Bool
         return unsafeBitCast(ws.method(for: open), to: F.self)(ws, open, bundle as NSString)
     }
+    #else
+    @MainActor static func observe() {}
+
+    @MainActor static func capture(hint: HostLookup.Hint) -> Target {
+        var t = capture(host: hint.host, via: hint.via)
+        if t.bundle == nil, let src = source, Date().timeIntervalSince1970 - src.at < 5, let id = valid(src.id) {
+            t.bundle = id
+        }
+        return t
+    }
+
+    @MainActor static func capture(host: String?, via: String? = nil) -> Target {
+        Target(bundle: valid(host))
+    }
+
+    @MainActor static func go(_ target: Target) async -> Bool {
+        false
+    }
+    #endif
 
     private static func log(_ row: [String: Any]) {
         var row = row
@@ -198,10 +308,9 @@ struct HomeView: View {
             VStack(alignment: .leading, spacing: 16) {
                 header
                 sessionCard
-                if !(keyboardAdded && fullAccess && session.parakeetReady) { setupCard }
-                modeCard
-                dictionaryCard
                 historyCard
+                if !(keyboardAdded && fullAccess && session.parakeetReady) { setupCard }
+                dictionaryCard
                 modelsFooter
             }
             .padding(.horizontal, 18)
@@ -329,8 +438,9 @@ struct HomeView: View {
             SetupRow(n: 2, title: "Allow Full Access", detail: "Lets the keyboard talk to this app. Nothing leaves your iPhone.",
                      done: fullAccess, action: (fullAccess || !keyboardAdded) ? nil : ("Open Settings", openSettings))
             SetupRow(n: 3, title: "Speech model", detail: session.parakeetReady ? "Parakeet, on device"
-                        : (session.running ? session.asrStatus.replacingOccurrences(of: "Speech model: ", with: "")
-                            : "Downloads once (0.6 GB) when you start Phonon"),
+                        : (session.running || session.asrStatus.hasPrefix("Speech model: downloading")
+                            ? session.asrStatus.replacingOccurrences(of: "Speech model: ", with: "")
+                            : "Downloads once (442 MB) when you start Phonon"),
                      done: session.parakeetReady, action: nil)
         }
     }
@@ -344,42 +454,6 @@ struct HomeView: View {
 
     private func openSettings() {
         if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
-    }
-
-    // MARK: writing mode
-
-    private var modeCard: some View {
-        Card(title: "Writing mode") {
-            ForEach(WritingMode.allCases) { m in
-                Button {
-                    UISelectionFeedbackGenerator().selectionChanged()
-                    session.mode = m.rawValue
-                } label: {
-                    HStack(spacing: 12) {
-                        Image(systemName: m.symbol).frame(width: 22)
-                            .foregroundStyle(session.mode == m.rawValue ? Ember.ember : Ember.mute)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(m.title).font(.system(size: 15, weight: .medium))
-                            Text(m.blurb).font(.system(size: 12)).foregroundStyle(Ember.mute)
-                        }
-                        Spacer()
-                        if session.mode == m.rawValue {
-                            Image(systemName: "checkmark").font(.system(size: 13, weight: .bold)).foregroundStyle(Ember.ember)
-                        }
-                    }
-                    .padding(.vertical, 6)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-            }
-            Toggle(isOn: $session.useRefiner) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Clean up with the Phonon model").font(.system(size: 15, weight: .medium))
-                    Text("Off: you get the raw transcript.").font(.system(size: 12)).foregroundStyle(Ember.mute)
-                }
-            }
-            .padding(.top, 4)
-        }
     }
 
     // MARK: history
@@ -496,6 +570,7 @@ private final class PreviewHost: KeyboardHost {
     func cancelDictation() {}
     func undoDictation() {}
     func openApp() {}
+    func startViaApp() {}
 }
 
 struct KeyboardPreview: View {

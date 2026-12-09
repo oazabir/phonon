@@ -32,7 +32,7 @@ also include the DMG for direct installation. To build from source instead, use
   when you correct yourself.
 - **Data:** 76,960 transcripts of public audio and synthetic dictations, each rewritten by DeepSeek
   following a written spec, in four writing modes (casual, formal, prompt, minimal). No personal dictation
-  went into it. The pipeline is in `ml/`.
+  went into it. The pipeline is in [Infatoshi/phonon-research](https://github.com/Infatoshi/phonon-research) under `ml/`.
 - **Mode:** picked from the app you dictate into: casual in chat apps (Slack, Teams, Discord), formal in email, prompt in
   AI assistants and terminals, minimal everywhere else.
 - **Speed:** both models work while you talk, so at key-up only the last seconds are left. The refiner runs
@@ -83,6 +83,9 @@ where Right Alt types characters) the first time that key is pressed.
 **Writing mode** in the tray menu (Windows and Linux) picks how the refiner rewrites every
 dictation: Minimal (the default, only cleans up), Casual, Formal or Prompt. It applies from
 the next dictation and is saved as `writing_mode.txt` in the data folder.
+`"compute"` in the data folder's `settings.json` (Windows and Linux) picks where correction runs from the
+next start: `auto` (the default: GPU when one is fast enough, else CPU), `cpu`, `vulkan` or `cuda`; a forced GPU
+that fails still ends on the CPU. `phonon-win.exe info` shows the setting and the path the last start took.
 
 ```
 phonon-win.exe info      # what first run downloads, and what is installed
@@ -108,7 +111,8 @@ dictation key from the kernel, which works under Wayland where apps get no globa
 with a virtual Control-V, putting your clipboard back afterwards. Terminals paste with Control-Shift-V, so in a
 terminal the text stays on the clipboard. Phonon does nothing while the screen is locked.
 
-First run downloads the same 1.6 GB as Windows, into `~/.local/share/phonon`. Hold **Right Ctrl** to dictate;
+First run downloads the same 1.6 GB as Windows, into `~/.local/share/phonon`. As on Windows, correction runs
+on an NVIDIA, AMD or Intel GPU through Vulkan when it decodes fast enough, otherwise on the CPU. Hold **Right Ctrl** to dictate;
 `PHONON_HOTKEY` takes the Windows key names. Without the package, `phonon setup` prints the one-time rule to
 install.
 
@@ -283,15 +287,15 @@ crates/phonon-cli/     the phonon command: app launcher, doctor, bench, data too
 crates/phonon-hotkey/  hold-to-talk and tap-to-toggle, shared by macOS and Windows
 crates/phonon-win/     Windows tray app, keyboard hook, WASAPI capture, insertion
 crates/phonon-mine/    source-identifier extraction for vocabulary mining
-bar/                   SwiftPM macOS app: Home, History, Dictionary, Settings, capsule
+macos/                 SwiftPM macOS app: Home, History, Dictionary, Settings, capsule
 sidecar/               speech recognition and correction servers (Python, run by uv)
 prompts/               correction prompt
 assets/                startup clip, English word list, recording cues
-ml/                    refiner training and evaluation pipeline (runs on a GPU box)
-tools/                 vocabulary-mining research tools
-tools/dev/             developer benchmarks that call cloud APIs; not part of the app
-website/               phonon.sh
 ```
+
+The phonon.sh landing page lives in [Infatoshi/phonon-website](https://github.com/Infatoshi/phonon-website).
+Refiner training, vocabulary-mining research tools, benchmarks and roofline tables live in
+[Infatoshi/phonon-research](https://github.com/Infatoshi/phonon-research).
 
 ## License
 

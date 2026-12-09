@@ -37,7 +37,7 @@ import kotlin.concurrent.thread
  * Parakeet and refines with the LFM3-1.7B GGUF through llama.cpp, all in this process, then commits the text.
  * The models are downloaded on first use (ModelFetch); each loads as soon as its files are verified.
  *
- * Debug broadcasts (adb shell am broadcast -p ai.phonon.keyboard -a ACTION ...):
+ * Debug broadcasts, debuggable builds only (adb shell am broadcast -p ai.phonon.keyboard -a ACTION ...):
  *   ai.phonon.keyboard.REFINE  --es text "..." [--es mode minimal] [--ez commit true]
  *   ai.phonon.keyboard.WAV     --es path /sdcard/Android/data/ai.phonon.keyboard/files/x.wav  (stands in for a hold)
  *   ai.phonon.keyboard.STATUS
@@ -47,12 +47,14 @@ class PhononIME : InputMethodService() {
     private lateinit var worker: Handler
     @Volatile private var refiner: Refiner? = null
     @Volatile private var asr: Asr? = null
-    /** The writing mode chosen in the app (WritingModes, default minimal), read for every dictation. */
-    private val mode: String get() = WritingModes.get(this)
+    /** The writing mode follows the app currently in focus, defaulting to minimal when unknown. */
+    private val mode: String get() = WritingModes.forPackage(currentInputEditorInfo?.packageName)
     private var bar: TalkBar? = null
     private var cancel: View? = null
     private var keys: KeyPanel? = null
     private var micView: View? = null
+    /** A debuggable build: only then may a log line name the host app and the field's input type (Privacy). */
+    private val debug by lazy { Privacy.debuggable(this) }
 
     /** The talk bar's state, as on the iPhone: at rest, listening (held, or latched on by a tap) or writing. */
     private enum class Phase { READY, LISTENING, WORKING }
@@ -66,9 +68,12 @@ class PhononIME : InputMethodService() {
 
     // mic capture
     @Volatile private var recording = false
+    /** The field's text before the cursor when the current dictation started (null: none or no field). */
+    private var dictationBefore: String? = null
     private var recThread: Thread? = null
     private val pcm = java.io.ByteArrayOutputStream()
 
+    private val debugReceivers = mutableListOf<BroadcastReceiver>()
     private val receiver = object : BroadcastReceiver() {
         override fun onReceive(c: Context, i: Intent) {
             when (i.action) {
@@ -81,16 +86,17 @@ class PhononIME : InputMethodService() {
                         val t = SystemClock.elapsedRealtime()
                         val (out, json) = correct(text, m)
                         val ms = SystemClock.elapsedRealtime() - t
-                        Log.i(TAG, "REFINE total_ms=$ms ${Mem.snapshot()} out=\"$out\" $json")
+                        Log.i(TAG, "REFINE total_ms=$ms ${Mem.snapshot()} out_chars=${out.length} ${Privacy.refineStats(json)}")
                         if (commit) main.post { commitResult(out, t, "refine") }
                     }
                 }
                 ACTION_WAV -> {
                     val path = i.getStringExtra("path") ?: return
                     val tUp = SystemClock.elapsedRealtime()  // the simulated key-up
+                    val password = Privacy.isPassword(currentInputEditorInfo?.inputType ?: 0)
                     worker.post {
                         val samples = try { Wav.read(path) } catch (e: Throwable) { Log.e(TAG, "WAV read", e); return@post }
-                        process(samples, tUp, "wav")
+                        process(samples, tUp, "wav", password = password)
                     }
                 }
                 ACTION_STATUS -> Log.i(TAG, "STATUS asr=${asr != null} refiner=${refiner != null} ${Mem.snapshot()}")
@@ -102,7 +108,14 @@ class PhononIME : InputMethodService() {
         super.onCreate()
         worker = Handler(HandlerThread("phonon-engines").apply { start() }.looper)
         val f = IntentFilter().apply { addAction(ACTION_REFINE); addAction(ACTION_WAV); addAction(ACTION_STATUS) }
-        if (Build.VERSION.SDK_INT >= 33) registerReceiver(receiver, f, RECEIVER_EXPORTED) else registerReceiver(receiver, f)
+        // debuggable builds only, never reachable from other installed apps on Android 13+ (Privacy.debugReceivers)
+        for (spec in Privacy.debugReceivers(debug, Build.VERSION.SDK_INT)) {
+            val r = object : BroadcastReceiver() { override fun onReceive(c: Context, i: Intent) = receiver.onReceive(c, i) }
+            if (Build.VERSION.SDK_INT >= 33)
+                registerReceiver(r, f, spec.permission, null, if (spec.exported) RECEIVER_EXPORTED else RECEIVER_NOT_EXPORTED)
+            else registerReceiver(r, f, spec.permission, null)
+            debugReceivers += r
+        }
         Log.i(TAG, "IME_CREATE ${Mem.snapshot()}")
         ModelFetch.addListener(onModels)
         ModelFetch.start(this)
@@ -137,7 +150,7 @@ class PhononIME : InputMethodService() {
         if (refiner != null) {  // warm-up, as on iOS: caches the minimal-mode prompt head
             val t = SystemClock.elapsedRealtime()
             val json = refiner!!.refine("warm up", "minimal")
-            Log.i(TAG, "WARMUP $json")  // ImeE2ETest waits for " WARMUP {"
+            Log.i(TAG, "WARMUP ${Privacy.refineStats(json)}")  // ImeE2ETest waits for " WARMUP {"
             Log.i(TAG, "WARMUP_MS ${SystemClock.elapsedRealtime() - t}")
         }
         main.post { setStatus("ready: asr=${asr != null} refiner=${refiner != null}") }
@@ -160,7 +173,7 @@ class PhononIME : InputMethodService() {
 
     override fun onDestroy() {
         ModelFetch.removeListener(onModels)
-        unregisterReceiver(receiver)
+        debugReceivers.forEach { unregisterReceiver(it) }
         super.onDestroy()
     }
 
@@ -186,7 +199,7 @@ class PhononIME : InputMethodService() {
     /** Each time the keyboard opens: retries a download that failed (a running or finished one is left alone). */
     override fun onStartInputView(info: android.view.inputmethod.EditorInfo?, restarting: Boolean) {
         super.onStartInputView(info, restarting)
-        Log.i(TAG, "INPUT_VIEW app=${info?.packageName} inputType=0x${Integer.toHexString(info?.inputType ?: 0)}")
+        Log.i(TAG, "INPUT_VIEW ${Privacy.field(info?.packageName, info?.inputType ?: 0, debug)}")
         if (ModelFetch.state.error != null) ModelFetch.start(this)
         keys?.reset()
         bar?.animate = !lowPower()
@@ -235,8 +248,13 @@ class PhononIME : InputMethodService() {
         main.postDelayed({ if (flashId == id) { flashText = null; paintBar() } }, 2000)
     }
 
-    /** Runs on the worker thread: ASR, refine, then commit on the main thread. */
-    private fun process(samples: FloatArray, tUp: Long, source: String, gen: Int = generation) {
+    /** Runs on the worker thread: ASR, refine, then commit on the main thread. A [password] field's transcript skips
+     *  the dictionary and the refiner and is committed as heard. [before] is the field's text before the cursor
+     *  when the dictation started (the refiner's Before-cursor line). */
+    private fun process(
+        samples: FloatArray, tUp: Long, source: String, gen: Int = generation, password: Boolean = false,
+        before: String? = null,
+    ) {
         val a = asr ?: run {
             Log.w(TAG, "ASR not loaded")
             main.post { setPhase(Phase.READY); flash("The speech model is not ready yet") }
@@ -246,10 +264,10 @@ class PhononIME : InputMethodService() {
         val t0 = SystemClock.elapsedRealtime()
         val raw = a.transcribe(samples)
         val t1 = SystemClock.elapsedRealtime()
-        val (text, json) = correct(raw, mode)
+        val (text, json) = if (password) raw to null else correct(raw, mode, before)
         val t2 = SystemClock.elapsedRealtime()
         Log.i(TAG, "PIPELINE source=$source audio_ms=${samples.size / 16} asr_ms=${t1 - t0} refine_ms=${t2 - t1} " +
-            "raw=\"$raw\" refined=${json ?: "null"} ${Mem.snapshot()}")
+            "password=$password raw_chars=${raw.length} refined=${Privacy.refineStats(json)} ${Mem.snapshot()}")
         main.post {
             if (gen != generation) { Log.i(TAG, "E2E source=$source cancelled"); return@post }
             commitResult(text, tUp, source)
@@ -284,7 +302,7 @@ class PhononIME : InputMethodService() {
      * corrections, the refiner with the dictionary's vocabulary line, then the shared output stage. Returns the text
      * and the refiner's JSON (null without a refiner). An empty dictionary leaves every step as it was.
      */
-    private fun correct(raw: String, m: String): Pair<String, String?> {
+    private fun correct(raw: String, m: String, before: String? = null): Pair<String, String?> {
         val d = dictionary()
         val prepared = d.prepare(raw)
         val r = refiner
@@ -292,7 +310,10 @@ class PhononIME : InputMethodService() {
         // already writes "1. ... 2. ..." for dictated steps (Galaxy A16 5G, Test Lab 2026-11-08).
         if (r == null) return LineBreaks.apply(d.applyExact(prepared.text), m) to null
         if (raw.isEmpty()) return raw to null
-        val json = r.refine(prepared.text, m, prepared.vocabLine)
+        // the refiner's prompt (RefinerPrompt): the vocabulary line, and with text before the cursor its
+        // Before-cursor line and the join rule on the user turn
+        val json = r.refine(RefinerPrompt.userTurn(prepared.text, before), m,
+            RefinerPrompt.systemTail(prepared.vocab, null, before))
         return refinedText(json, raw, prepared, d) to json
     }
 
@@ -322,16 +343,17 @@ class PhononIME : InputMethodService() {
         val bound = currentInputStarted && (currentInputEditorInfo?.inputType ?: InputType.TYPE_NULL) != InputType.TYPE_NULL
         val ok = (ic?.commitText(text, 1) ?: false) && bound
         Log.i(TAG, "E2E source=$source key_up_to_commit_ms=${SystemClock.elapsedRealtime() - tUp} committed=$ok " +
-            "bound=$bound text=\"$text\"")
+            "bound=$bound chars=${text.length}")
         if (ok) {
-            // what the field now holds before the cursor, read through the same connection: proof the text landed in
-            // apps whose fields a test cannot read (ImeE2ETest's Messages check)
-            val back = ic?.getTextBeforeCursor(text.length + 40, 0)?.toString()
-            Log.i(TAG, "E2E_READBACK app=${currentInputEditorInfo?.packageName} landed=${back?.endsWith(text) == true} " +
-                "before=\"${back?.replace("\n", "\\n")}\"")
+            // whether the field now ends with the text before the cursor, read through the same connection: proof the
+            // text landed in apps whose fields a test cannot read (ImeE2ETest's Messages check); only the verdict is logged
+            val back = ic?.getTextBeforeCursor(text.length, 0)?.toString()
+            val info = currentInputEditorInfo
+            Log.i(TAG, "E2E_READBACK ${Privacy.field(info?.packageName, info?.inputType ?: 0, debug)} " +
+                "landed=${back?.endsWith(text) == true}")
         }
-        setPhase(Phase.READY)
         val words = text.split(Regex("\\s+")).count { it.isNotEmpty() }
+        setPhase(Phase.READY)
         flash(when {
             words == 0 -> "Didn't catch that"
             !ok -> "No text field here"
@@ -345,6 +367,10 @@ class PhononIME : InputMethodService() {
             flash("Open Phonon once to allow the microphone"); return false
         }
         pcm.reset()
+        // the field's text before the cursor as the dictation starts, for the refiner's Before-cursor line (never a
+        // password field's)
+        dictationBefore = if (Privacy.isPassword(currentInputEditorInfo?.inputType ?: 0)) null
+            else currentInputConnection?.getTextBeforeCursor(RefinerPrompt.BEFORE_READ_CHARS, 0)?.toString()
         recording = true
         setPhase(Phase.LISTENING)
         val feed = micFeed()
@@ -460,7 +486,9 @@ class PhononIME : InputMethodService() {
         for (s in samples) peak = maxOf(peak, kotlin.math.abs(s))
         Log.i(TAG, "MIC_UP samples=${samples.size} peak=$peak")
         val gen = generation
-        worker.post { process(samples, tUp, "mic", gen) }
+        val password = Privacy.isPassword(currentInputEditorInfo?.inputType ?: 0)
+        val before = dictationBefore
+        worker.post { process(samples, tUp, "mic", gen, password, before) }
     }
 
     // ---------- keyboard view ----------
@@ -582,7 +610,7 @@ class PhononIME : InputMethodService() {
     private val keyHost = object : KeyPanel.Host {
         override fun type(s: String) {
             currentInputConnection?.commitText(s, 1)
-            Log.i(TAG, "KEY $s")
+            Log.i(TAG, "KEY ${Privacy.keyName(s, typesText = true)}")
         }
 
         override fun deleteBackward() {

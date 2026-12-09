@@ -14,10 +14,10 @@ pub const ASR_MODEL_ID: &str = "Infatoshi/phonon-asr-parakeet-tdt-0.6b-v2-onnx";
 pub const ASR_MODEL_REVISION: &str = "76fbda42bfcf7be26cca2488f8fe38ea4328f755";
 /// Phonon's public refiner; the repository is the macOS constant.
 pub use phonon_llm::POLISH_MODEL_ID;
-/// The revision Windows and Linux fetch: the 1.0 upload, which their builds were tested with. macOS 1.0.1 pins
-/// a later revision of the same repository (`phonon_llm::POLISH_MODEL_REVISION`); move this one when the
-/// Windows and Linux builds are retested with it.
-pub const POLISH_MODEL_REVISION: &str = "2b0ab74bee7ab7cf364695bbe44f64ce4c47439e";
+/// The revision Windows and Linux fetch: the Phonon 1.1 refiner (en_v6_avg), the same commit and GGUF as
+/// macOS (`phonon_llm::POLISH_MODEL_REVISION`) and Android. Their prompt has no On-screen or Before-cursor
+/// line: they have neither text (`phonon_llm::refiner_prompt`).
+pub const POLISH_MODEL_REVISION: &str = "2a2f6ef99da599e7db244905faf7da77ce3755d1";
 /// The GGUF file name inside the correction model directory.
 pub const POLISH_GGUF: &str = "phonon-refiner-1.7b-Q4_K_S-e4.gguf";
 
@@ -74,16 +74,18 @@ pub const SHERPA_RUNTIME: Component = Component {
     sentinel: "bin/sherpa-onnx-offline",
 };
 
-/// The pinned Ubuntu CPU release is a tar.gz, not a zip.
+/// The pinned Ubuntu Vulkan release (a tar.gz): every CPU backend of the CPU release plus
+/// libggml-vulkan.so, loaded at run time. Without a Vulkan driver (libvulkan.so.1 and an ICD)
+/// that library does not load and the server runs on the CPU exactly as the CPU release did.
 #[cfg(target_os = "linux")]
 pub const LLAMA_RUNTIME: Component = Component {
-    dir: "runtime/llama-b12132-linux-x64",
+    dir: "runtime/llama-b12132-linux-vulkan-x64",
     label: "correction runtime",
     assets: &[Asset {
-        name: "llama-ubuntu-x64.tar.gz",
-        url: "https://github.com/ggml-org/llama.cpp/releases/download/b12132/llama-b12132-bin-ubuntu-x64.tar.gz",
-        sha256: "8741ab42ede58f3bc3a20f523c50fff8cf6e750373021b0627603f378f2cd78e",
-        bytes: 23_083_703,
+        name: "llama-ubuntu-vulkan-x64.tar.gz",
+        url: "https://github.com/ggml-org/llama.cpp/releases/download/b12132/llama-b12132-bin-ubuntu-vulkan-x64.tar.gz",
+        sha256: "ff02b3e3535b0b195d846846ff8a88175bf938a5c0415fb562a7587004756109",
+        bytes: 35_887_664,
     }],
     unpack: Unpack::Archive { strip_to: "llama-b12132" },
     sentinel: "llama-server",
@@ -135,13 +137,13 @@ pub const ASR_MODEL: Component = Component {
 /// The Phonon refiner (fine-tuned LFM3-1.7B), Q4_K_S with 4-bit embeddings and head: the same file the iPhone
 /// and Android builds run.
 pub const POLISH_MODEL: Component = Component {
-    dir: "models/phonon-refiner-1.7b-2b0ab74",
+    dir: "models/phonon-refiner-1.7b-2a2f6ef",
     label: "correction model",
     assets: &[Asset {
         name: POLISH_GGUF,
-        url: "https://huggingface.co/Infatoshi/phonon-refiner-1.7b/resolve/2b0ab74bee7ab7cf364695bbe44f64ce4c47439e/phonon-refiner-1.7b-Q4_K_S-e4.gguf",
-        sha256: "059e6e503c6c2ec50cb61a39bd0d556fb6d946bb58e965fb9ddb8b0176dfc6cd",
-        bytes: 988_453_696,
+        url: "https://huggingface.co/Infatoshi/phonon-refiner-1.7b/resolve/2a2f6ef99da599e7db244905faf7da77ce3755d1/phonon-refiner-1.7b-Q4_K_S-e4.gguf",
+        sha256: "045581797a659425708fce1c100d1db313597064278537e85b6cd46e3a110e68",
+        bytes: 988_453_504,
     }],
     unpack: Unpack::None,
     sentinel: POLISH_GGUF,
@@ -153,12 +155,23 @@ pub const ALL: &[Component] = &[SHERPA_RUNTIME, LLAMA_RUNTIME, ASR_MODEL, POLISH
 
 /// Data folders of earlier versions that `fetch::ensure_all` removes once the
 /// current components are in place: the stock Parakeet export (replaced by
-/// N8avg) and, on Windows, the CPU-only llama.cpp runtime (replaced by the
-/// Vulkan build, which carries the same CPU backends).
+/// N8avg), earlier refiners (replaced by the 1.1 refiner) and, on Windows,
+/// the CPU-only llama.cpp runtime (replaced by the Vulkan build, which carries
+/// the same CPU backends).
 #[cfg(windows)]
-pub const SUPERSEDED: &[&str] = &["runtime/llama-b12132", "models/parakeet-tdt-0.6b-v2-int8"];
+pub const SUPERSEDED: &[&str] = &[
+    "runtime/llama-b12132",
+    "models/parakeet-tdt-0.6b-v2-int8",
+    "models/phonon-refiner-1.7b-2b0ab74",
+    "models/phonon-refiner-1.7b-f5e269a",
+];
 #[cfg(not(windows))]
-pub const SUPERSEDED: &[&str] = &["models/parakeet-tdt-0.6b-v2-int8"];
+pub const SUPERSEDED: &[&str] = &[
+    "runtime/llama-b12132-linux-x64",
+    "models/parakeet-tdt-0.6b-v2-int8",
+    "models/phonon-refiner-1.7b-2b0ab74",
+    "models/phonon-refiner-1.7b-f5e269a",
+];
 
 /// Total first-run download in bytes.
 pub fn total_bytes() -> u64 {

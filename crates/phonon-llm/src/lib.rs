@@ -19,6 +19,7 @@ pub mod linebreak;
 pub mod numpass;
 pub mod opener;
 mod paths;
+pub mod refiner_prompt;
 pub mod sentence_case;
 
 use anyhow::{bail, Context, Result};

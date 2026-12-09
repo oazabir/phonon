@@ -1,10 +1,11 @@
 //! `settings.json` in the data root: the settings window's file, read by the
 //! engine at each dictation.
 //!
-//! The keys are the Mac's (bar/Sources/AppData.swift `NativeSettings.CodingKeys`)
+//! The keys are the Mac's (macos/Sources/AppData.swift `NativeSettings.CodingKeys`)
 //! wherever the Mac has the setting, so the two files mean the same thing key for
 //! key: `shortcut_mode`, `writing_style`, `local_history`,
-//! `history_retention_days`, `clipboard_after_paste`, plus `launch_at_login`.
+//! `history_retention_days`, `clipboard_after_paste`, plus `launch_at_login` and
+//! `compute` (Windows and Linux only).
 //!
 //! Rules:
 //! - Unknown keys are kept: a write reads the file, changes one key and writes
@@ -24,6 +25,7 @@ use anyhow::{Context, Result};
 use serde_json::{Map, Value};
 
 use crate::paths;
+#[cfg(test)]
 use crate::polish::DEFAULT_MODE;
 
 pub const FILE: &str = "settings.json";
@@ -31,11 +33,15 @@ pub const FILE: &str = "settings.json";
 pub const CORRUPT_FILE: &str = "settings.json.corrupt";
 
 pub const SHORTCUT_MODE: &str = "shortcut_mode";
+#[cfg(test)]
 pub const WRITING_STYLE: &str = "writing_style";
 pub const LOCAL_HISTORY: &str = "local_history";
 pub const HISTORY_RETENTION_DAYS: &str = "history_retention_days";
 pub const CLIPBOARD_AFTER_PASTE: &str = "clipboard_after_paste";
 pub const LAUNCH_AT_LOGIN: &str = "launch_at_login";
+/// Which compute paths correction may use: "auto" (the default: tuned CUDA,
+/// Vulkan, CPU), "cpu", "vulkan" or "cuda" (`polish::Compute`). Read at start.
+pub const COMPUTE: &str = "compute";
 
 /// The legacy one-setting files.
 pub const LEGACY_HOTKEY: &str = "hotkey.txt";
@@ -45,9 +51,8 @@ pub const LEGACY_HISTORY: &str = "history.txt";
 /// The default dictation key's setting name.
 pub const DEFAULT_SHORTCUT: &str = "rightctrl";
 
-/// The keys the settings window and the tray offer, as (setting name, label).
-/// Linux reads evdev, which has no Ctrl+Space chord.
-#[cfg(windows)]
+/// The keys the settings window and the tray offer, as (setting name, label). Any other key or
+/// chord can be recorded in the settings window or written by hand (`shortcut::Shortcut::parse`).
 pub const SHORTCUTS: &[(&str, &str)] = &[
     ("rightctrl", "Right Ctrl"),
     ("rightalt", "Right Alt"),
@@ -56,14 +61,14 @@ pub const SHORTCUTS: &[(&str, &str)] = &[
     ("capslock", "Caps Lock"),
     ("f13", "F13"),
 ];
-#[cfg(not(windows))]
-pub const SHORTCUTS: &[(&str, &str)] = &[
-    ("rightctrl", "Right Ctrl"),
-    ("rightalt", "Right Alt"),
-    ("rightshift", "Right Shift"),
-    ("capslock", "Caps Lock"),
-    ("f13", "F13"),
-];
+
+/// A setting name as the keyboard prints it ("ctrl+shift+d" is "Ctrl+Shift+D"); a name that
+/// does not parse reads as the default key, which is what the hook falls back to.
+pub fn shortcut_label(name: &str) -> String {
+    crate::shortcut::Shortcut::parse(name)
+        .map(|shortcut| shortcut.label())
+        .unwrap_or_else(|_| "Right Ctrl".into())
+}
 
 /// The retention choices the Mac offers (0 keeps history until it is cleared).
 pub const RETENTION_CHOICES: [u32; 4] = [0, 7, 30, 90];
@@ -71,10 +76,9 @@ pub const RETENTION_CHOICES: [u32; 4] = [0, 7, 30, 90];
 /// settings.json `clipboard_after_paste`, the Mac's values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClipboardAfterPaste {
-    /// The dictation stays on the clipboard.
+    /// The dictation stays on the clipboard. The default, matching the Mac.
     Dictation,
-    /// What was copied before comes back once the paste has landed. The
-    /// Windows and Linux default, as before this setting existed.
+    /// What was copied before comes back once the paste has landed.
     Restore,
 }
 
@@ -181,8 +185,8 @@ impl Settings {
             .or_else(|| self.legacy_shortcut.clone())
     }
 
-    /// The refiner mode for the next dictation. The Mac's "app" (follow the
-    /// focused app) cannot be honoured here yet and means minimal.
+    /// Legacy setting reader (writing mode now follows the focused app).
+    #[cfg(test)]
     pub fn writing_style(&self) -> &'static str {
         match self.string(WRITING_STYLE) {
             Some(text) => crate::mode::parse(text).unwrap_or(DEFAULT_MODE),
@@ -190,12 +194,12 @@ impl Settings {
         }
     }
 
-    /// Local history; off unless turned on, as on the Mac.
+    /// Local history; on by default, matching the Mac.
     pub fn local_history(&self) -> bool {
         match self.map.get(LOCAL_HISTORY) {
             Some(Value::Bool(on)) => *on,
-            Some(_) => false,
-            None => self.legacy_history.unwrap_or(false),
+            Some(_) => true,
+            None => self.legacy_history.unwrap_or(true),
         }
     }
 
@@ -208,11 +212,18 @@ impl Settings {
             .unwrap_or(0)
     }
 
-    /// What the clipboard holds after a paste; `Restore` unless set.
+    /// What the clipboard holds after a paste; `Dictation` unless set, matching the Mac.
     pub fn clipboard_after_paste(&self) -> ClipboardAfterPaste {
         self.string(CLIPBOARD_AFTER_PASTE)
             .and_then(ClipboardAfterPaste::parse)
-            .unwrap_or(ClipboardAfterPaste::Restore)
+            .unwrap_or(ClipboardAfterPaste::Dictation)
+    }
+
+    /// Which compute paths correction may use; `Auto` unless set to a known value.
+    pub fn compute(&self) -> crate::polish::Compute {
+        self.string(COMPUTE)
+            .and_then(crate::polish::Compute::parse)
+            .unwrap_or(crate::polish::Compute::Auto)
     }
 
     /// The saved launch-at-login choice. The operating system's own state
@@ -308,16 +319,10 @@ pub fn record_engine_in(root: &Path, text: &str) {
     }
 }
 
-/// Record where the engine that just passed its startup check runs.
-pub fn record_engine(device: crate::polish::Device) {
-    let place = match device {
-        crate::polish::Device::Gpu => "the GPU",
-        crate::polish::Device::Cpu => "the CPU",
-    };
-    record_engine_in(
-        &paths::data_root(),
-        &format!("Speech recognition on the CPU, correction on {place}"),
-    )
+/// Record where the engine runs: after its startup check, and again when a
+/// mid-session fallback moved correction to the CPU.
+pub fn record_engine(route: &crate::polish::Route) {
+    record_engine_in(&paths::data_root(), &route.status())
 }
 
 pub fn engine_status_in(root: &Path) -> Option<String> {
@@ -346,9 +351,9 @@ mod tests {
         let s = Settings::load_in(&root);
         assert_eq!(s.shortcut(), None);
         assert_eq!(s.writing_style(), "minimal");
-        assert!(!s.local_history());
+        assert!(s.local_history());
         assert_eq!(s.history_retention_days(), 0);
-        assert_eq!(s.clipboard_after_paste(), ClipboardAfterPaste::Restore);
+        assert_eq!(s.clipboard_after_paste(), ClipboardAfterPaste::Dictation);
         assert_eq!(s.launch_at_login(), None);
         assert!(!root.join(FILE).exists(), "reading writes nothing");
         let _ = std::fs::remove_dir_all(&root);
@@ -359,24 +364,24 @@ mod tests {
         let root = scratch("round");
         set_in(&root, SHORTCUT_MODE, "capslock".into()).unwrap();
         set_in(&root, WRITING_STYLE, "formal".into()).unwrap();
-        set_in(&root, LOCAL_HISTORY, true.into()).unwrap();
+        set_in(&root, LOCAL_HISTORY, false.into()).unwrap();
         set_in(&root, HISTORY_RETENTION_DAYS, 30.into()).unwrap();
-        set_in(&root, CLIPBOARD_AFTER_PASTE, "dictation".into()).unwrap();
+        set_in(&root, CLIPBOARD_AFTER_PASTE, "restore".into()).unwrap();
         set_in(&root, LAUNCH_AT_LOGIN, false.into()).unwrap();
         let s = Settings::load_in(&root);
         assert_eq!(s.shortcut().as_deref(), Some("capslock"));
         assert_eq!(s.writing_style(), "formal");
-        assert!(s.local_history());
+        assert!(!s.local_history());
         assert_eq!(s.history_retention_days(), 30);
-        assert_eq!(s.clipboard_after_paste(), ClipboardAfterPaste::Dictation);
+        assert_eq!(s.clipboard_after_paste(), ClipboardAfterPaste::Restore);
         assert_eq!(s.launch_at_login(), Some(false));
         let raw: Value =
             serde_json::from_str(&std::fs::read_to_string(root.join(FILE)).unwrap()).unwrap();
         assert_eq!(raw["shortcut_mode"], "capslock");
         assert_eq!(raw["writing_style"], "formal");
-        assert_eq!(raw["local_history"], true);
+        assert_eq!(raw["local_history"], false);
         assert_eq!(raw["history_retention_days"], 30);
-        assert_eq!(raw["clipboard_after_paste"], "dictation");
+        assert_eq!(raw["clipboard_after_paste"], "restore");
         assert_eq!(raw["launch_at_login"], false);
         // no staging file left behind
         let names: Vec<_> = std::fs::read_dir(&root)
@@ -437,9 +442,9 @@ mod tests {
         let s = Settings::load_in(&root);
         // the Mac's "follow the app" is not available here: minimal
         assert_eq!(s.writing_style(), "minimal");
-        assert!(!s.local_history());
+        assert!(s.local_history());
         assert_eq!(s.history_retention_days(), 0);
-        assert_eq!(s.clipboard_after_paste(), ClipboardAfterPaste::Restore);
+        assert_eq!(s.clipboard_after_paste(), ClipboardAfterPaste::Dictation);
         assert_eq!(s.shortcut(), None);
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -451,22 +456,22 @@ mod tests {
         let s = Settings::load_in(&root);
         assert_eq!(s.shortcut().as_deref(), Some("f13"));
         assert_eq!(s.writing_style(), "minimal");
-        assert!(!s.local_history());
+        assert!(s.local_history());
 
         std::fs::write(root.join(LEGACY_MODE), "Casual\n").unwrap();
         assert_eq!(Settings::load_in(&root).writing_style(), "casual");
 
-        std::fs::write(root.join(LEGACY_HISTORY), "on\n").unwrap();
-        assert!(Settings::load_in(&root).local_history());
+        std::fs::write(root.join(LEGACY_HISTORY), "off\n").unwrap();
+        assert!(!Settings::load_in(&root).local_history());
         assert!(
             !root.join(FILE).exists(),
             "migration reads, it does not write"
         );
 
         // a key in settings.json wins over its legacy file; other keys still fall back
-        set_in(&root, LOCAL_HISTORY, false.into()).unwrap();
+        set_in(&root, LOCAL_HISTORY, true.into()).unwrap();
         let s = Settings::load_in(&root);
-        assert!(!s.local_history());
+        assert!(s.local_history());
         assert_eq!(s.writing_style(), "casual");
         assert_eq!(s.shortcut().as_deref(), Some("f13"));
         set_in(&root, SHORTCUT_MODE, "rightalt".into()).unwrap();
@@ -504,6 +509,26 @@ mod tests {
     }
 
     #[test]
+    fn compute_is_auto_unless_set_to_a_known_path() {
+        use crate::polish::Compute;
+        let root = scratch("compute");
+        assert_eq!(Settings::load_in(&root).compute(), Compute::Auto);
+        for (value, compute) in [
+            ("cpu", Compute::Cpu),
+            ("Vulkan", Compute::Vulkan),
+            ("cuda", Compute::Cuda),
+            ("auto", Compute::Auto),
+            ("gpu", Compute::Auto),
+        ] {
+            set_in(&root, COMPUTE, value.into()).unwrap();
+            assert_eq!(Settings::load_in(&root).compute(), compute, "{value}");
+        }
+        set_in(&root, COMPUTE, Value::Bool(true)).unwrap();
+        assert_eq!(Settings::load_in(&root).compute(), Compute::Auto);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn the_watch_sees_a_write() {
         let root = scratch("watch");
         let mut watch = Watch::of(FILE);
@@ -518,8 +543,14 @@ mod tests {
     #[test]
     fn the_offered_shortcuts_resolve_on_this_platform() {
         assert_eq!(SHORTCUTS[0].0, DEFAULT_SHORTCUT);
-        for (name, _) in SHORTCUTS {
-            assert!(!name.is_empty());
+        for (name, label) in SHORTCUTS {
+            assert_eq!(shortcut_label(name), *label);
+            assert_eq!(
+                crate::shortcut::Shortcut::parse(name).unwrap().canonical(),
+                *name
+            );
         }
+        assert_eq!(shortcut_label("ctrl+shift+d"), "Ctrl+Shift+D");
+        assert_eq!(shortcut_label("rihgtctrl"), "Right Ctrl");
     }
 }

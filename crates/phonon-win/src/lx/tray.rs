@@ -26,9 +26,6 @@ pub enum Command {
 struct PhononTray {
     status: String,
     recording: bool,
-    /// The writing mode the menu shows checked; the file in the data folder is
-    /// what dictations read.
-    mode: &'static str,
     commands: Sender<Command>,
     /// Local history as the menu shows it; the worker owns the files (`set_history`).
     history: bool,
@@ -37,6 +34,9 @@ struct PhononTray {
     /// only, whatever Keep history says, so a paste that went nowhere is never
     /// lost and nothing is written to disk. Gone when Phonon quits.
     last: Option<String>,
+    /// The dictation indicator's current frame (src/indicator.rs), shown in place of the icon;
+    /// `None` at rest.
+    frame: Option<ksni::Icon>,
 }
 
 impl PhononTray {
@@ -124,20 +124,6 @@ impl PhononTray {
     }
 }
 
-impl PhononTray {
-    /// Save a pick from the "Writing mode" submenu. A small file write, so it
-    /// happens right here in the menu callback and the next dictation sees it.
-    fn pick_mode(&mut self, index: usize) {
-        let Some(mode) = crate::mode::names().nth(index) else {
-            return;
-        };
-        match crate::mode::choose(mode) {
-            Ok(()) => self.mode = mode,
-            Err(error) => eprintln!("phonon: could not change the writing mode: {error:#}"),
-        }
-    }
-}
-
 impl ksni::Tray for PhononTray {
     fn id(&self) -> String {
         "phonon".into()
@@ -145,8 +131,14 @@ impl ksni::Tray for PhononTray {
     fn title(&self) -> String {
         "Phonon".into()
     }
+    fn icon_pixmap(&self) -> Vec<ksni::Icon> {
+        self.frame.iter().cloned().collect()
+    }
     fn icon_name(&self) -> String {
-        if self.recording {
+        // a host shows the named icon in preference to a pixmap, so name none while a frame shows
+        if self.frame.is_some() {
+            ""
+        } else if self.recording {
             "audio-input-microphone"
         } else {
             idle_icon()
@@ -164,7 +156,7 @@ impl ksni::Tray for PhononTray {
         let _ = self.commands.send(Command::Toggle);
     }
     fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
-        use ksni::menu::{RadioGroup, RadioItem, StandardItem, SubMenu};
+        use ksni::menu::StandardItem;
         let item = |label: &str, command: Command| {
             StandardItem {
                 label: label.into(),
@@ -193,24 +185,6 @@ impl ksni::Tray for PhononTray {
                 Command::Toggle,
             ),
             self.copy_last_item(),
-            SubMenu {
-                label: format!("Writing mode: {}", crate::mode::label(self.mode)),
-                submenu: vec![RadioGroup {
-                    selected: crate::mode::names()
-                        .position(|name| name == self.mode)
-                        .unwrap_or(0),
-                    select: Box::new(|t: &mut Self, index| t.pick_mode(index)),
-                    options: crate::mode::names()
-                        .map(|name| RadioItem {
-                            label: crate::mode::menu_label(name),
-                            ..Default::default()
-                        })
-                        .collect(),
-                }
-                .into()],
-                ..Default::default()
-            }
-            .into(),
             StandardItem {
                 label: "Settings\u{2026}".into(),
                 activate: Box::new(|_: &mut Self| crate::window::open()),
@@ -269,11 +243,11 @@ pub fn create(commands: Sender<Command>) {
     let tray = PhononTray {
         status: "starting".into(),
         recording: false,
-        mode: crate::mode::current(),
         commands,
         history: false,
         recent: Vec::new(),
         last: None,
+        frame: None,
     };
     // At login Phonon can start before the shell's tray host (Ubuntu's AppIndicator extension) is up;
     // without this the icon never appeared (Ubuntu 26.04 VM, 2026-11-06). ksni registers once the host appears.
@@ -285,6 +259,67 @@ pub fn create(commands: Sender<Command>) {
         }
     };
     let _ = HANDLE.set(Mutex::new(handle));
+    // the dictation indicator (src/indicator.rs): sleeps until the first key press
+    crate::indicator::start(crate::indicator::Sink {
+        size: || 32,
+        show: show_frame,
+        reduced_motion,
+    });
+}
+
+/// Put an indicator frame (straight-alpha RGBA, `size` square) in the tray, or with `None` the
+/// normal icon back. The tray protocol wants ARGB32 in network byte order.
+fn show_frame(rgba: Option<&[u8]>, size: u32) {
+    let frame = rgba.map(|rgba| ksni::Icon {
+        width: size as i32,
+        height: size as i32,
+        data: rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .flat_map(|p| [p[3], p[0], p[1], p[2]])
+            .collect(),
+    });
+    if let Some(Ok(guard)) = HANDLE.get().map(|h| h.lock()) {
+        if let Some(handle) = guard.as_ref() {
+            handle.update(move |t| t.frame = frame);
+        }
+    }
+}
+
+/// The desktop's animations setting where one can be read (GNOME's `enable-animations`, which GNOME
+/// Shell, Cinnamon and MATE follow); a desktop without it counts as animations on. The indicator
+/// calls this off its drawing thread, at start and at most once a minute after a dictation; a
+/// `gsettings` that does not answer within a second is killed and counts as animations on.
+fn reduced_motion() -> bool {
+    use std::io::Read;
+    use std::time::{Duration, Instant};
+    let Ok(mut child) = std::process::Command::new("gsettings")
+        .args(["get", "org.gnome.desktop.interface", "enable-animations"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    let deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+    let mut out = String::new();
+    if let Some(mut stdout) = child.stdout.take() {
+        let _ = stdout.read_to_string(&mut out);
+    }
+    out.trim() == "false"
 }
 
 pub fn set_status(text: &str) {
@@ -306,15 +341,6 @@ pub fn refresh() {
     if let Some(Ok(guard)) = HANDLE.get().map(|h| h.lock()) {
         if let Some(handle) = guard.as_ref() {
             handle.update(|_| {});
-        }
-    }
-}
-
-/// Show this writing mode checked (it may have changed in the settings window).
-pub fn set_mode(mode: &'static str) {
-    if let Some(Ok(guard)) = HANDLE.get().map(|h| h.lock()) {
-        if let Some(handle) = guard.as_ref() {
-            handle.update(move |t| t.mode = mode);
         }
     }
 }

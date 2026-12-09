@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Run a recorded meeting through the real engine's Gemma path and print counts and timings only.
 #
-#   PHONON_DATA_ROOT=<scratch root> scripts/gemma_gate_report.sh <meeting-folder> [reference.txt] [options]
+#   PHONON_DATA_DIR=<scratch root> scripts/gemma_gate_report.sh <meeting-folder> [reference.txt] [options]
 #
 # <scratch root> is a data root outside the repository whose runtime/llama-b12132-macos-arm64/ and
 # models/gemma-4-e2b-it-q4_0/ already hold the pinned llama.cpp and Gemma files (symlinks are

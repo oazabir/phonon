@@ -26,14 +26,14 @@ ln -sf <gguf folder>/gemma-4-E2B-it-Q4_0.gguf <gguf folder>/mmproj-gemma-4-E2B-i
   "$ROOT/models/gemma-4-e2b-it-q4_0/"
 # optional, saves the speech model's first-launch conversion: cp -cR "<Phonon data>/converted-models" "$ROOT/"
 tests/gemma_fixtures/make_synthetic.sh /tmp/phonon-gemma-synth
-PHONON_DATA_ROOT=$ROOT tests/gemma_fixtures/run_smoke.sh /tmp/phonon-gemma-synth
+PHONON_DATA_DIR=$ROOT tests/gemma_fixtures/run_smoke.sh /tmp/phonon-gemma-synth
 ```
 
 The engine's memory gate (`memory_gate_decision` in `crates/phonon-core/src/gemma.rs`) does not
 start a job at critical memory pressure, under 1 GB of reclaimable RAM, or with RAM plus usable
 swap under 3.6 GB; it then says "waiting for memory" in its log. Add `--no-memory-gate` to
 `run_smoke.sh` for a measurement that must not wait (`PHONON_GEMMA_MEMORY_GATE=off`).
-`PHONON_DATA_ROOT` moves the engine's and the sidecars' data folder; `phonon-audio` (terminal
+`PHONON_DATA_DIR` moves the engine's and the sidecars' data folder; `phonon-audio` (terminal
 recordings, microphone priority) still reads `~/Library/Application Support/Phonon`, which the
 engine's meeting and Gemma paths do not use.
 
@@ -74,7 +74,7 @@ as you would write them), into a file outside the repository, for example
 `~/Desktop/bangla_reference.txt`. Then:
 
 ```sh
-PHONON_DATA_ROOT=<scratch root> scripts/gemma_gate_report.sh \
+PHONON_DATA_DIR=<scratch root> scripts/gemma_gate_report.sh \
   ~/Library/Application\ Support/Phonon/Meetings/<meeting-id> ~/Desktop/bangla_reference.txt \
   --language bn --no-memory-gate
 ```

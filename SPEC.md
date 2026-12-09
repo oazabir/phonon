@@ -167,7 +167,7 @@ commits. There is no double-tap (removed 2026-11-09; `tap_to_toggle` from
 issue #34 is no longer read).
 
 A latched recording also stops on its own, so a stray tap cannot leave the mic
-on (macOS; `LatchAutoStop` in `bar/Sources/PhononBar.swift`, where both limits
+on (macOS; `LatchAutoStop` in `macos/Sources/PhononBar.swift`, where both limits
 live). Speech is the capsule's `VoiceDetector` on the level meter, counted only
 after 0.15 s of unbroken voice so keystrokes do not count. With no speech at all
 8 s after the start, the recording is dropped: no stop cue, no transcription,
@@ -246,7 +246,7 @@ still rank it. Detection is a `kAudioHardwarePropertyDevices` listener,
 scanned 1.5 s after the last change because a device and its input streams
 arrive separately. The card waits while dictating or inserting, never takes
 focus (the edit-learning card's non-activating panel, raised above it), and
-asks about several new devices one at a time. Code: `bar/Sources/NewMicrophone.swift`.
+asks about several new devices one at a time. Code: `macos/Sources/NewMicrophone.swift`.
 
 #### Windows (planned, not built)
 
@@ -302,7 +302,7 @@ which carry no buttons. The prompt needs, in order:
 
 ## Meeting notes (macOS)
 
-Rules (bar/Sources/MeetingRules.swift, since 2026-11-11): Settings › Notes › "When a call starts" is settings.json
+Rules (macos/Sources/MeetingRules.swift, since 2026-11-11): Settings › Notes › "When a call starts" is settings.json
 `meeting_mode`, three options named for a non-technical reader: "Remember per app" (`rules`, the default since
 2026-11-11), "Ask every time" (`every_call`: Record / Not now on every call, rules ignored), or "Don't detect
 calls" (`off`). Under "Remember per app" a call in an app or site with a rule in `meeting_rules`
@@ -329,7 +329,7 @@ gets them once on the non-activating card above the capsule (12 s after launch, 
 answer within 30 s keeps the current mode ("Remember per app" unless changed). Both offer the three options with
 "Remember per app" first and preselected. A "record everything" mode is not built (see the pull request for what it needs).
 
-Recording (bar/Sources/MeetingRecording.swift, MeetingController.swift): with Settings › Notes on, a detected call
+Recording (macos/Sources/MeetingRecording.swift, MeetingController.swift): with Settings › Notes on, a detected call
 asks "take notes?" (or starts by itself with auto-start). Detection (`meeting_capture`) is on by default since
 2026-11-09 (owner's decision; settings schema 3); auto-start (`meeting_auto_start`) stays off, so nothing records
 without a click. Every settings save writes every key, so a stored `false` in a schema 1 or 2 file is the old
@@ -351,7 +351,7 @@ earlier track starts at 0.
   -40 dBFS white noise; 1,428 words) the normalised words were identical in both, and so was the WER: 0.0651 in
   each (stock parakeet-tdt-0.6b-v2 on MLX). `MeetingFormatLiveCheck` (opt in) records a WAV through this path.
 
-Detection (bar/Sources/MeetingDetection.swift), every 4 s, from CoreAudio's process list (who captures, who
+Detection (macos/Sources/MeetingDetection.swift), every 4 s, from CoreAudio's process list (who captures, who
 plays; Phonon left out), the frontmost app and, for a browser that is not private and itself captures, its tab:
 - A capturing process counts as the app it belongs to, compared without case (Wispr Flow 1.6's table): a
   `.helper` process is its app (Chrome, Edge, Brave, Arc, Slack, Discord), com.apple.WebKit.GPU is Safari,
@@ -378,20 +378,26 @@ plays; Phonon left out), the frontmost app and, for a browser that is not privat
   and a call app's own microphone test (Zoom's settings) is offered like a call. Which process captures for each
   app comes from Wispr's table: a live call per app remains the owner's check.
 
-Transcripts (bar/Sources/MeetingTranscript.swift, MeetingTranscriber.swift; engine `meeting.rs`; sidecar
+Transcripts (macos/Sources/MeetingTranscript.swift, MeetingTranscriber.swift; engine `meeting.rs`; sidecar
 `transcribe_span`), all on the Mac:
 
-- When a recording stops, an empty transcript.partial.json is written at once (so a quit from then on still
-  transcribes it at the next launch; it goes only when transcript.json is written). Once the recorder has closed
-  its last chunks and metadata.json is final, the meeting stops counting as recording, is queued, and the Notes list
-  reloads so an open page shows it transcribing. Until then Notes shows it as recording, with no Transcribe button.
-  Notes has a Transcribe button for a meeting
+- While recording is running, `MeetingIndex` notifies `MeetingTranscriber` as 5 s chunks close; once at
+  least 20 s of buffered closed chunks accumulate on a track, spans roll through the engine and update
+  `transcript.partial.json`, `transcript.txt` (`Status: recording`, plain text turns), and the atomic symlink
+  `Meetings/latest.txt -> <id>/transcript.txt` (removed/re-pointed if discarded via Undo). Dictation still holds
+  higher priority inside the engine. When a recording stops, an empty `transcript.partial.json` is written at once
+  if none exists yet (so a quit from then on still transcribes it at the next launch; it goes only when
+  `transcript.json` is written). Once the recorder has closed its last chunks and `metadata.json` is final, the
+  remaining tail runs with `reachesRunEnd = true`, `transcript.txt` updates to `Status: complete`, the meeting stops
+  counting as recording, and the Notes list reloads so an open page shows it transcribing or finished. Notes has a
+  Transcribe button for a meeting
   without a transcript (one recorded before transcripts existed, or one whose last try failed, with the error shown).
   Meetings are transcribed one at a time.
-- Each track is cut into spans of about 60 s (never over 75 s: Metal Parakeet answers windows up to 82 s, and a
-  longer one would load the MLX copy of the model). A remainder up to 75 s stays one span; a gap in the chunks ends
-  a span. A span that is not the last of its run gives back its last sentence when that sentence ends within 1 s
-  of the cut (and starts 5 s or more in): the next span starts 0.15 s before it, so a sentence is never split.
+- Finished spans are up to 60 s (never over 75 s: Metal Parakeet answers windows up to 82 s, and a
+  longer one would load the MLX copy of the model), or 20 s+ while live recording runs. A remainder up to 75 s once
+  stopped stays one span; a gap in the chunks ends a span. A span that is not the last of its run gives back its
+  last sentence when that sentence ends within 1 s of the cut (and starts 5 s or more in): the next span starts
+  0.15 s before it, so a sentence is never split.
 - The bar sends one span at a time, `{"cmd":"meeting_span","id","chunks":[{"path","start_sample"}],
   "start_sample","end_sample"}`, and waits for `{"type":"meeting_span","id","sentences":[{"start","end","text"}],
   "quiet","audio_seconds","seconds","model"}` (or `"error"`). Its own event type: never read as a dictation's.
@@ -411,23 +417,13 @@ Transcripts (bar/Sources/MeetingTranscript.swift, MeetingTranscriber.swift; engi
   the kept sentences in track seconds; `error` after a failure). A quit or crash resumes from it at the next
   launch; a quit while recording leaves an empty one so that meeting is transcribed at the next launch. A failed
   meeting waits for the button, which resumes from the saved cursor. An engine restart re-sends the span in flight.
-- Output: transcript.json `{"schema_version":1,"model","created_at","turns":[{"start_seconds","end_seconds",
-  "speaker":"me"|"call","text"}]}`. Sentences of both tracks go onto the shared timeline by their offsets, in time
-  order; consecutive sentences of one speaker make one turn. (English) Raw Parakeet text (the dictionary's in-decode boosting
-  applies on Metal), no correction model (the cleaned copy is a separate file, below). Everyone on the call is "call": no diarization yet.
-- Speaker echo (macOS, 2026-11-30). A call played through the speakers reaches the mic and is transcribed twice.
-  Before a mic span is sent, `MeetingEcho` (`CallEcho.swift`, off the main thread) looks for a delay
-  (-100..+500 ms) at which the mic follows the system track between 220 Hz and 4 kHz (the delay search of pull
-  request #51's gate). One span with it marks the meeting `echo_heard` in the progress file; later spans are not
-  analysed. It fails open: no delay that stands out (headphones), unknown track offsets, a re-anchored clock or
-  unreadable chunks count as no echo. The finished transcript of a marked meeting drops what repeats the call
-  (`CallRepeatFilter.swift`): a "You" sentence of 3 or more words whose words appear, in runs of 2 or more, in the
-  call's sentences within 5 s (all of them up to 5 words, else 70%); from a sentence that stays, a copied run of 8
-  or more words. So a sentence the user truly repeats at that moment can be lost on such a meeting; without echo
-  nothing is compared. The audio is never changed: muting the explained frames (the rest of #51's gate) left
-  fragments the model turned into invented "You" lines (one 83-minute call on speakers, 2026-11-30: of "You" words,
-  67% repeated the call with no fix, 35% muted, 12% muted and compared, 4% compared only). Not done: dictations
-  made during a meeting are not filtered. Opt-in check on a copy of a recording: `MeetingEchoLiveCheck`.
+- Output: `transcript.txt` (human/agent plain text header + `HH:MM You/Call:` turns, written live during calls and
+  updated on finish, linked from `Meetings/latest.txt`) and `transcript.json`
+  `{"schema_version":1,"model","created_at","turns":[{"start_seconds","end_seconds","speaker":"me"|"call","text"}]}`
+  when finished. Sentences of both tracks go onto the shared timeline by their offsets, in time order; consecutive
+  sentences of one speaker make one turn. (English) Raw Parakeet text (the dictionary's in-decode boosting
+  applies on Metal), no correction model (the cleaned copy is a separate file, below). Everyone on the call is "call": no diarization yet. On speakers
+  the call can leak into "me".
 - Dictations during the call (GOAL N9) are left out of "me": the bar records each dictation's capture, from the mic
   starting to the capture ending (committed, discarded or cut by the meeting's stop), as host times in
   metadata.json `dictations: [{"start_host_ns","end_host_ns"}]` (times only). The sidecar sends each sentence's
@@ -448,12 +444,13 @@ Transcripts (bar/Sources/MeetingTranscript.swift, MeetingTranscriber.swift; engi
   words in 17.7 s after the model loaded (17.5 s of it in the model); Parakeet's own 120 s / 15 s long-form
   chunking of each whole track gives 3,335 words. `MeetingTranscriptLiveCheck` (opt in by environment) reruns it.
 
-Cleanup (bar/Sources/MeetingCleanup.swift, MeetingCleaner.swift, MeetingCleanupRuntime.swift; engine `meeting.rs`
+Cleanup (macos/Sources/MeetingCleanup.swift, MeetingCleaner.swift, MeetingCleanupRuntime.swift; engine `meeting.rs`
 `QuietWatch`), all on the Mac:
 
 - What (English): the meetings_v2 MB s1 adapter (GGUF LoRA, q8_0, 26,231,616 bytes, sha256 3401c8b51232…, published in
-  Infatoshi/phonon-refiner-1.7b at commit 33da4bc; same tensors as the training export) on the shipped
-  correction model (Q4_K_S-e4, sha256 0439996bda58…, the pinned refiner revision) removes fillers, stutters and
+  Infatoshi/phonon-refiner-1.7b at commit 33da4bc; same tensors as the training export) on the correction model
+  it was trained on, the 1.0.1 refiner (Q4_K_S-e4, sha256 0439996bda58…, commit b20b280; dictation has since moved
+  to a newer refiner, and an adapter only fits its own base) removes fillers, stutters and
   false starts and fixes misrecognitions, keeping every speaker line in order. Blind judging preferred it to the
   uncorrected path 66-68% of the time (DEVLOG 2026-11-10 1:15 am). Its TL;DR line failed the attribution bar, so
   it is never shown, and the request stops there (`stop`: a new line starting "TL;DR" or "**TL;DR") so it is not
@@ -514,9 +511,10 @@ Cleanup (bar/Sources/MeetingCleanup.swift, MeetingCleaner.swift, MeetingCleanupR
   hash matches, archives unpacked into a staging folder renamed at the end. The runtime: the GitHub release asset
   llama-b12132-bin-macos-arm64.tar.gz (16,671,755 bytes, sha256 0f7b107b860d…) into runtime/llama-b12132-macos-arm64.
   The adapter: `phonon-meeting-lora-q8_0.gguf` from Infatoshi/phonon-refiner-1.7b, pinned to commit 33da4bc in
-  `MeetingCleanupManifest`, into models/meeting-cleanup. The base model is the one dictation
-  already uses (models/refiner's target, else the pinned Hugging Face snapshot), verified by hash; with any other,
-  no cleanup.
+  `MeetingCleanupManifest`, into models/meeting-cleanup. The base model, verified by hash: models/refiner's
+  target, else the 1.0.1 snapshot in the Hugging Face cache (a Mac that ran that refiner), else meeting cleanup's
+  own download of the same file (`MeetingCleanupManifest.base`, pinned to commit b20b280 and its SHA-256) into
+  models/meeting-cleanup-base; with any other, no cleanup.
 - Notes: the cleaned text by default with a Cleaned / Raw switch (filler-only turns left out of Cleaned), "Cleaned
   on this Mac; N of M parts kept as heard" when some chunks fell back; "Cleaning up… N%" or "(paused while you
   dictate)" while it runs; Copy copies what is shown.
@@ -656,7 +654,7 @@ sections 1-16; crates `phonon-gemma` and `phonon-fetch`, bar `MeetingLanguages`,
   error `meeting model released`); `{"cmd":"llm_complete","id","system","user","max_tokens"}` answers
   `{"type":"llm_complete","id","text"}` or an `error` (text only, one at a time after any Gemma span before it,
   held while a dictation runs).
-- Developer switches (never set by the app): `PHONON_DATA_ROOT` (the engine's and the sidecars' data folder
+- Developer switches (never set by the app): `PHONON_DATA_DIR` (the engine's and the sidecars' data folder
   instead of Application Support/Phonon, for checks that must not touch the real one; not read by `phonon-audio`),
   `PHONON_GEMMA_MEMORY_GATE=off` (no memory gate; exactly "off") or `=fake` with `PHONON_GEMMA_FAKE_MEMORY`
   (`ram=..,swap=..,disk=..,pressure=..` or `@<file>`, read at every check; a missing value fails closed).
@@ -721,7 +719,7 @@ orphan exit, superwhisper default hotkey and idle mic state.
 A new user brings their words, snippets, past dictations, shortcut and
 microphone from the dictation app they used before. This is the "prior
 dictation apps" source of the vocabulary onboarding above, done in the app
-(`bar/Sources/DictationImport.swift`, sheet in `DictationImportView.swift`).
+(`macos/Sources/DictationImport.swift`, sheet in `DictationImportView.swift`).
 
 - When: first run, right after the privacy sheet, if any app below is
   detected; and any time from Settings › System › "Import from other dictation
@@ -796,7 +794,7 @@ land yet. When the Windows build gains a dictionary:
 ## Update check (macOS, since 1.0)
 
 Phonon tells its users when a newer Mac release is out. It never downloads or
-installs anything itself (`bar/Sources/UpdateCheck.swift`, `UpdateController.swift`).
+installs anything itself (`macos/Sources/UpdateCheck.swift`, `UpdateController.swift`).
 
 - When: 60 s after launch, then every 24 h while it runs, if Settings › System ›
   Check for updates is on (settings.json `check_for_updates`, default on). "Check
@@ -836,9 +834,9 @@ components, in this order:
 | Component | Pinned to | Size |
 | --- | --- | --- |
 | sherpa-onnx tools and ONNX Runtime | release `v1.13.6` | 18 MB |
-| llama.cpp CPU build | release `b10726` | 18 MB |
-| Parakeet TDT 0.6b v2, int8 ONNX | commit `1ab9323` | 661 MB |
-| Gemma 4 E2B instruction tuned, q4_0 GGUF | commit `675cff4` | 3.3 GB |
+| llama.cpp Vulkan build (CPU backends included) | release `b12132` | 38 MB |
+| Parakeet TDT 0.6b v2 (N8avg), int8 ONNX | commit `76fbda4` | 661 MB |
+| Phonon refiner 1.7B (context refiner), Q4_K_S GGUF | commit `2a2f6ef` | 988 MB |
 
 Every file has its SHA-256 in `crates/phonon-win/src/manifest.rs`. A file that
 does not match is deleted, not used. A component is built in a staging
@@ -856,11 +854,16 @@ Speech recognition is Parakeet TDT 0.6b v2, the same acoustic model macOS runs
 on MLX, exported to ONNX and quantised to int8. `sherpa-onnx-offline.exe` reads
 one wave file and writes one JSON object to standard output.
 
-Correction is Gemma 4 E2B, Google's own quantisation-aware q4_0 GGUF, resident
-in `llama-server.exe`. The prompt is `prompts/polish_v2.txt`, embedded in the
-executable. The temperature and the output budget rule, `ceil(spoken * 1.8) +
-24` clamped to 48 and 2048 tokens, are the ones in `sidecar/polish_server.py`.
-Both platforms therefore correct a transcript the same way.
+Correction is the Phonon refiner (fine-tuned LFM3-1.7B), resident in
+`llama-server.exe`, with the refiner's training prompt ("Refiner prompt" under
+"Intended text and writing modes",
+`phonon_llm::refiner_prompt`; no screen or cursor lines here), greedy decoding,
+output budget and length guard (`crates/phonon-win/src/polish.rs`). It runs on the
+first path that works: a tuned CUDA build from the backend manifest (none in
+this release), then a Vulkan GPU that decodes at least 60 tokens/s, then the
+CPU. `info` and the settings window name the path and why earlier ones were
+passed over; settings.json `compute` can force one, and a GPU server that dies
+or hangs mid-session hands correction to the CPU.
 
 Correction is mandatory here as it is on macOS. There is no recognition-only
 mode.
@@ -915,7 +918,8 @@ text is restored a quarter of a second later.
 
 ## Refiner (research)
 
-The next correction model is built in `ml/`: Parakeet TDT v2, then per-utterance retrieval over a
+The next correction model is built in `ml/` of
+[Infatoshi/phonon-research](https://github.com/Infatoshi/phonon-research): Parakeet TDT v2, then per-utterance retrieval over a
 vocabulary indexed from the user's own code, then LFM2.5-1.2B with a LoRA adapter, shipped as the
 same int4 weights on every platform. `ml/SPEC.md` has the design and the evaluation roadmap;
 `ml/AGENTS.md` has the current state and how to run the pipeline.
@@ -992,6 +996,46 @@ no line, so its prompt is unchanged. Streaming refine needs the mode before key 
 known at key down in `stream_start` (`"app"`) and the resolved one (a browser tab's host) in `stream_app`; the
 engine sends its category with every `stream_commit`, so background drafts are refined under the same prompt as
 the final correction. A mode that changes after a draft only costs speed: the answer is the final prompt's.
+
+Refiner prompt (the context refiner, 2026-11-16): the shipped refiner (research name s3d_ctx6_s1, every platform)
+was trained with two more optional context lines.
+Its prompt, exactly as the training-side builders write it (phonon-research ctx builders: `ctxutil.join`, the
+`gt1` strings, `ctx6_joinrule.py`):
+
+- System turn: the instruction ("Rewrite the raw dictation transcript into the exact text the speaker intended. Fix
+  recognition errors and technical terms, keep the speaker's wording and casing style, do not add or drop
+  content."), a newline and the writing-mode line (always present), then, each on its own line and only when it has
+  text, in this order: `Vocabulary the speaker may use: a, b, c`; `On screen: ` + the first 350 words of the screen
+  text; `Before cursor: ` + the last 40 words before the insertion point. Both context texts have all whitespace
+  (line breaks too) collapsed to single spaces, as in training (training screens were at most 350 words, the
+  text before the cursor at most 40).
+- User turn: the transcript, trimmed. With a Before-cursor line it first goes through the join rule: when the text
+  before the cursor ends in a word or `,` / `;` (trailing spaces and tabs ignored, a final line break means no
+  change, then trailing closing quotes and brackets ignored), the transcript's first letter is lower-cased unless
+  the first word is "I" / I'm / I'll ..., or has another capital after its first letter (API, GitHub, OK). The
+  model's output is never changed by it.
+- The model's chat template with thinking off (`<think></think>` after the assistant header; llama-server
+  `enable_thinking: false`, the render every evaluation used), greedy, no repetition penalty, at most 1.5 x the
+  transcript's tokens + 32.
+
+One definition per language: `sidecar/refiner_prompt.py` (Mac), `crates/phonon-llm/src/refiner_prompt.rs`
+(Windows and Linux), `ios/App/RefinerPrompt.swift`, `android/.../RefinerPrompt.kt` (refiner_jni.cpp only adds the
+fixed instruction, mode line and chat markup). `fixtures/refiner_prompt_cases.json` was generated on the research
+host by the training-side code from synthetic inputs (28 prompts, the join rule's 31 self-test cases); each
+language's tests check their prompt against it byte for byte.
+
+Where the context comes from (no new screen reading anywhere):
+- Mac: On screen = the screen-context OCR text the bar already sends with a polish (setting `screen_context`), which
+  the engine now also passes to the sidecar as `context.screen_text` (first 350 words, collapsed; stream commits
+  carry it too). Before cursor = `context.textbox.before_text`, the text around the cursor the bar sends when
+  `textbox_context` is on (read at key down; secure fields never). Background drafts get no Before-cursor line (the
+  textbox arrives with the final polish only); the final answer is its own prompt's, so only speed changes. The
+  sidecar adds these lines only for a refiner whose `phonon_refiner.json` lists `"context_lines": ["on_screen",
+  "before_cursor"]`; an older refiner gets the prompt it always had. A long dictation split into parts gives the
+  Before-cursor line only to the part that starts it.
+- iPhone: Before cursor = the keyboard's `documentContextBeforeInput` at mic down (IPC `before_cursor`); no screen.
+- Android: Before cursor = `getTextBeforeCursor(600)` at mic down, never for a password field; no screen.
+- Windows and Linux: neither line (the training rows without them).
 
 Per-app override (Settings > Advanced > Writing mode per app; settings.json `writing_modes_by_app`, bundle id ->
 minimal | casual | formal | prompt): wins over `writing_style` and the category, for the final polish and background
@@ -1212,7 +1256,7 @@ same `safeFinalText` check as for the paste. At the polish result the panel show
 text, then hides with the capsule; it hides on an empty or failed pass and at the next key down.
 It never becomes key and ignores the mouse; what is inserted is the polish result as before.
 
-The card (bar/Sources/LiveText.swift) is 420 pt wide, 13.5 pt text at line height 1.45. It
+The card (macos/Sources/LiveText.swift) is 420 pt wide, 13.5 pt text at line height 1.45. It
 is top-anchored in a panel that reserves room for five lines above the capsule: it starts one
 line tall and grows down as the text wraps (height eases over 140 ms, cubic-bezier(.2,.8,.3,1)),
 then scrolls to keep the newest line in view. The capsule is the usual PillView. After the
@@ -1238,3 +1282,124 @@ covers (plus up to one 0.4 s chunk); none hit the output budget. Key-up to text 
 ms off/on in the clean run (p90 68.9/71.6); the other run had ASR-side outliers in both arms
 (off 1 of 10, on 4 of 10, up to 2 s) not reproduced. Final text identical on 10 of 10 in all
 four arm-runs.
+
+## Screen context reader (cross-platform design)
+
+Today (survey of `32f88e2`; `macos/Sources/`, `crates/phonon-core/src/app_context.rs`),
+macOS reads only the frontmost bundle id, focused browser host (`BrowserPage`),
+optional focused field text (`TextboxAccess`, off by default), and visible-window
+Vision OCR up to 8 captures / 24,000 chars (`ScreenContextScope`), passing the
+first 350 collapsed words to the context refiner (`On screen:` in
+`phonon_llm::refiner_prompt`) and intersecting OCR against the dictionary
+(`screen_context_terms`). Windows, Linux, iOS, and Android read no screen
+context yet (iOS and Android read only text before the cursor).
+
+Target architecture (owner decision 2026-11-16: reading the active app is its
+own feature, aligned with `AGENTS.md` "Screen context contract"): an
+accessibility-first reader paired with targeted OCR fallback only where AX
+cannot see the content. Reading never uses AppleScript (Automation permission)
+and never requires a browser extension.
+
+### Active app, window, tab, pane, and session identification
+
+Every capture resolves a structured `ScreenContextSnapshot` (`bundle_id` /
+app id, `url_host`, focused `surface_kind`, active `session_or_tab_label`,
+`nearest_texts`, `before_cursor`, and optional `ocr_text`) strictly scoped to
+the active focus, never mixing background tabs or unfocused panes:
+
+| Target | Identification and primary read path | Caveats and fallback |
+|---|---|---|
+| `lapis` (`dev.lapis.desktop`, `Code`) | Identify the focused pane/session (repo/project name, active agent thread title) and read visible lines around the focused terminal/agent output via AX (`AXTextArea` / `AXStaticText` siblings in the active split). | Keep only the active pane when multiple splits are open; fall back to active-pane cropped OCR if the terminal buffer is canvas-rendered. |
+| `iTerm` / `Terminal` (`com.googlecode.iterm2`, `com.apple.Terminal`, `Code`) | Resolve the front window's selected tab (`AXTabGroup` selected tab) and focused split (`AXSplitGroup` -> focused `AXTextArea` / `AXScrollArea`), never background tabs or hidden splits. Detect an active coding CLI (Claude Code, Codex) vs a plain shell from the focused tab title, foreground process/TTY command, or recent prompt markers, reading only the visible viewport tail (no full scrollback dump). | Plain shell buffers can be huge; cap AX value/line reads to the last ~100 visible lines and fall back to active-pane OCR when a terminal hides lines from AX. |
+| `Slack` (`com.tinyspeck.slackmacgap`, `com.slack.Slack`, `slack.com`, `WorkChat`) | Resolve workspace + active channel, DM, or thread pane from the focused composer (`AXTextArea`) upward to its pane header and recent visible message nodes, separating the thread sidebar from the main channel stream. Keep a bounded in-memory proper-noun cache (e.g. 50 recent channel/sender names) while in the channel. | Electron trap: send `AXManualAccessibility` at most once per PID, never mutate attributes that wake a composition buffer, and expect ~2 s empty trees on first activation (targeted OCR covers cold starts). |
+| `Discord` (`com.hnc.Discord`, `com.discordapp.Discord`, `discord.com`, `Chat`) | Denied by default (`screen_context_denylist`). When the user explicitly removes Discord from `screen_context_denylist`, resolve server + active channel/DM and nearest visible messages around the focused composer using the same Electron-safe walk. | While denylisted (default), read zero AX, OCR, title, or host; call detection may still offer meeting notes without saving window title or channel. |
+| `Chrome` (`com.google.Chrome*` and Chromium browsers) | Walk up from the focused element to the outermost `AXWebArea` (`BrowserPage.placement`) to get the active tab's top-level `http`/`https` host (never an inner iframe). Background browser windows are never read. Optional recent-tabs context uses only an in-memory ring of *already-permitted* previously active tabs (never by scanning background tabs). | Chromium AX focus can go stale across tab/window switches: re-verify focus + window id + top-level `AXURL` before and after every read, and drop the capture on mismatch. **Google Docs (`docs.google.com`) caveat**: the document body is canvas-painted, so AX returns UI chrome only; use targeted OCR on the active window viewport when `docs.google.com` is permitted. |
+| `Apple Notes` (`com.apple.Notes`, `Docs`) | Read the active note title and focused note body (`AXTextArea` / `AXWebArea`) in the front window, skipping the folder/note sidebar list when focus is in the editor. | Locked notes (`AXSecureTextField` or locked-note prompt/placeholder without unlocked body) fail closed and read nothing. |
+| `VS Code` (`com.microsoft.VSCode*`, Cursor, Windsurf, Zed, `Code`) | Identify the active editor tab filename/path, language/symbol context, and whether focus is in the editor vs integrated terminal pane; read nearest visible lines/symbols around the cursor from the focused pane only. | Electron (`VS Code`, Cursor, Windsurf) shares the `AXManualAccessibility` cold-tree (~2 s) and composition-buffer traps; bound element count and fall back to active-window OCR until AX populates. |
+
+### Privacy denylist and fail-closed contract
+
+1. **Denylist (`screen_context_denylist`) and `alwaysPrivate`**: Signal
+   (`org.whispersystems.signal-desktop`), Discord (`com.hnc.Discord`,
+   `discord.com`), and any user-added app or host are blocked across desktop and
+   browser tabs together (`ContextPolicy.siteApps`). OS auth prompts, keychains,
+   and password managers (`ContextPolicy.alwaysPrivate`) are always blocked and
+   cannot be removed.
+2. **Password and secure fields**: Any element with a password/secure role or
+   subrole (`AXSecureTextField`, `kAXSecureTextFieldSubrole` on macOS;
+   `IsPassword` in Windows UIA; `ROLE_PASSWORD_TEXT` in Linux AT-SPI2;
+   `isSecureTextEntry` on iOS; `TYPE_TEXT_VARIATION_PASSWORD` / web/numeric
+   password variations on Android) suppresses textbox context, edit learning,
+   screen OCR, and dictionary boosting for that field.
+3. **Fail-closed browser and window checks**: An app with no bundle/process id,
+   a browser whose active top-level `AXWebArea` / document URL is missing,
+   non-`http(s)` (`chrome://`, `devtools://`, `file://`, `about:`, extensions),
+   or unreachable within the walk budget (`maxDepth = 80`), an incognito/private
+   window, and all background browser windows count as private and yield zero
+   context.
+4. **Discord and Signal calls**: Meeting detection may still offer call notes
+   for a call inside a denylisted app (`AGENTS.md` "Screen context contract"),
+   recording no window title, channel name, or page host and reading zero
+   screen/AX text.
+5. **Storage and egress boundary**: Screenshots and raw OCR / AX nearest-text
+   captures stay strictly transient in memory (`<= 8` captures, `<= 24,000`
+   chars; `On screen:` prompt line capped at 350 collapsed words, `Before cursor:`
+   at 40 words). When `local_history` is on, corpus `metadata.json` persists
+   only `screen_context_terms` (confirmed canonical dictionary entries) and
+   `app_context` (bundle id and host only, never URL paths or queries). When
+   BYOK (`byok_enabled`) is on, only `screen_context_terms` join the remote
+   endpoint's vocabulary list; raw OCR text, AX buffers, and screenshots never
+   leave the machine.
+
+### Latency budget
+
+- **Non-blocking key-down start**: `AXObserver` (or platform focus watcher)
+  maintains lightweight active-target metadata while idle, and at key-down the
+  reader snapshots focus and runs AX/OCR capture off the main and audio threads.
+  Dictation start, audio capture, and final text insertion never block on AX or
+  OCR setup.
+- **Hard `<= 300 ms` cap at key-up**: After the final transcript lands, polish
+  waits at most `300 ms` (`ScreenContextWait.afterFinalTranscript = 0.3 s`) for
+  any in-flight initial or window-switch read; once the cap expires, correction
+  submits immediately with whatever context already arrived, and late reads are
+  dropped via generation ledger (`ScreenReadLedger`).
+- **Bounded calls and warm OCR**: Every cross-process AX/UIA/D-Bus call uses a
+  short timeout (`0.25 s` on macOS) and a strict node/time budget (`maxDepth`,
+  max siblings/nearest-text nodes) so hung Electron or browser renderers cannot
+  stall the worker. Vision OCR (`VNRecognizeTextRequest`, accurate mode,
+  language correction off) is warmed at launch so cold model compilation never
+  consumes the 300 ms key-up budget.
+
+### Cross-platform adapter architecture
+
+All platforms emit the same normalized context struct into
+`crates/phonon-core/src/app_context.rs` and `crates/phonon-llm/src/refiner_prompt.rs`:
+
+- **macOS (`macos/Sources/`)**: `AXObserver` focus/selection stream + bounded
+  `AXorcist`-style nearest-text walk from the focused element (with
+  `AXManualAccessibility` set once per Electron/Chromium PID) + `BrowserPage`
+  top-level `AXWebArea` host gate + targeted `ScreenCaptureKit` / Vision OCR
+  fallback for canvas-painted surfaces (`docs.google.com`), cold Electron trees,
+  and visible multi-window context (`ScreenWindowSelector`).
+- **Windows (`crates/phonon-win`)**: Dedicated worker/STA UI Automation thread
+  using `uiautomation-rs` (Apache-2.0), isolated from the `WH_KEYBOARD_LL` hook
+  thread. Reads `IUIAutomation` focused element (`IsPassword`, `ControlType`,
+  process executable -> normalized app id, Chromium/Edge/Firefox address bar or
+  document URL pattern, and bounded nearest-text walk), with optional DXGI /
+  `Windows.Media.Ocr` fallback for canvas/cold Electron windows under the same
+  denylist and 300 ms cap.
+- **Linux (`crates/phonon-win/src/lx/`)**: AT-SPI2 client (`atspi` over D-Bus)
+  for focused accessible node, password role (`ROLE_PASSWORD_TEXT`), active app
+  desktop id, and bounded nearest-text walk. Window identity uses EWMH on X11
+  and compositor/portal metadata on Wayland; Wayland window capture/OCR is
+  omitted unless an explicit user-consented ScreenCast portal session is active
+  so dictation never triggers unexpected portal prompts.
+- **iOS (`ios/`) and Android (`android/`)**: Subject to mobile keyboard/host-app
+  sandbox limits (no cross-app screen capture or external window inspection).
+  Context is restricted to the cursor neighbor text exposed by the host text
+  input (`UITextDocumentProxy.documentContextBeforeInput` on iOS;
+  `InputConnection.getTextBeforeCursor` on Android) plus host app identity where
+  the OS provides it (`EditorInfo.packageName` on Android), honoring
+  `isSecureTextEntry` / `TYPE_TEXT_VARIATION_PASSWORD` and
+  `IME_FLAG_NO_PERSONALIZED_LEARNING` to disable refiner/dictionary context in
+  private fields.

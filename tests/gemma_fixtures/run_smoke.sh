@@ -2,7 +2,7 @@
 # Run the synthetic fixtures (make_synthetic.sh) through the real engine's Gemma path, one span
 # per chunk, and print one line of counts per language (README.md says what each number means).
 #
-#   PHONON_DATA_ROOT=<scratch root> tests/gemma_fixtures/run_smoke.sh <out-dir> [gemma_gate.py options]
+#   PHONON_DATA_DIR=<scratch root> tests/gemma_fixtures/run_smoke.sh <out-dir> [gemma_gate.py options]
 set -euo pipefail
 
 if [ "$#" -lt 1 ]; then

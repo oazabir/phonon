@@ -9,11 +9,16 @@
 //! loop the keyboard hook needs, so both live on the main thread.
 
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Mutex, OnceLock};
 
 use anyhow::{bail, Result};
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::{
+    CreateBitmap, CreateDIBSection, DeleteObject, GetDC, ReleaseDC, BITMAPINFO, BITMAPINFOHEADER,
+    BI_RGB, DIB_RGB_COLORS,
+};
 use windows_sys::Win32::Security::{
     GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
 };
@@ -27,13 +32,14 @@ use windows_sys::Win32::UI::Shell::{
     NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW,
-    GetCursorPos, GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindowThreadProcessId,
-    LoadIconW, LoadImageW, PostQuitMessage, RegisterClassW, SetForegroundWindow, TrackPopupMenu,
-    TranslateMessage, EVENT_SYSTEM_FOREGROUND, HMENU, IDI_APPLICATION, IMAGE_ICON, MF_CHECKED,
+    AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
+    DestroyMenu, DispatchMessageW, GetCursorPos, GetForegroundWindow, GetMessageW,
+    GetSystemMetrics, GetWindowThreadProcessId, LoadIconW, LoadImageW, PostQuitMessage,
+    RegisterClassW, SetForegroundWindow, SystemParametersInfoW, TrackPopupMenu, TranslateMessage,
+    EVENT_SYSTEM_FOREGROUND, HICON, HMENU, ICONINFO, IDI_APPLICATION, IMAGE_ICON, MF_CHECKED,
     MF_DISABLED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, SM_CXSMICON, SM_CYSMICON,
-    TPM_BOTTOMALIGN, TPM_RIGHTBUTTON, WINEVENT_OUTOFCONTEXT, WM_APP, WM_COMMAND, WM_DESTROY,
-    WM_NULL, WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPED,
+    SPI_GETCLIENTAREAANIMATION, TPM_BOTTOMALIGN, TPM_RIGHTBUTTON, WINEVENT_OUTOFCONTEXT, WM_APP,
+    WM_COMMAND, WM_DESTROY, WM_NULL, WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPED,
 };
 
 /// Sent to the message-only window when the icon is clicked.
@@ -53,12 +59,14 @@ const ID_SETTINGS: usize = 6;
 const ID_UPDATE: usize = 7;
 /// "Copy last dictation": the last dictation's text, held in memory only.
 const ID_COPY_LAST: usize = 8;
+/// "Dictation key" submenu: the checked custom key (a key the menu does not list).
+const ID_KEY_CUSTOM: usize = 9;
+/// "Dictation key" submenu: "Set custom key (Settings)...", the settings window's recorder.
+const ID_KEY_RECORD: usize = 10;
 /// "Recent dictations" submenu items: ID_RECENT + index into the recent list.
 const ID_RECENT: usize = 300;
 /// "Dictation key" submenu items: ID_KEY + index into `hook::CHOICES`.
 const ID_KEY: usize = 100;
-/// "Writing mode" submenu items: ID_MODE + index into `polish::MODES`.
-const ID_MODE: usize = 200;
 
 /// What the user picked from the menu.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -200,12 +208,150 @@ pub fn create(commands: Sender<Command>) -> Result<()> {
     if data.hIcon.is_null() {
         data.hIcon = unsafe { LoadIconW(std::ptr::null_mut(), IDI_APPLICATION) };
     }
+    REST_ICON.store(data.hIcon as isize, Ordering::Release);
     fill(&mut data.szTip, "Phonon: starting");
     if unsafe { Shell_NotifyIconW(NIM_ADD, &data) } == 0 {
         bail!("Shell_NotifyIconW could not add the icon");
     }
     watch_foreground();
+    // the dictation indicator (src/indicator.rs): sleeps until the first key press
+    crate::indicator::start(crate::indicator::Sink {
+        size: icon_size,
+        show: show_frame,
+        reduced_motion,
+    });
     Ok(())
+}
+
+/// The icon Phonon shows at rest (the embedded one), held as an integer so it can live in a static.
+static REST_ICON: AtomicIsize = AtomicIsize::new(0);
+/// The indicator frame currently in the tray, destroyed once the next icon replaces it.
+static FRAME_ICON: AtomicIsize = AtomicIsize::new(0);
+
+/// The notification area's small-icon size in pixels.
+fn icon_size() -> u32 {
+    (unsafe { GetSystemMetrics(SM_CXSMICON) }).clamp(16, 64) as u32
+}
+
+/// Windows Settings > Accessibility > Visual effects > Animation effects, off.
+fn reduced_motion() -> bool {
+    let mut on: i32 = 1;
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            (&mut on as *mut i32).cast(),
+            0,
+        )
+    };
+    ok != 0 && on == 0
+}
+
+/// Put an indicator frame (straight-alpha RGBA, `size` square) in the tray, or with `None` the normal
+/// icon back. Runs on the indicator thread; `Shell_NotifyIconW` takes calls from any thread, as
+/// `set_status` already relies on.
+fn show_frame(rgba: Option<&[u8]>, size: u32) {
+    let Some(hwnd) = hwnd() else { return };
+    let (icon, frame) = match rgba {
+        Some(rgba) => {
+            let icon = icon_from_rgba(rgba, size);
+            if icon.is_null() {
+                return;
+            }
+            (icon, true)
+        }
+        None => (REST_ICON.load(Ordering::Acquire) as HICON, false),
+    };
+    if icon.is_null() {
+        return;
+    }
+    let mut data = icon_data(hwnd);
+    data.uFlags = NIF_ICON;
+    data.hIcon = icon;
+    unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };
+    let old = FRAME_ICON.swap(if frame { icon as isize } else { 0 }, Ordering::AcqRel);
+    if old != 0 {
+        unsafe { DestroyIcon(old as HICON) };
+    }
+}
+
+/// A 32-bit icon from straight-alpha RGBA, or null when GDI refuses.
+///
+/// The colour is a 32-bit top-down BI_RGB DIB section, the documented way to hand
+/// `CreateIconIndirect` per-pixel alpha (a device-dependent `CreateBitmap` bitmap is not promised
+/// to keep its alpha channel). Icons take straight, not premultiplied, alpha. The mask is a
+/// 1-bit bitmap of zeros: the alpha does the shaping. `CreateIconIndirect` copies both bitmaps, so
+/// they are deleted here on every path and only the icon is handed back.
+fn icon_from_rgba(rgba: &[u8], size: u32) -> HICON {
+    let side = size as i32;
+    let bytes = size as usize * size as usize * 4;
+    if rgba.len() < bytes {
+        return std::ptr::null_mut();
+    }
+    let mut header: BITMAPINFO = unsafe { std::mem::zeroed() };
+    header.bmiHeader = BITMAPINFOHEADER {
+        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+        biWidth: side,
+        // negative: the first row is the top one, as `render_rgba` writes them
+        biHeight: -side,
+        biPlanes: 1,
+        biBitCount: 32,
+        biCompression: BI_RGB,
+        biSizeImage: 0,
+        biXPelsPerMeter: 0,
+        biYPelsPerMeter: 0,
+        biClrUsed: 0,
+        biClrImportant: 0,
+    };
+    // 1-bit rows are padded to 16 bits
+    let mask_bits = vec![0u8; (size as usize).div_ceil(16) * 2 * size as usize];
+    unsafe {
+        let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+        let screen = GetDC(std::ptr::null_mut());
+        let color = CreateDIBSection(
+            screen,
+            &header,
+            DIB_RGB_COLORS,
+            &mut bits,
+            std::ptr::null_mut(),
+            0,
+        );
+        if !screen.is_null() {
+            ReleaseDC(std::ptr::null_mut(), screen);
+        }
+        if color.is_null() || bits.is_null() {
+            if !color.is_null() {
+                DeleteObject(color);
+            }
+            return std::ptr::null_mut();
+        }
+        // RGBA to the DIB's BGRA, straight into the section's memory (32-bit rows need no padding)
+        let out = std::slice::from_raw_parts_mut(bits.cast::<u8>(), bytes);
+        for (to, from) in out
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(rgba.as_chunks::<4>().0)
+        {
+            *to = [from[2], from[1], from[0], from[3]];
+        }
+        let mask = CreateBitmap(side, side, 1, 1, mask_bits.as_ptr().cast());
+        if mask.is_null() {
+            DeleteObject(color);
+            return std::ptr::null_mut();
+        }
+        let info = ICONINFO {
+            fIcon: 1,
+            xHotspot: 0,
+            yHotspot: 0,
+            hbmMask: mask,
+            hbmColor: color,
+        };
+        let icon = CreateIconIndirect(&info);
+        DeleteObject(color);
+        DeleteObject(mask);
+        icon
+    }
 }
 
 /// Whether a process runs with an elevated (administrator) token. `None` when
@@ -330,24 +476,6 @@ fn pick_key(index: usize) {
         }
         Err(error) => notify(
             "Phonon could not change the key",
-            &format!("{error:#}"),
-            true,
-        ),
-    }
-}
-
-fn pick_mode(index: usize) {
-    let Some(mode) = crate::mode::names().nth(index) else {
-        return;
-    };
-    match crate::mode::choose(mode) {
-        Ok(()) => notify(
-            &format!("Writing mode: {}", crate::mode::label(mode)),
-            "Applies from the next dictation.",
-            false,
-        ),
-        Err(error) => notify(
-            "Phonon could not change the writing mode",
             &format!("{error:#}"),
             true,
         ),
@@ -494,28 +622,29 @@ fn show_menu(hwnd: HWND) {
     let quit = wide("Quit Phonon");
     let update = crate::update::available()
         .map(|found| wide(&format!("Download Phonon {}\u{2026}", found.title)));
-    let keys_title = wide(&format!("Dictation key: {}", super::hook::current_key().0));
+    let (current_label, current) = super::hook::current_key();
+    let keys_title = wide(&menu_text(&format!("Dictation key: {current_label}")));
     let keys: HMENU = unsafe { CreatePopupMenu() };
-    let (_, current) = super::hook::current_key();
     let labels: Vec<Vec<u16>> = super::hook::CHOICES
         .iter()
-        .map(|(_, code)| wide(super::hook::key_label(*code)))
+        .map(|(_, code)| wide(&menu_text(&super::hook::key_label(*code))))
         .collect();
-    let mode = crate::mode::current();
-    let modes_title = wide(&format!("Writing mode: {}", crate::mode::label(mode)));
-    let modes: HMENU = unsafe { CreatePopupMenu() };
-    let mode_labels: Vec<(&str, Vec<u16>)> = crate::mode::names()
-        .map(|name| (name, wide(&crate::mode::menu_label(name))))
-        .collect();
+    // a key recorded in the settings window, or written by hand, is listed checked below the menu's
+    let custom = (!super::hook::CHOICES
+        .iter()
+        .any(|(_, code)| *code == current))
+    .then(|| wide(&menu_text(&current_label)));
+    let record = wide("Set custom key (Settings)\u{2026}");
     unsafe {
         for (index, ((_, code), label)) in super::hook::CHOICES.iter().zip(&labels).enumerate() {
             let checked = if *code == current { MF_CHECKED } else { 0 };
             AppendMenuW(keys, MF_STRING | checked, ID_KEY + index, label.as_ptr());
         }
-        for (index, (name, label)) in mode_labels.iter().enumerate() {
-            let checked = if *name == mode { MF_CHECKED } else { 0 };
-            AppendMenuW(modes, MF_STRING | checked, ID_MODE + index, label.as_ptr());
+        if let Some(custom) = &custom {
+            AppendMenuW(keys, MF_STRING | MF_CHECKED, ID_KEY_CUSTOM, custom.as_ptr());
         }
+        AppendMenuW(keys, MF_SEPARATOR, 0, std::ptr::null());
+        AppendMenuW(keys, MF_STRING, ID_KEY_RECORD, record.as_ptr());
         AppendMenuW(
             menu,
             MF_STRING | MF_DISABLED | MF_GRAYED,
@@ -531,12 +660,6 @@ fn show_menu(hwnd: HWND) {
             MF_STRING | MF_POPUP,
             keys as usize,
             keys_title.as_ptr(),
-        );
-        AppendMenuW(
-            menu,
-            MF_STRING | MF_POPUP,
-            modes as usize,
-            modes_title.as_ptr(),
         );
         AppendMenuW(menu, MF_STRING, ID_SETTINGS, settings.as_ptr());
         AppendMenuW(menu, MF_STRING, ID_OPEN_FOLDER, folder.as_ptr());
@@ -591,7 +714,8 @@ unsafe extern "system" fn window_proc(
                     }
                 }
                 // A separate process, started off this thread (it runs the keyboard hook).
-                ID_SETTINGS => {
+                // The custom key's own item has nothing else to do: it is already the key.
+                ID_SETTINGS | ID_KEY_RECORD | ID_KEY_CUSTOM => {
                     std::thread::spawn(crate::window::open);
                 }
                 ID_COPY_LAST => {
@@ -608,9 +732,6 @@ unsafe extern "system" fn window_proc(
                 }
                 id if (ID_KEY..ID_KEY + super::hook::CHOICES.len()).contains(&id) => {
                     pick_key(id - ID_KEY)
-                }
-                id if (ID_MODE..ID_MODE + crate::polish::MODES.len()).contains(&id) => {
-                    pick_mode(id - ID_MODE)
                 }
                 _ => {}
             }

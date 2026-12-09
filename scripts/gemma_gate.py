@@ -4,7 +4,7 @@ Run through scripts/gemma_gate_report.sh (meeting report) or scripts/gemma_laten
 (dictation latency); standard library only, `python3 -I`. Nothing here prints what was said:
 the transcript goes to a file only with --write-transcript (never inside the repository).
 
-The engine is `phonon engine` (target/release/phonon by default) with PHONON_DATA_ROOT set to a
+The engine is `phonon engine` (target/release/phonon by default) with PHONON_DATA_DIR set to a
 scratch data root whose runtime/ and models/ already hold the pinned llama.cpp and Gemma files
 (no `gemma_fetch` is ever sent), so nothing is written into the user's Application Support.
 """
@@ -27,7 +27,7 @@ import wave
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
-# MeetingSpanPlanner (bar/Sources/MeetingTranscript.swift), the same numbers.
+# MeetingSpanPlanner (macos/Sources/MeetingTranscript.swift), the same numbers.
 TARGET_SECONDS = 60.0
 MAX_SECONDS = 75.0
 CUT_TOUCH_SECONDS = 1.0
@@ -65,7 +65,7 @@ def track_chunks(meta: dict, track: str) -> list[dict]:
     return sorted((c for c in rows if c.get("sample_count", 0) > 0), key=lambda c: c["start_sample"])
 
 
-# DictationFilter.leadSeconds / trailSeconds (bar/Sources/MeetingTranscript.swift)
+# DictationFilter.leadSeconds / trailSeconds (macos/Sources/MeetingTranscript.swift)
 DICTATION_LEAD_SECONDS = 0.1
 DICTATION_TRAIL_SECONDS = 0.1
 
@@ -225,7 +225,7 @@ class Engine:
 
     def __init__(self, binary: str, data_root: str, log_path: str, memory_gate: bool = True):
         env = dict(os.environ)
-        env["PHONON_DATA_ROOT"] = data_root
+        env["PHONON_DATA_DIR"] = data_root
         env["HF_HUB_OFFLINE"] = "1"
         if not memory_gate:
             env["PHONON_GEMMA_MEMORY_GATE"] = "off"
@@ -808,7 +808,7 @@ def main() -> int:
 
     def common(p):
         p.add_argument("--engine", default=os.path.join(REPO, "target", "release", "phonon"))
-        p.add_argument("--data-root", default=os.environ.get("PHONON_DATA_ROOT"), required=not os.environ.get("PHONON_DATA_ROOT"))
+        p.add_argument("--data-root", default=os.environ.get("PHONON_DATA_DIR"), required=not os.environ.get("PHONON_DATA_DIR"))
         p.add_argument("--engine-log", default=None, help="the engine's stderr (default: <data-root>/logs/)")
         p.add_argument("--no-memory-gate", action="store_true", help="PHONON_GEMMA_MEMORY_GATE=off for this engine")
         p.add_argument("--ready-timeout", type=float, default=600)

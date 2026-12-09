@@ -30,7 +30,7 @@ pub use phonon_core::data::{DictionaryEntry, DictionaryFile};
 /// The file name in the data root, as on the Mac.
 pub const FILE: &str = "dictionary.json";
 
-/// The Mac's `source` for an entry the user typed in (bar/Sources/AppData.swift).
+/// The Mac's `source` for an entry the user typed in (macos/Sources/AppData.swift).
 const SOURCE: &str = "phonon-app";
 
 /// The Webster's word list the Mac ships (`assets/english_words.txt`). Phonetic
@@ -38,9 +38,6 @@ const SOURCE: &str = "phonon-app";
 /// guessing at all. Read only when a dictation meets a non-empty dictionary. A
 /// `static`, not a `const`: each use of a const may carry its own 1.8 MB copy.
 static ENGLISH_WORDS: &str = include_str!("../../../assets/english_words.txt");
-
-/// `polish_server.py` `REFINER_VOCAB_PREFIX`, after the writing-mode line.
-pub const VOCAB_PREFIX: &str = "Vocabulary the speaker may use: ";
 
 /// The dictionary file in the data root.
 pub fn path() -> PathBuf {
