@@ -356,6 +356,23 @@ def bmp_stats(path):
     return w, abs(h), mean, var
 
 
+def bmp_transparent(path):
+    """True when every sampled pixel of the screenshot is fully transparent (a 32-bit BMP keeps
+    the alpha byte). The live-text card's panel stays ordered in while idle, with nothing drawn."""
+    bmp = path + ".bmp"
+    sh(["sips", "-s", "format", "bmp", path, "--out", bmp])
+    try:
+        with open(bmp, "rb") as f:
+            data = f.read()
+    finally:
+        if os.path.exists(bmp):
+            os.remove(bmp)
+    off = struct.unpack_from("<I", data, 10)[0]
+    if struct.unpack_from("<H", data, 28)[0] != 32:
+        return False
+    return not any(data[off + 3 :: 4])
+
+
 def shoot(out_dir, label, results, min_var=20.0):
     """Every on-screen Phonon window as <label>-<n>-<name>.png; checks each is not blank."""
     os.makedirs(out_dir, exist_ok=True)
@@ -377,6 +394,12 @@ def shoot(out_dir, label, results, min_var=20.0):
             # the idle capsule: a small uniform pill, so variance says nothing; just non-empty
             results.append((f"shot {label}/capsule", "capsule captured", f"{width}x{height}, {size} B",
                             "PASS" if size > 500 else "FAIL", os.path.basename(path)))
+            files.append(path)
+            continue
+        if label.startswith("01-idle") and not w["name"] and bmp_transparent(path):
+            # the idle live-text card's panel: ordered in and fully transparent by design
+            results.append((f"shot {label}/{safe}", "idle card panel transparent",
+                            f"{width}x{height}, all pixels clear", "PASS", os.path.basename(path)))
             files.append(path)
             continue
         ok = size > 2000 and var > min_var
