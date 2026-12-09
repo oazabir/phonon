@@ -264,6 +264,25 @@ final class MeetingGemmaTranscribeTests: XCTestCase {
 
     // MARK: Waiting for the model
 
+    /// The merge of live transcripts (upstream) and Gemma parking: a Bangla recording that is
+    /// still being recorded is never parked, even before Gemma is ready; its spans go to the
+    /// engine as `gemma` spans (the engine queues them until the model is up).
+    func testALiveGemmaMeetingIsNotParkedBeforeGemmaIsReady() throws {
+        let folder = try writeMeeting("meeting_live_bn", language: "bn", mic: 25, system: 25, dictated: false)
+        let data = try Data(contentsOf: folder.appendingPathComponent("metadata.json"))
+        let metadata = try JSONDecoder().decode(MeetingMetadata.self, from: data)
+        var sent: [[String: Any]] = []
+        let transcriber = makeTranscriber { sent.append($0) }
+        transcriber.gemmaReady = { false }
+
+        transcriber.updateLive(directory: folder, metadata: metadata)
+
+        XCTAssertNotEqual(transcriber.jobs["meeting_live_bn"], .waitingForModel)
+        XCTAssertFalse(sent.isEmpty, "a live span was dispatched")
+        XCTAssertEqual(sent.first?["engine"] as? String, "gemma")
+        XCTAssertEqual(sent.first?["language"] as? String, "bn")
+    }
+
     func testAGemmaMeetingWaitsUntilGemmaIsReady() throws {
         let folder = try writeMeeting("meeting_wait", language: "bn", dictated: false)
         var sent: [[String: Any]] = []
