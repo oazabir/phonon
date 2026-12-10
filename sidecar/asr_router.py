@@ -2,16 +2,20 @@
 
 A dictation that starts with a language name ("Bangla ... ", "Spanish ... ") is heard in that
 language and the name is not typed (docs/superpowers/specs/2026-12-09-cohere-indic-live-asr-design.md).
-`LanguageGate` reads the first words Cohere hears (language = the default, English) and decides:
+`LanguageGate` works on the audio first: it finds the first utterance (sound set off by quiet),
+waits for the pause of at least `gap_s` after it, and has Cohere (language = the default, English)
+transcribe that utterance alone:
 
-  * the first word is not a language name: plain dictation in the default language, nothing dropped;
-  * it is a name and a pause of at least `gap_s` follows it: the dictation switches. A Cohere
+  * it is a language name: the dictation switches, at once, before anything more is said. A Cohere
     language is heard by Cohere with that language code, and an IndicConformer one by that
     language's file. Everything before the cut (the name and part of the pause) is left out
     of the audio the recognizer gets;
-  * it is a name with no pause after it ("Spanish is a great language"): plain dictation;
-  * it is a name and nothing else has been heard yet: undecided; the session returns no words
-    until the next word arrives, or, at release, types the name as plain text.
+  * it is anything else, or it runs on past `MAX_NAME_S` without a pause ("Spanish is a great
+    language"): plain dictation in the default language, nothing dropped;
+  * the key is released with only the name said: the name is typed.
+
+Words the recognizer makes up over silence ("Thank you.", "Bye.") decide nothing: silence is not
+an utterance.
 
 Warm policy: an IndicConformer model stays loaded after its dictation (the next one is instant)
 and is dropped when a dictation switches to a Cohere language, on `Router.release_indic()`
@@ -85,23 +89,29 @@ class Decision:
     cut_s: float = 0.0  # seconds from the start of the audio the gate heard
 
 
-UNDECIDED = Decision("undecided")  # a name was heard: its words are held back
+UNDECIDED = Decision(
+    "undecided"
+)  # nothing said yet, or only a name: no words are shown
 PROVISIONAL = Decision(
     "provisional"
-)  # not yet known to be plain: words show, the gate looks again
-SETTLE_S = (
-    0.5  # a first word that is not a name is believed once this much audio follows it
-)
+)  # the first utterance goes on: words show, the gate waits
 PLAIN = Decision("plain")
 
 
 FRAME_S = 0.02
 SPEECH_FLOOR = 0.003  # frame RMS never counted as speech below this (full scale = 1.0)
+SPEECH_CEILING = (
+    0.02  # ... and always counted above this, however loud the whole window is
+)
+MIN_UTTERANCE_S = 0.2  # shorter sounds are clicks (the dictation key), not words
+MAX_NAME_S = 1.5  # an utterance longer than this is a sentence, not a language name
+PAD_S = 0.2  # quiet kept around the utterance when it is transcribed alone
+GIVE_UP_S = 8.0  # no utterance found by then (a very quiet voice): plain dictation
 
 
 def speech_frames(samples) -> list[bool]:
     """Per 20 ms frame: is there speech? A frame is speech when its RMS is well above the
-    quietest tenth of the audio (the room), and above SPEECH_FLOOR."""
+    quietest tenth of the audio (the room), within [SPEECH_FLOOR, SPEECH_CEILING]."""
     import numpy as np
 
     n = max(1, int(RATE * FRAME_S))
@@ -110,14 +120,35 @@ def speech_frames(samples) -> list[bool]:
         return []
     frames = np.asarray(samples[: count * n], dtype=np.float32).reshape(count, n)
     rms = np.sqrt((frames**2).mean(axis=1))
-    threshold = max(float(np.percentile(rms, 10)) * 3.0, SPEECH_FLOOR)
+    threshold = min(
+        max(float(np.percentile(rms, 10)) * 4.0, SPEECH_FLOOR), SPEECH_CEILING
+    )
     return [bool(v) for v in rms > threshold]
 
 
+def utterances(speech: list[bool], gap_s: float, min_s: float = MIN_UTTERANCE_S):
+    """[(first frame, end frame, closed)]: runs of speech with pauses under `gap_s` joined, at
+    least `min_s` long. `closed`: a full pause follows it in the audio."""
+    gap = round(gap_s / FRAME_S)
+    runs: list[list[int]] = []
+    for i, is_speech in enumerate(speech):
+        if not is_speech:
+            continue
+        if runs and i - runs[-1][1] < gap:
+            runs[-1][1] = i + 1
+        else:
+            runs.append([i, i + 1])
+    return [
+        (a, b, len(speech) - b >= gap)
+        for a, b in runs
+        if (b - a) * FRAME_S >= min_s - 1e-9
+    ]
+
+
 class LanguageGate:
-    """Decides from the first word Cohere heard and the audio after it. The pause is measured on
-    the audio (a recognizer told "English" may hear nothing of speech in another language, so a
-    second word cannot be waited for)."""
+    """Decides from the first utterance of the audio. The pause and the utterance are measured on
+    the audio itself: the recognizer's word times, and what it hears in silence, are not
+    trusted."""
 
     def __init__(
         self, table: dict[str, tuple[str, str]] | None = None, gap_s: float = GAP_S
@@ -125,37 +156,33 @@ class LanguageGate:
         self.table = load_table() if table is None else table
         self.gap_s = gap_s
 
-    def decide(self, words: list[Word], samples, final: bool = False) -> Decision:
-        if not words:
-            return PLAIN if final else UNDECIDED
-        first = words[0]
-        entry = self.table.get(normalize_name(first.text))
-        if entry is None:
-            # a word cut off by the end of the audio so far ("Bungle" for the start of "Bangla")
-            # is not yet the first word: wait for audio after it before believing it
-            if final or len(samples) / RATE >= first.end + SETTLE_S:
-                return PLAIN
-            return PROVISIONAL
+    def decide(
+        self, samples, hear: Callable[[object], list[Word]], final: bool = False
+    ) -> Decision:
+        """`hear` transcribes a clip in the default language."""
         speech = speech_frames(samples)
-        # the pause: quiet from the name's end (a frame of slack for its timing) to name end + gap
-        pause_from = int((first.end + FRAME_S) / FRAME_S)
-        pause_to = int((first.end + self.gap_s) / FRAME_S)
-        if len(speech) < pause_to:
-            return PLAIN if final else UNDECIDED  # not enough audio after the name yet
-        if any(speech[pause_from:pause_to]):
-            return PLAIN  # speech goes straight on: "Spanish is a great language"
-        if not any(speech[pause_to:]):
-            return (
-                PLAIN if final else UNDECIDED
-            )  # nothing after the pause yet: a lone name
-        engine, code = entry
-        return Decision(
-            "switch",
-            engine,
-            code,
-            first.text,
-            first.end + min(CUT_AFTER_NAME_S, self.gap_s / 2),
-        )
+        found = utterances(speech, self.gap_s)
+        for index, (start, end, closed) in enumerate(found):
+            if (end - start) * FRAME_S > MAX_NAME_S:
+                return PLAIN
+            if not closed and not final:
+                return PROVISIONAL
+            pad = int(PAD_S * RATE)
+            first = max(0, int(start * FRAME_S * RATE) - pad)
+            words = hear(samples[first : int(end * FRAME_S * RATE) + pad])
+            if not words:
+                continue  # a breath or a knock: the next utterance is the first
+            entries = {self.table.get(normalize_name(w.text)) for w in words}
+            if len(entries) != 1 or None in entries:
+                return PLAIN  # not (only) a language name
+            if final and index == len(found) - 1:
+                return PLAIN  # released with only the name said: it is the text
+            engine, code = entries.pop()
+            cut = end * FRAME_S + min(CUT_AFTER_NAME_S, self.gap_s / 2)
+            return Decision("switch", engine, code, words[0].text, cut)
+        if final or len(samples) / RATE > GIVE_UP_S:
+            return PLAIN
+        return UNDECIDED
 
 
 class Recognizer:
@@ -211,10 +238,20 @@ class RouterSession:
         self.decision: Decision = UNDECIDED
         self.final = False
         self.cut_abs = 0.0  # where the language cut is in dictation time, once switched
+        self.awaiting_speech = False  # switched, and nothing said after the name yet
 
     def mark_final(self) -> None:
         """The release transcription is next: a lone language name is text, not a choice."""
         self.final = True
+
+    @property
+    def pending(self) -> bool:
+        """The dictation's language is still open: every round must run, even over silence (the
+        pause after a name is what decides), and the release must hear the whole recording
+        again rather than reuse the last round."""
+        return (
+            self.decision.kind in ("undecided", "provisional") or self.awaiting_speech
+        )
 
     @property
     def language(self) -> str:
@@ -223,28 +260,32 @@ class RouterSession:
     def words(self, samples, offset_s: float) -> list[tuple[str, float]]:
         router = self.router
         if self.decision.kind in ("undecided", "provisional"):
-            heard = router.cohere.words(samples, self.default)
-            self.decision = router.gate.decide(heard, samples, self.final)
-            if os.environ.get("PHONON_ASR_DEBUG"):
+            self.decision = router.gate.decide(
+                samples,
+                lambda clip: router.cohere.words(clip, self.default),
+                self.final,
+            )
+            if self.decision.kind in ("plain", "switch"):
+                # no transcript words: this line lands in the app's engine.log
                 print(
-                    f"asr_router: offset={offset_s:.2f} n={len(samples) / RATE:.2f}s final={self.final} "
-                    f"heard={[(w.text, round(w.start, 2), round(w.end, 2)) for w in heard[:3]]} "
-                    f"-> {self.decision.kind}",
+                    f"asr_router: language gate -> {self.decision.kind} {self.decision.code}".rstrip()
+                    + f" at {offset_s + len(samples) / RATE:.1f}s",
                     file=sys.stderr,
                     flush=True,
                 )
-            self.cut_abs = offset_s + self.decision.cut_s
             if self.decision.kind == "undecided":
                 return []
-            if self.decision.kind in ("plain", "provisional"):
-                return [(w.text, w.start + offset_s) for w in heard]
-            self._enter_language()
-        if self.decision.kind == "plain":
-            return [
-                (w.text, w.start + offset_s)
-                for w in router.cohere.words(samples, self.default)
-            ]
+            if self.decision.kind == "switch":
+                self.cut_abs = offset_s + self.decision.cut_s
+                self.awaiting_speech = True
+                self._enter_language()
+        if self.decision.kind in ("plain", "provisional"):
+            return self._default_words(samples, offset_s)
         return self._switched_words(samples, offset_s)
+
+    def _default_words(self, samples, offset_s: float) -> list[tuple[str, float]]:
+        heard = self.router.cohere.words(samples, self.default)
+        return [(w.text, w.start + offset_s) for w in heard]
 
     def _enter_language(self) -> None:
         """Called once when the gate switches: load or drop models by the warm policy, and tell
@@ -271,17 +312,30 @@ class RouterSession:
                 if self.router.fetcher:
                     self.router.fetcher(d.code, name)
                 self.decision = PLAIN
+                self.awaiting_speech = False
                 return
         # the bar tints the capsule and the live text card green while an Indic model hears it
-        self.router.notify({"type": "asr_language", "engine": d.engine, "language": d.code})
+        self.router.notify(
+            {"type": "asr_language", "engine": d.engine, "language": d.code}
+        )
 
     def _switched_words(self, samples, offset_s: float) -> list[tuple[str, float]]:
         d = self.decision
         # the cut is in dictation time; offset_s is where `samples` start in it
         skip = round(max(0.0, self.cut_abs - offset_s) * RATE)
-        if skip >= len(samples):
+        rest = samples[skip:]
+        if self.awaiting_speech:
+            if utterances(speech_frames(rest), GAP_S, min_s=0.1):
+                self.awaiting_speech = False
+            elif self.final:  # released with only the name said: it is the text
+                self.awaiting_speech = False
+                self.decision = PLAIN
+                return self._default_words(samples, offset_s)
+            else:
+                return []
+        if not len(rest):
             return []
-        samples = samples[skip:]
+        samples = rest
         base = offset_s + skip / RATE
         recognizer = (
             self.router.cohere

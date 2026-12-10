@@ -384,6 +384,8 @@ def stream_transcriber(model, req: dict):
         settings["round_every"] = int(req["round_every"])
     stream = StreamTranscriber(transcribe_words, **settings)
     stream.session = session  # the language gate's state (None for Parakeet)
+    if session is not None:
+        stream.hold = lambda: session.pending
     return stream
 
 

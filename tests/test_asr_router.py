@@ -12,6 +12,7 @@ from sidecar.asr_router import (
     normalize_name,
     split_words,
 )
+from sidecar.stream_asr import SCHEME_COHERE, StreamTranscriber
 
 RNG = np.random.default_rng(7)
 
@@ -61,7 +62,7 @@ NAME = Word("Bangla.", 0.2, 0.7)
 # the name, a 0.4 s pause, then speech from 1.1 s: what a spoken "Bangla, ..." looks like
 PAUSED = clip(2.0, (0.2, 0.7), (1.1, 1.9))
 # the name and the speech with no pause: "Spanish is a great language"
-RUN_ON = clip(2.0, (0.2, 1.9))
+RUN_ON = clip(2.4, (0.2, 2.3))
 LONE = clip(1.2, (0.2, 0.7))
 
 
@@ -75,41 +76,89 @@ def test_names_are_matched_by_letters_only():
     assert "swahili" not in table
 
 
-def test_gate_needs_the_pause_measured_on_the_audio():
-    gate = LanguageGate()
-    switched = gate.decide([NAME], PAUSED)
+def decide(words, audio, final=False):
+    return LanguageGate().decide(audio, lambda _clip: list(words), final)
+
+
+def test_a_name_followed_by_a_pause_switches():
+    switched = decide([NAME], PAUSED)
     assert (switched.kind, switched.engine, switched.code) == ("switch", "indic", "bn")
-    assert abs(switched.cut_s - 0.8) < 1e-9  # name end + 0.1, inside the pause
-    # no pause: an ordinary sentence that starts with a language name
-    assert gate.decide([Word("Spanish", 0.2, 0.7)], RUN_ON).kind == "plain"
-    # a pause shorter than the rule
-    short = clip(2.0, (0.2, 0.7), (0.85, 1.9))
-    assert gate.decide([Word("Hindi", 0.2, 0.7)], short).kind == "plain"
+    assert switched.cut_s == pytest.approx(
+        0.8, abs=0.03
+    )  # utterance end + 0.1, in the pause
 
 
-def test_gate_does_not_wait_for_a_second_word_from_the_recognizer():
-    # Cohere told "English" may hear nothing of speech in another language
-    assert LanguageGate().decide([NAME], PAUSED).kind == "switch"
+def test_the_switch_does_not_wait_for_anything_to_be_said_after_the_name():
+    assert decide([NAME], LONE).kind == "switch"
+    # released with only the name said: it is the text
+    assert decide([NAME], LONE, final=True).kind == "plain"
 
 
-def test_a_lone_name_is_text_and_other_first_words_decide_at_once():
-    gate = LanguageGate()
-    assert gate.decide([NAME], LONE).kind == "undecided"  # nothing after it yet
-    assert gate.decide([NAME], LONE, final=True).kind == "plain"
+def test_speech_that_runs_on_is_a_sentence():
+    assert decide([Word("Spanish", 0.2, 0.7)], RUN_ON).kind == "plain"
+    # a gap shorter than the rule does not end the utterance
+    short = clip(2.4, (0.2, 0.7), (0.85, 2.3))
+    assert decide([Word("Hindi", 0.2, 0.7)], short).kind == "plain"
+
+
+def test_while_the_first_utterance_goes_on_words_show_and_nothing_is_decided():
     assert (
-        gate.decide([NAME], clip(0.8, (0.2, 0.7))).kind == "undecided"
-    )  # too little audio
-    assert gate.decide([Word("Hello", 0.2, 0.5)], LONE).kind == "plain"
-    assert gate.decide([], LONE).kind == "undecided"
-    assert gate.decide([], LONE, final=True).kind == "plain"
+        decide([Word("Bungle", 0.2, 0.7)], clip(0.8, (0.2, 0.8))).kind == "provisional"
+    )
+
+
+def test_silence_and_the_click_of_the_key_decide_nothing():
+    def hear(_clip):
+        raise AssertionError("nothing to transcribe")
+
+    gate = LanguageGate()
+    assert gate.decide(clip(0.9), hear).kind == "undecided"
+    assert gate.decide(clip(1.5, (0.05, 0.11)), hear).kind == "undecided"
+    assert gate.decide(clip(1.0), hear, final=True).kind == "plain"
+    assert (
+        gate.decide(clip(9.0), hear).kind == "plain"
+    )  # a voice too quiet to find: give up
+
+
+def test_an_utterance_that_is_not_only_a_language_name_is_text():
+    assert decide([Word("Hello", 0.2, 0.7)], PAUSED).kind == "plain"
+    sentence = [Word("Hindi", 0.2, 0.3), Word("is", 0.3, 0.4), Word("great", 0.4, 0.7)]
+    assert decide(sentence, PAUSED).kind == "plain"
+    assert (
+        decide([Word("Bangla,", 0.2, 0.4), Word("Bengali.", 0.4, 0.7)], PAUSED).kind
+        == "switch"
+    )
+
+
+def test_a_breath_with_no_words_is_skipped_for_the_next_utterance():
+    audio = clip(3.0, (0.1, 0.45), (1.0, 1.5))
+    heard = [[], [NAME]]
+    decision = LanguageGate().decide(audio, lambda _clip: heard.pop(0))
+    assert (decision.kind, decision.code) == ("switch", "bn")
+    assert decision.cut_s == pytest.approx(1.6, abs=0.03)
+
+
+def test_a_word_invented_over_the_silence_before_speech_does_not_close_the_gate():
+    # live.jsonl 2026-12-10 10:17:49: "Thank you." on near-silence, then the spoken "Bangla"
+    r, cohere, loaded, _ = router(
+        {"en": [Word("Thank", 0.0, 0.2), Word("you.", 0.2, 0.35)]},
+        {"bn": [Word("ami", 0.1, 0.3)]},
+    )
+    s = r.session()
+    assert s.words(clip(0.9), 0.0) == []  # the key is down, nothing has been said
+    cohere.script["en"] = [Word("Bangla.", 0.9, 1.3)]
+    s.words(clip(3.0, (0.9, 1.3), (2.2, 2.9)), 0.0)
+    assert loaded == ["bn"]
+    assert s.language == "bn"
 
 
 def test_plain_dictation_never_drops_a_word_and_keeps_indic_warm():
     r, _, loaded, _ = router({"en": [Word("hello", 0.1, 0.4), Word("world", 0.5, 0.9)]})
     r.indic["bn"] = Fake({})  # warm from an earlier dictation
     s = r.session()
-    assert s.words(clip(1.0, (0.1, 0.9)), 0.0) == [("hello", 0.1), ("world", 0.5)]
-    assert s.words(clip(2.0, (0.1, 0.9)), 0.0) == [("hello", 0.1), ("world", 0.5)]
+    assert s.words(clip(1.5, (0.1, 0.9)), 0.0) == [("hello", 0.1), ("world", 0.5)]
+    assert s.words(clip(2.5, (0.1, 0.9)), 0.0) == [("hello", 0.1), ("world", 0.5)]
+    assert not s.pending
     assert "bn" in r.indic  # plain English does not unload it
     assert loaded == []
 
@@ -121,12 +170,13 @@ def test_an_indic_name_switches_loads_once_and_hears_only_audio_after_the_cut():
     s = r.session()
     out = s.words(PAUSED, 0.0)
     assert loaded == ["bn"]
-    # the Indic model got the audio after the cut (0.8 s): its times are shifted by it
-    same(out, [("আমি", 0.8 + 0.05), ("ভালো", 0.8 + 0.4)])
-    assert r.indic["bn"].calls == [("bn", 16000 * 2 - round(0.8 * 16000))]
+    cut = s.cut_abs
+    # the Indic model got the audio after the cut: its times are shifted by it
+    same(out, [("আমি", cut + 0.05), ("ভালো", cut + 0.4)])
+    assert r.indic["bn"].calls == [("bn", 16000 * 2 - round(cut * 16000))]
     # a later round on a longer window: same language, no reload, same cut
     r.indic["bn"].script["bn"] = [Word("আমি", 0.05, 0.3)]
-    same(s.words(clip(3.0, (0.2, 0.7), (1.1, 2.9)), 0.0), [("আমি", 0.85)])
+    same(s.words(clip(3.0, (0.2, 0.7), (1.1, 2.9)), 0.0), [("আমি", cut + 0.05)])
     assert loaded == ["bn"]
     assert s.language == "bn"
     # a window that starts after the cut loses nothing
@@ -139,38 +189,64 @@ def test_a_cohere_name_switches_language_and_unloads_indic():
     )
     r.indic["bn"] = Fake({})
     s = r.session()
-    same(s.words(PAUSED, 0.0), [("hola", 0.8 + 0.3)])
+    out = s.words(PAUSED, 0.0)
+    same(out, [("hola", s.cut_abs + 0.3)])
     assert r.indic == {}
     assert cohere.calls[-1][0] == "es"  # Cohere heard it with the language code
     assert s.language == "es"
 
 
 def test_a_name_in_neither_model_is_plain_dictation():
-    heard = [Word("Swahili", 0.2, 0.7), Word("habari", 1.2, 1.5)]
-    r, _, loaded, _ = router({"en": heard})
+    r, _, loaded, _ = router({"en": [Word("Swahili", 0.2, 0.7)]})
     out = r.session().words(PAUSED, 0.0)
-    assert [w for w, _ in out] == ["Swahili", "habari"]
+    assert [w for w, _ in out] == ["Swahili"]
     assert loaded == []
 
 
 def test_a_missing_indic_file_falls_back_to_plain_and_says_so():
-    heard = [Word("Hindi", 0.2, 0.7), Word("namaste", 1.2, 1.6)]
-    r, _, _, events = router({"en": heard}, missing=("hi",))
-    out = r.session().words(PAUSED, 0.0)
-    assert [w for w, _ in out] == ["Hindi", "namaste"]
+    r, _, _, events = router({"en": [Word("Hindi", 0.2, 0.7)]}, missing=("hi",))
+    s = r.session()
+    assert [w for w, _ in s.words(PAUSED, 0.0)] == ["Hindi"]
+    assert not s.pending
     assert {"type": "asr_language_missing", "language": "hi"} in events
 
 
-def test_undecided_returns_nothing_until_speech_follows_then_decides():
-    r, _, _, _ = router({"en": [NAME]}, {"bn": [Word("ami", 0.1, 0.3)]})
+def test_a_lone_name_shows_nothing_until_speech_follows_and_is_text_if_none_does():
+    r, _, loaded, _ = router({"en": [NAME]}, {"bn": [Word("ami", 0.1, 0.3)]})
     s = r.session()
     assert s.words(LONE, 0.0) == []
+    assert loaded == ["bn"]  # already loading while the speaker pauses
+    assert s.pending
     assert s.words(PAUSED, 0.0)[0][0] == "ami"
-    # release with only the name heard: it is text
+    assert not s.pending
     r2, _, _, _ = router({"en": [NAME]})
     s2 = r2.session()
+    assert s2.words(LONE, 0.0) == []
     s2.mark_final()
     assert s2.words(LONE, 0.0) == [("Bangla.", 0.2)]
+
+
+def stream(session, audio, chunk=1600):
+    transcriber = StreamTranscriber(session.words, **SCHEME_COHERE)
+    transcriber.hold = lambda: session.pending
+    for i in range(0, len(audio), chunk):
+        transcriber.feed(audio[i : i + chunk])
+    return transcriber
+
+
+def test_through_the_stream_the_switch_happens_during_the_pause_after_the_name():
+    r, _, loaded, _ = router({"en": [NAME]}, {"bn": [Word("ami", 0.1, 0.3)]})
+    s = r.session()
+    stream(s, clip(2.5, (0.2, 0.7)))  # the name, then the speaker waits
+    assert loaded == ["bn"]
+
+
+def test_through_the_stream_a_lone_name_released_is_typed():
+    r, _, _, _ = router({"en": [NAME]}, {})
+    s = r.session()
+    transcriber = stream(s, clip(2.0, (0.2, 0.7)))
+    s.mark_final()
+    assert transcriber.finish() == "Bangla."
 
 
 def test_split_words_spreads_times_by_length():
@@ -178,31 +254,6 @@ def test_split_words_spreads_times_by_length():
     assert [w.text for w in words] == ["ab", "cdef"]
     assert words[0].start == 1.0 and abs(words[1].end - 2.2) < 1e-6
     assert words[0].end <= words[1].start + 1e-9
-
-
-def test_a_word_cut_off_by_the_end_of_the_audio_is_not_believed_yet():
-    gate = LanguageGate()
-    early = clip(0.8, (0.2, 0.8))
-    assert gate.decide([Word("Bungle", 0.24, 0.64)], early).kind == "provisional"
-    assert (
-        gate.decide([Word("Bungle", 0.24, 0.64)], clip(1.2, (0.2, 1.2))).kind == "plain"
-    )
-    assert gate.decide([Word("Bungle", 0.24, 0.64)], early, final=True).kind == "plain"
-
-
-def test_a_name_heard_late_still_switches_after_a_misheard_start():
-    r, _, loaded, _ = router(
-        {"en": [Word("Bangla.", 0.2, 0.7)]}, {"bn": [Word("ami", 0.1, 0.3)]}
-    )
-    s = r.session()
-    r.cohere.script["en"] = [Word("Bungle", 0.24, 0.64)]
-    first = s.words(clip(0.8, (0.2, 0.8)), 0.0)  # words show while the gate waits
-    assert first == [("Bungle", 0.24)]
-    assert loaded == []
-    r.cohere.script["en"] = [Word("Bangla.", 0.2, 0.7)]
-    out = s.words(PAUSED, 0.0)
-    assert loaded == ["bn"]
-    same(out, [("ami", 0.8 + 0.1)])
 
 
 def test_a_switch_tells_the_bar_which_engine_hears_the_dictation():
@@ -232,10 +283,10 @@ def test_a_cold_model_reports_loading_before_the_switch_and_a_warm_one_does_not(
 
 
 def test_a_missing_model_starts_its_download_and_the_dictation_stays_plain():
-    r, _, _, events = router({"en": [NAME, Word("ami", 1.2, 1.4)]}, missing=("bn",))
+    r, _, _, events = router({"en": [NAME]}, missing=("bn",))
     started = []
     r.fetcher = lambda code, name: started.append((code, name))
     out = r.session().words(PAUSED, 0.0)
     assert started == [("bn", "Bangla")]
-    assert [w for w, _ in out] == ["Bangla.", "ami"]
+    assert [w for w, _ in out] == ["Bangla."]
     assert "asr_language" not in [e["type"] for e in events]
