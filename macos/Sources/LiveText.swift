@@ -503,6 +503,9 @@ final class LiveTextState: ObservableObject {
     @Published private(set) var tail: [String] = []
     /// An Indic speech model hears this dictation: the card is tinted green.
     @Published var indic = false
+    /// A speech model for the language just named is loading or downloading (engine
+    /// `asr_language_progress`). Not cleared by `reset()`: a download outlives the dictation.
+    @Published var languageNote: LiveLanguageNote?
     /// The draft stopped at the refiner's output budget, so its end is missing.
     @Published private(set) var complete = true
     /// The key is held: the dot shows. Off from key up.
@@ -1022,7 +1025,11 @@ struct LiveTextView: View {
                             sweep: state.isCorrecting ? LiveSweep.phase(at: now) : nil)
                     }
                 }
-                if state.isCorrecting {
+                if let note = state.languageNote {
+                    LanguageNote(note: note, animated: fixedTime == nil)
+                        .padding(.top, 6)
+                        .transition(.opacity)
+                } else if state.isCorrecting {
                     CorrectionNote(animated: fixedTime == nil)
                         .padding(.top, 6)
                         .transition(.opacity)
@@ -1034,8 +1041,96 @@ struct LiveTextView: View {
         .hueRotation(.degrees(state.indic ? LiveTextMetrics.indicHue : 0))
         .animation(.easeOut(duration: 0.3), value: state.indic)
         .animation(.easeOut(duration: 0.15), value: state.isCorrecting)
+        .animation(.easeOut(duration: 0.15), value: state.languageNote)
         .padding(.top, LiveTextPanel.topMargin)
         .frame(width: LiveTextPanel.size.width, height: LiveTextPanel.size.height)
+    }
+}
+
+/// What the language note says: loading a model that is on disk (no percentage), downloading
+/// one (`progress` 0...1), or how that ended.
+struct LiveLanguageNote: Equatable {
+    enum Phase: Equatable { case loading, downloading, ready, failed }
+    var name: String
+    var phase: Phase
+    var progress: Double?
+
+    var text: String {
+        switch phase {
+        case .loading: return "Loading \(name)…"
+        case .downloading:
+            if let progress { return "Downloading \(name) · \(Int((progress * 100).rounded()))%" }
+            return "Downloading \(name)…"
+        case .ready: return "\(name) is ready. Say it again"
+        case .failed: return "Couldn't download \(name)"
+        }
+    }
+
+    /// The bar fills with `progress`; without one (loading) a band of light moves along it.
+    var determinate: Bool { phase == .downloading && progress != nil || phase == .ready }
+}
+
+/// "Loading / downloading the language", shown under the card: a label over a gradient bar that
+/// fills as the download goes, or a moving band of light while a model loads from disk.
+struct LanguageNote: View {
+    let note: LiveLanguageNote
+    var animated = true
+
+    var body: some View {
+        if animated {
+            TimelineView(.animation(minimumInterval: 1.0 / 30)) { context in
+                content(time: context.date.timeIntervalSinceReferenceDate)
+            }
+        } else {
+            content(time: 0)
+        }
+    }
+
+    private static let trackWidth: CGFloat = 220
+    private static let trackHeight: CGFloat = 4
+
+    private func content(time: TimeInterval) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text(note.text)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundColor(note.phase == .failed ? LiveRGB.muted.color : LiveRGB.ink.color)
+                .lineLimit(1)
+            if note.phase != .failed {
+                bar(time: time)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+        .background(Capsule().fill(LiveRGB(0x2a1608).color))
+        .overlay(Capsule().strokeBorder(LiveRGB.dotLit.color.opacity(0.55), lineWidth: 1.2))
+        .shadow(color: .black.opacity(0.5), radius: 6, y: 3)
+    }
+
+    /// Amber to glow, so the card's hue rotation makes it green for an Indic language.
+    private var gradient: LinearGradient {
+        LinearGradient(
+            colors: [LiveRGB.dotRest.color, LiveRGB.dotLit.color, LiveRGB.glow.color],
+            startPoint: .leading, endPoint: .trailing)
+    }
+
+    private func bar(time: TimeInterval) -> some View {
+        let width = Self.trackWidth
+        return ZStack(alignment: .leading) {
+            Capsule().fill(Color.white.opacity(0.12))
+            if note.determinate {
+                Capsule().fill(gradient)
+                    .frame(width: max(width * CGFloat(min(max(note.progress ?? 1, 0), 1)), Self.trackHeight))
+            } else {
+                // a band a third of the track long, sliding left to right and wrapping
+                let band = width / 3
+                let phase = CGFloat((time / 1.1).truncatingRemainder(dividingBy: 1))
+                Capsule().fill(gradient)
+                    .frame(width: band)
+                    .offset(x: -band + (width + band) * phase)
+            }
+        }
+        .frame(width: width, height: Self.trackHeight)
+        .clipShape(Capsule())
     }
 }
 

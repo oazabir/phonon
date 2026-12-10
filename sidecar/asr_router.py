@@ -182,6 +182,8 @@ class Router:
         self.gate = gate or LanguageGate()
         self.notify = notify or (lambda event: None)
         self.indic: dict[str, Recognizer] = {}
+        # starts a background download of a missing language's files: fn(code, name)
+        self.fetcher: Callable[[str, str], None] | None = None
 
     def session(self, default_language: str | None = None) -> RouterSession:
         return RouterSession(self, default_language or self.default_language)
@@ -245,21 +247,33 @@ class RouterSession:
         return self._switched_words(samples, offset_s)
 
     def _enter_language(self) -> None:
-        """Called once when the gate switches: load or drop models by the warm policy."""
+        """Called once when the gate switches: load or drop models by the warm policy, and tell
+        the bar (progress while a cold model loads, then which engine hears the dictation)."""
         d = self.decision
+        name = d.name.strip(" .,;:!?\"'") or d.code
         if d.engine == "cohere":
             self.router.release_indic()
         else:
+            if d.code not in self.router.indic:
+                self.router.notify(
+                    {
+                        "type": "asr_language_progress",
+                        "engine": "indic",
+                        "language": d.code,
+                        "name": name,
+                        "phase": "loading",
+                    }
+                )
             try:
                 self.router.indic_model(d.code)
             except ModelMissing:
                 self.router.notify({"type": "asr_language_missing", "language": d.code})
+                if self.router.fetcher:
+                    self.router.fetcher(d.code, name)
                 self.decision = PLAIN
                 return
         # the bar tints the capsule and the live text card green while an Indic model hears it
-        self.router.notify(
-            {"type": "asr_language", "engine": d.engine, "language": d.code}
-        )
+        self.router.notify({"type": "asr_language", "engine": d.engine, "language": d.code})
 
     def _switched_words(self, samples, offset_s: float) -> list[tuple[str, float]]:
         d = self.decision

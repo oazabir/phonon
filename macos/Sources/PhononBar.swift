@@ -3378,6 +3378,33 @@ final class AppController: NSObject, NSApplicationDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + 1, execute: work)
     }
 
+    /// A language model loads or downloads because the dictation named it: the card shows a
+    /// gradient progress bar (green for Indic) until it is ready.
+    private func handleLanguageProgress(_ ev: [String: Any]) {
+        let name = (ev["name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "language"
+        let indic = (ev["engine"] as? String) == "indic"
+        let progress = ev["pct"] as? Double
+        let phase: LiveLanguageNote.Phase
+        switch ev["phase"] as? String ?? "" {
+        case "downloading": phase = .downloading
+        case "ready": phase = .ready
+        case "failed": phase = .failed
+        default: phase = .loading
+        }
+        if indic && (phase == .loading || phase == .downloading) {
+            state.indic = true
+            liveText.indic = true
+        }
+        let note = LiveLanguageNote(name: name, phase: phase, progress: progress)
+        liveText.languageNote = note
+        // the end of a download is shown for a few seconds, then goes
+        if phase == .ready || phase == .failed {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
+                if self?.liveText.languageNote == note { self?.liveText.languageNote = nil }
+            }
+        }
+    }
+
     private func handleEngine(_ ev: [String: Any]) {
         let type = ev["type"] as? String ?? ""
         switch type {
@@ -3395,6 +3422,9 @@ final class AppController: NSObject, NSApplicationDelegate {
             let indic = (ev["engine"] as? String) == "indic"
             state.indic = indic
             liveText.indic = indic
+            liveText.languageNote = nil  // the model is ready
+        case "asr_language_progress":
+            handleLanguageProgress(ev)
         case "ready":
             enginesReady = true
             engineStreamRefine = StreamRefine.enabled(readyEvent: ev)

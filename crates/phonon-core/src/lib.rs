@@ -139,6 +139,15 @@ pub enum EngineEvent {
     AsrLanguageMissing {
         language: String,
     },
+    /// A language model loads or downloads for the dictation (`AsrEvent::LanguageProgress`).
+    AsrLanguageProgress {
+        engine: String,
+        language: String,
+        name: String,
+        phase: String,
+        pct: Option<f64>,
+        msg: String,
+    },
     /// A dictation switched language by its first word: `{"type":"asr_language","engine":..,
     /// "language":..}`. The bar tints the capsule and live text green for "indic".
     AsrLanguage {
@@ -586,6 +595,21 @@ impl Engine {
                         });
                     }
                 }
+                AsrEvent::LanguageProgress {
+                    engine,
+                    language,
+                    name,
+                    phase,
+                    pct,
+                    msg,
+                } => out.push(EngineEvent::AsrLanguageProgress {
+                    engine,
+                    language,
+                    name,
+                    phase,
+                    pct,
+                    msg,
+                }),
                 AsrEvent::Language { engine, language } => {
                     out.push(EngineEvent::AsrLanguage { engine, language })
                 }
@@ -2161,6 +2185,17 @@ fn emit_engine_event(ev: &EngineEvent) {
         })),
         EngineEvent::DraftResult { .. } => emit(&draft_json(ev).unwrap_or_default()),
         EngineEvent::MeetingSpan { .. } => emit(&meeting_span_json(ev).unwrap_or_default()),
+        EngineEvent::AsrLanguageProgress {
+            engine,
+            language,
+            name,
+            phase,
+            pct,
+            msg,
+        } => emit(&json!({
+            "type": "asr_language_progress", "engine": engine, "language": language,
+            "name": name, "phase": phase, "pct": pct, "msg": msg,
+        })),
         EngineEvent::AsrLanguage { engine, language } => {
             emit(&json!({"type": "asr_language", "engine": engine, "language": language}))
         }

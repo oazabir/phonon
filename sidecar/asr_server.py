@@ -24,6 +24,7 @@ import base64
 import json
 import os
 import sys
+import threading
 import time
 import traceback
 import wave
@@ -67,9 +68,14 @@ def asr_engine() -> str:
     return "parakeet" if value == "parakeet" else "cohere"
 
 
+_EMIT_LOCK = threading.Lock()
+
+
 def emit(obj: dict) -> None:
-    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
-    sys.stdout.flush()
+    line = json.dumps(obj, ensure_ascii=False) + "\n"
+    with _EMIT_LOCK:  # a background download reports from its own thread
+        sys.stdout.write(line)
+        sys.stdout.flush()
 
 
 def decode_pcm16(encoded: str):
@@ -470,9 +476,51 @@ class CohereBackend:
         self.store = store
         self.preprocessor_config = cohere.preprocessor_config
         self.router = Router(cohere, store.load, notify=emit)
+        self.router.fetcher = self.fetch_in_background
+        self._fetching: set[str] = set()
 
     def transcribe_samples(self, samples):
         return self.cohere.transcribe_samples(samples, self.router.default_language)
+
+    def fetch_in_background(self, code: str, name: str) -> None:
+        """A language was asked for by name and its files are missing: download them without
+        holding up dictation, reporting progress to the bar."""
+        if code in self._fetching:
+            return
+        self._fetching.add(code)
+
+        def progress(phase: str, pct: float | None = None, msg: str = "") -> None:
+            emit(
+                {
+                    "type": "asr_language_progress",
+                    "engine": "indic",
+                    "language": code,
+                    "name": name,
+                    "phase": phase,
+                    "pct": pct,
+                    "msg": msg,
+                }
+            )
+
+        def work() -> None:
+            last = [-1]
+
+            def report(pct: float) -> None:
+                if int(pct * 100) != last[0]:
+                    last[0] = int(pct * 100)
+                    progress("downloading", pct)
+
+            try:
+                progress("downloading", 0.0)
+                self.store.fetch(code, report)
+                progress("ready", 1.0)
+            except Exception as e:  # noqa: BLE001
+                print(f"asr_server: fetching {code} failed: {e}", file=sys.stderr)
+                progress("failed", None, str(e))
+            finally:
+                self._fetching.discard(code)
+
+        threading.Thread(target=work, name=f"fetch-{code}", daemon=True).start()
 
     def new_session(self, req: dict):
         # a warm IndicConformer model is the one thing this process can give back when the Mac

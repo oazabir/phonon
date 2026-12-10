@@ -83,3 +83,36 @@ final class IndicTintTests: XCTestCase {
         XCTAssertFalse(pill.indic)
     }
 }
+
+@MainActor
+final class LanguageNoteTests: XCTestCase {
+    func testTheNoteSaysWhatIsHappening() {
+        XCTAssertEqual(LiveLanguageNote(name: "Bangla", phase: .loading, progress: nil).text, "Loading Bangla…")
+        XCTAssertEqual(
+            LiveLanguageNote(name: "Bangla", phase: .downloading, progress: 0.426).text,
+            "Downloading Bangla · 43%")
+        XCTAssertFalse(LiveLanguageNote(name: "Bangla", phase: .loading, progress: nil).determinate)
+        XCTAssertTrue(LiveLanguageNote(name: "Bangla", phase: .downloading, progress: 0.2).determinate)
+        XCTAssertEqual(
+            LiveLanguageNote(name: "Bangla", phase: .failed, progress: nil).text, "Couldn't download Bangla")
+    }
+
+    func testTheCardShowsTheNoteWithAGradientBar() throws {
+        let state = LiveTextState()
+        state.setTranscript("ami")
+        state.indic = true
+        state.languageNote = LiveLanguageNote(name: "Bangla", phase: .downloading, progress: 0.5)
+        let view = LiveTextView(state: state, fixedTime: 1)
+            .frame(width: 520, height: 170)
+            .background(Color(red: 0.07, green: 0.066, blue: 0.063))
+            .environment(\.colorScheme, .dark)
+        let renderer = ImageRenderer(content: view)
+        renderer.scale = 2
+        let image = try XCTUnwrap(renderer.cgImage)
+        if let dir = ProcessInfo.processInfo.environment["PHONON_RENDER_DIR"] {
+            try NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])?.write(
+                to: URL(fileURLWithPath: dir).appendingPathComponent("language-note.png"))
+        }
+        XCTAssertEqual(image.width, 1040)
+    }
+}

@@ -186,6 +186,8 @@ struct SidecarMsg {
     index: Option<usize>,
     language: Option<String>,
     engine: Option<String>,
+    name: Option<String>,
+    phase: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -208,6 +210,16 @@ pub enum AsrEvent {
     /// this Mac: it was transcribed as the default language.
     LanguageMissing {
         language: String,
+    },
+    /// A language model is loading or downloading for a dictation that named it: `phase` is
+    /// "loading" (no `pct`), "downloading", "ready" or "failed" (`msg` says why).
+    LanguageProgress {
+        engine: String,
+        language: String,
+        name: String,
+        phase: String,
+        pct: Option<f64>,
+        msg: String,
     },
     /// The dictation switched language by its first word: `engine` is "cohere" or "indic".
     Language {
@@ -307,6 +319,14 @@ impl AsrSidecar {
                         id: msg.id,
                         index: msg.index.unwrap_or(0),
                         text: msg.text.unwrap_or_default(),
+                    },
+                    "asr_language_progress" => AsrEvent::LanguageProgress {
+                        engine: msg.engine.unwrap_or_default(),
+                        language: msg.language.unwrap_or_default(),
+                        name: msg.name.unwrap_or_default(),
+                        phase: msg.phase.unwrap_or_default(),
+                        pct: msg.pct,
+                        msg: msg.msg.unwrap_or_default(),
                     },
                     "asr_language" => AsrEvent::Language {
                         engine: msg.engine.unwrap_or_default(),

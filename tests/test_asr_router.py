@@ -158,7 +158,7 @@ def test_a_missing_indic_file_falls_back_to_plain_and_says_so():
     r, _, _, events = router({"en": heard}, missing=("hi",))
     out = r.session().words(PAUSED, 0.0)
     assert [w for w, _ in out] == ["Hindi", "namaste"]
-    assert events == [{"type": "asr_language_missing", "language": "hi"}]
+    assert {"type": "asr_language_missing", "language": "hi"} in events
 
 
 def test_undecided_returns_nothing_until_speech_follows_then_decides():
@@ -208,7 +208,7 @@ def test_a_name_heard_late_still_switches_after_a_misheard_start():
 def test_a_switch_tells_the_bar_which_engine_hears_the_dictation():
     r, _, _, events = router({"en": [NAME]}, {"bn": [Word("ami", 0.1, 0.3)]})
     r.session().words(PAUSED, 0.0)
-    assert events == [{"type": "asr_language", "engine": "indic", "language": "bn"}]
+    assert events[-1] == {"type": "asr_language", "engine": "indic", "language": "bn"}
     r2, _, _, events2 = router(
         {"en": [Word("Spanish,", 0.2, 0.7)], "es": [Word("hola", 0.3, 0.6)]}
     )
@@ -216,6 +216,26 @@ def test_a_switch_tells_the_bar_which_engine_hears_the_dictation():
     assert events2 == [{"type": "asr_language", "engine": "cohere", "language": "es"}]
     r3, _, _, events3 = router({"en": [Word("Hindi", 0.2, 0.7)]}, missing=("hi",))
     r3.session().words(PAUSED, 0.0)
-    assert [e["type"] for e in events3] == [
-        "asr_language_missing"
+    assert "asr_language" not in [
+        e["type"] for e in events3
     ]  # no tint when nothing switched
+
+
+def test_a_cold_model_reports_loading_before_the_switch_and_a_warm_one_does_not():
+    r, _, _, events = router({"en": [NAME]}, {"bn": [Word("ami", 0.1, 0.3)]})
+    r.session().words(PAUSED, 0.0)
+    assert [e["type"] for e in events] == ["asr_language_progress", "asr_language"]
+    assert events[0]["phase"] == "loading" and events[0]["name"] == "Bangla"
+    events.clear()
+    r.session().words(PAUSED, 0.0)  # warm now
+    assert [e["type"] for e in events] == ["asr_language"]
+
+
+def test_a_missing_model_starts_its_download_and_the_dictation_stays_plain():
+    r, _, _, events = router({"en": [NAME, Word("ami", 1.2, 1.4)]}, missing=("bn",))
+    started = []
+    r.fetcher = lambda code, name: started.append((code, name))
+    out = r.session().words(PAUSED, 0.0)
+    assert started == [("bn", "Bangla")]
+    assert [w for w, _ in out] == ["Bangla.", "ami"]
+    assert "asr_language" not in [e["type"] for e in events]
