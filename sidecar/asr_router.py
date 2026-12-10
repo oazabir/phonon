@@ -249,12 +249,17 @@ class RouterSession:
         d = self.decision
         if d.engine == "cohere":
             self.router.release_indic()
-            return
-        try:
-            self.router.indic_model(d.code)
-        except ModelMissing:
-            self.router.notify({"type": "asr_language_missing", "language": d.code})
-            self.decision = PLAIN
+        else:
+            try:
+                self.router.indic_model(d.code)
+            except ModelMissing:
+                self.router.notify({"type": "asr_language_missing", "language": d.code})
+                self.decision = PLAIN
+                return
+        # the bar tints the capsule and the live text card green while an Indic model hears it
+        self.router.notify(
+            {"type": "asr_language", "engine": d.engine, "language": d.code}
+        )
 
     def _switched_words(self, samples, offset_s: float) -> list[tuple[str, float]]:
         d = self.decision

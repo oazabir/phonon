@@ -964,6 +964,7 @@ goes to it. Otherwise nothing changes: "Spanish is a beautiful language" is dict
 name at release is text; a name in neither list is text. Cohere wins a name in both lists. An
 Indic language whose file is missing is dictated as the default language and the sidecar emits
 `asr_language_missing` (the engine passes it on as `{"type":"asr_language_missing"}`).
+While an Indic model hears a dictation the sidecar emits `asr_language` (`engine` "indic"); the engine passes it on and the bar turns the capsule and the live text card green (a hue rotation of the amber look) until the next dictation.
 A warm Indic model is also dropped under critical kernel memory pressure (checked as a dictation starts)
 and on the `asr_release` command.
 

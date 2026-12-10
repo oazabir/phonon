@@ -185,6 +185,7 @@ struct SidecarMsg {
     partial: bool,
     index: Option<usize>,
     language: Option<String>,
+    engine: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -206,6 +207,11 @@ pub enum AsrEvent {
     /// A dictation began with the name of an IndicConformer language whose files are not on
     /// this Mac: it was transcribed as the default language.
     LanguageMissing {
+        language: String,
+    },
+    /// The dictation switched language by its first word: `engine` is "cohere" or "indic".
+    Language {
+        engine: String,
         language: String,
     },
     /// A speech segment closed by a pause during a segment stream, transcribed on its own.
@@ -301,6 +307,10 @@ impl AsrSidecar {
                         id: msg.id,
                         index: msg.index.unwrap_or(0),
                         text: msg.text.unwrap_or_default(),
+                    },
+                    "asr_language" => AsrEvent::Language {
+                        engine: msg.engine.unwrap_or_default(),
+                        language: msg.language.unwrap_or_default(),
                     },
                     "asr_language_missing" => AsrEvent::LanguageMissing {
                         language: msg.language.unwrap_or_default(),

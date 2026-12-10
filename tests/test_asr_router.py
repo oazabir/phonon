@@ -203,3 +203,19 @@ def test_a_name_heard_late_still_switches_after_a_misheard_start():
     out = s.words(PAUSED, 0.0)
     assert loaded == ["bn"]
     same(out, [("ami", 0.8 + 0.1)])
+
+
+def test_a_switch_tells_the_bar_which_engine_hears_the_dictation():
+    r, _, _, events = router({"en": [NAME]}, {"bn": [Word("ami", 0.1, 0.3)]})
+    r.session().words(PAUSED, 0.0)
+    assert events == [{"type": "asr_language", "engine": "indic", "language": "bn"}]
+    r2, _, _, events2 = router(
+        {"en": [Word("Spanish,", 0.2, 0.7)], "es": [Word("hola", 0.3, 0.6)]}
+    )
+    r2.session().words(PAUSED, 0.0)
+    assert events2 == [{"type": "asr_language", "engine": "cohere", "language": "es"}]
+    r3, _, _, events3 = router({"en": [Word("Hindi", 0.2, 0.7)]}, missing=("hi",))
+    r3.session().words(PAUSED, 0.0)
+    assert [e["type"] for e in events3] == [
+        "asr_language_missing"
+    ]  # no tint when nothing switched

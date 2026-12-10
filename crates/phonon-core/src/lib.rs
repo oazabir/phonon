@@ -139,6 +139,12 @@ pub enum EngineEvent {
     AsrLanguageMissing {
         language: String,
     },
+    /// A dictation switched language by its first word: `{"type":"asr_language","engine":..,
+    /// "language":..}`. The bar tints the capsule and live text green for "indic".
+    AsrLanguage {
+        engine: String,
+        language: String,
+    },
     /// Dictation started or stopped holding meeting work back (`meeting::QuietWatch`):
     /// `{"type":"dictation","quiet":..}`. The bar pauses its meeting cleanup while not quiet.
     DictationQuiet {
@@ -579,6 +585,9 @@ impl Engine {
                             partial,
                         });
                     }
+                }
+                AsrEvent::Language { engine, language } => {
+                    out.push(EngineEvent::AsrLanguage { engine, language })
                 }
                 AsrEvent::LanguageMissing { language } => {
                     out.push(EngineEvent::AsrLanguageMissing { language })
@@ -2152,6 +2161,9 @@ fn emit_engine_event(ev: &EngineEvent) {
         })),
         EngineEvent::DraftResult { .. } => emit(&draft_json(ev).unwrap_or_default()),
         EngineEvent::MeetingSpan { .. } => emit(&meeting_span_json(ev).unwrap_or_default()),
+        EngineEvent::AsrLanguage { engine, language } => {
+            emit(&json!({"type": "asr_language", "engine": engine, "language": language}))
+        }
         EngineEvent::AsrLanguageMissing { language } => {
             emit(&json!({"type": "asr_language_missing", "language": language}))
         }

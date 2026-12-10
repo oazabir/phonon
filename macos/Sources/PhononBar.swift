@@ -66,6 +66,8 @@ final class PillState: ObservableObject {
 
     @Published var mode: Mode = .hidden
     @Published var level = 0.0
+    /// An Indic speech model hears this dictation (the engine's `asr_language`): the capsule is green.
+    @Published var indic = false
     @Published var streamingPreviewEnabled = true
     /// A meeting is being recorded: the red light shows in the capsule.
     @Published var meetingRecording = false
@@ -98,6 +100,7 @@ final class PillState: ObservableObject {
     /// Key down: the light is on this frame, before the mic opens or the model answers. `still` is the system's
     /// Reduce Motion / Low Power answer (tests pass it).
     func ignite(now: Date = Date(), still: Bool? = nil) {
+        indic = false
         reduceMotion = still ?? Self.systemWantsStillLight
         beat = .ignite(at: now)
     }
@@ -1144,6 +1147,8 @@ struct PillView: View {
                     radius: 4,
                     y: 1
                 )
+                .hueRotation(.degrees(state.indic ? LiveTextMetrics.indicHue : 0))
+                .animation(.easeOut(duration: 0.3), value: state.indic)
                 .frame(width: size.width, height: size.height)
                 .overlay(alignment: dictating ? .leading : .center) {
                     if state.meetingRecording {
@@ -3385,6 +3390,11 @@ final class AppController: NSObject, NSApplicationDelegate {
                 detail: ev["msg"] as? String ?? "",
                 loadMs: ev["load_ms"] as? Double
             )
+        case "asr_language":
+            // a dictation that began with an Indic language's name: capsule and card turn green
+            let indic = (ev["engine"] as? String) == "indic"
+            state.indic = indic
+            liveText.indic = indic
         case "ready":
             enginesReady = true
             engineStreamRefine = StreamRefine.enabled(readyEvent: ev)

@@ -25,6 +25,8 @@ enum LiveTextStyle: String, Codable, CaseIterable, Identifiable {
 /// was 420 pt and 13.5 pt, which read too small; the width grew with the type so a line
 /// holds about as many words).
 enum LiveTextMetrics {
+    /// Degrees that turn the capsule's amber (about 25°) into green (about 130°).
+    static let indicHue: Double = 105
     static let cardWidth: CGFloat = 520
     static let fontSize: CGFloat = 17
     static let lineHeight: CGFloat = fontSize * 1.45
@@ -499,6 +501,8 @@ enum LiveTextPolicy {
 final class LiveTextState: ObservableObject {
     @Published private(set) var items: [LiveItem] = []
     @Published private(set) var tail: [String] = []
+    /// An Indic speech model hears this dictation: the card is tinted green.
+    @Published var indic = false
     /// The draft stopped at the refiner's output budget, so its end is missing.
     @Published private(set) var complete = true
     /// The key is held: the dot shows. Off from key up.
@@ -566,6 +570,7 @@ final class LiveTextState: ObservableObject {
     var correctedText: String { correctedWords.joined(separator: " ") }
 
     func reset() {
+        indic = false
         items = []
         tail = []
         complete = true
@@ -1025,6 +1030,9 @@ struct LiveTextView: View {
             }
             Spacer(minLength: 0)
         }
+        // the card's browns and ambers turn green while an Indic model is listening
+        .hueRotation(.degrees(state.indic ? LiveTextMetrics.indicHue : 0))
+        .animation(.easeOut(duration: 0.3), value: state.indic)
         .animation(.easeOut(duration: 0.15), value: state.isCorrecting)
         .padding(.top, LiveTextPanel.topMargin)
         .frame(width: LiveTextPanel.size.width, height: LiveTextPanel.size.height)
