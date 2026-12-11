@@ -955,7 +955,8 @@ heard by **IndicConformer 600M** (sherpa-onnx, int8, one ~660 MB file per langua
 pinned, sha256-checked file under `<data dir>/models/indic-conformer/<revision>/`.
 
 **Language by first word** (`sidecar/asr_router.py`, names in `sidecar/asr_languages.json`):
-a dictation always starts as English (setting `language` on `stream_start` overrides). The gate
+a dictation is heard in the chosen language, English until another is named (setting `language`
+on `stream_start` overrides). The gate
 works on the audio first: it takes the first utterance (at least 0.2 s of sound; the key's click
 and silence do not count), waits for 0.25 s of quiet after it, and has Cohere transcribe that
 utterance alone. If it is only a language name, the dictation switches right then, during the
@@ -963,12 +964,17 @@ pause: the name is consumed and the rest is transcribed in that language. A Cohe
 switches Cohere's language code and releases any warm Indic model; an Indic language loads its
 model (kept warm after the dictation) and the audio after the name goes to it. Otherwise nothing
 changes: "Spanish is a beautiful language" (an utterance over 1.5 s, or more than the name) is
-dictation; a lone name at release is typed; a name in neither list is text. What the recognizer
+dictation in the chosen language; a lone name at release is typed and chosen; a name in neither
+list is text. What the recognizer
 makes up over silence ("Thank you.") decides nothing. Until the gate settles, the stream runs
 rounds over silence too (`StreamTranscriber.hold`). Cohere wins a name in both lists. An
 Indic language whose file is missing is dictated as the default language and the sidecar emits
 `asr_language_missing` (the engine passes it on as `{"type":"asr_language_missing"}`).
-While an Indic model hears a dictation the sidecar emits `asr_language` (`engine` "indic"); the engine passes it on and the bar turns the capsule and the live text card green (a hue rotation of the amber look) until the next dictation.
+**The choice stays** until another language is named ("English" goes back): it is saved in
+`<data dir>/asr_language.json`, so it holds after a restart. Meetings keep their own language,
+and the engine's warm-up clips are always English. The sidecar emits `asr_language` at startup
+and at every choice; while the engine is "indic" the bar shows a green gradient on the capsule,
+at rest too, and tints the live text card green.
 A warm Indic model is also dropped under critical kernel memory pressure (checked as a dictation starts)
 and on the `asr_release` command.
 

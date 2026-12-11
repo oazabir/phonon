@@ -66,7 +66,8 @@ final class PillState: ObservableObject {
 
     @Published var mode: Mode = .hidden
     @Published var level = 0.0
-    /// An Indic speech model hears this dictation (the engine's `asr_language`): the capsule is green.
+    /// The chosen language is heard by an Indic speech model (the engine's `asr_language`): the
+    /// capsule is green, at rest too, until another language is chosen.
     @Published var indic = false
     @Published var streamingPreviewEnabled = true
     /// A meeting is being recorded: the red light shows in the capsule.
@@ -100,7 +101,6 @@ final class PillState: ObservableObject {
     /// Key down: the light is on this frame, before the mic opens or the model answers. `still` is the system's
     /// Reduce Motion / Low Power answer (tests pass it).
     func ignite(now: Date = Date(), still: Bool? = nil) {
-        indic = false
         reduceMotion = still ?? Self.systemWantsStillLight
         beat = .ignite(at: now)
     }
@@ -1132,22 +1132,17 @@ struct PillView: View {
             Capsule(style: .continuous)
                 .fill(
                     LinearGradient(
-                        stops: lightLook(at: date, energy: energy).stops.map {
-                            Gradient.Stop(
-                                color: Color(red: $0.r, green: $0.g, blue: $0.b).opacity($0.a),
-                                location: $0.location)
-                        },
+                        stops: Self.gradientStops(lightLook(at: date, energy: energy), indic: state.indic),
                         startPoint: .leading,
                         endPoint: .trailing
                     )
                 )
                 .shadow(
-                    color: Color(red: 0.55, green: 0.16, blue: 0.04)
+                    color: (state.indic ? Self.indicGlow : Color(red: 0.55, green: 0.16, blue: 0.04))
                         .opacity(glow(energy)),
                     radius: 4,
                     y: 1
                 )
-                .hueRotation(.degrees(state.indic ? LiveTextMetrics.indicHue : 0))
                 .animation(.easeOut(duration: 0.3), value: state.indic)
                 .frame(width: size.width, height: size.height)
                 .overlay(alignment: dictating ? .leading : .center) {
@@ -1183,7 +1178,9 @@ struct PillView: View {
     private func lightLook(at date: Date, energy: Double) -> BarLook {
         let drawn = state.drawnBeat
         guard drawn.stage != .rest else {
-            return BarLook(width: BarStages.wideWidth, heat: 0, opacity: warmth(energy))
+            // an Indic language stays lit at rest, so the bar says which model will listen
+            let rest = state.indic ? 1 : warmth(energy)
+            return BarLook(width: BarStages.wideWidth, heat: 0, opacity: rest)
         }
         return drawn.look(at: date, level: state.level, reduceMotion: state.reduceMotion)
     }
@@ -1237,7 +1234,28 @@ struct PillView: View {
         .frame(width: RecordLight.diameter, height: RecordLight.diameter)
     }
 
+    private static let indicGlow = Color(red: 0.12, green: 0.70, blue: 0.36)
+
+    /// The capsule's gradient: the stage's ember between black ends, or, while an Indic
+    /// language is chosen, a green light between dark green ends.
+    static func gradientStops(_ look: BarLook, indic: Bool) -> [Gradient.Stop] {
+        look.stops.map { stop in
+            guard indic else {
+                return Gradient.Stop(
+                    color: Color(red: stop.r, green: stop.g, blue: stop.b).opacity(stop.a),
+                    location: stop.location)
+            }
+            let centre = stop.location == 0.5
+            let color =
+                centre
+                ? Color(red: 0.24, green: 0.86, blue: 0.47).opacity(stop.a)
+                : Color(red: 0.02, green: 0.24, blue: 0.12)
+            return Gradient.Stop(color: color, location: stop.location)
+        }
+    }
+
     private func glow(_ energy: Double) -> Double {
+        if state.indic && (state.mode == .idle || state.mode == .hidden) { return 0.55 }
         if state.mode == .idle || (state.mode == .working && state.beat.stage == .fadeOut) {
             return state.meetingRecording ? 0.18 : 0
         }
@@ -3391,7 +3409,8 @@ final class AppController: NSObject, NSApplicationDelegate {
         case "failed": phase = .failed
         default: phase = .loading
         }
-        if indic && (phase == .loading || phase == .downloading) {
+        // green while it loads; a download leaves the dictation in the language it was
+        if indic && phase == .loading {
             state.indic = true
             liveText.indic = true
         }
@@ -3418,7 +3437,8 @@ final class AppController: NSObject, NSApplicationDelegate {
                 loadMs: ev["load_ms"] as? Double
             )
         case "asr_language":
-            // a dictation that began with an Indic language's name: capsule and card turn green
+            // the language the next words are heard in (a spoken name, or the one remembered
+            // at startup): capsule and card are green while it is an Indic one
             let indic = (ev["engine"] as? String) == "indic"
             state.indic = indic
             liveText.indic = indic

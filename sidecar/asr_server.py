@@ -471,18 +471,31 @@ class CohereBackend:
 
     def __init__(self, cohere, store):
         try:
-            from asr_router import Router
+            from asr_router import Router, load_language, save_language
+            from cache_gc import phonon_data_dir
         except ImportError:
-            from sidecar.asr_router import Router
+            from sidecar.asr_router import Router, load_language, save_language
+            from sidecar.cache_gc import phonon_data_dir
         self.cohere = cohere
         self.store = store
         self.preprocessor_config = cohere.preprocessor_config
         self.router = Router(cohere, store.load, notify=emit)
         self.router.fetcher = self.fetch_in_background
+        data = phonon_data_dir()
+        if data:  # the language chosen by voice outlives the app
+            path = os.path.join(data, "asr_language.json")
+            self.router.current = load_language(path)
+            self.router.save = lambda language: save_language(path, language)
         self._fetching: set[str] = set()
 
     def transcribe_samples(self, samples):
         return self.cohere.transcribe_samples(samples, self.router.default_language)
+
+    def transcribe_dictation(self, samples) -> str:
+        """A whole dictation at once (no stream answered it), in the chosen language."""
+        session = self.router.session()
+        session.mark_final()
+        return " ".join(word for word, _ in session.words(samples, 0.0)).strip()
 
     def fetch_in_background(self, code: str, name: str) -> None:
         """A language was asked for by name and its files are missing: download them without
@@ -532,7 +545,11 @@ class CohereBackend:
         if memory_pressure_level() >= 4 and self.router.release_indic():
             print("asr_server: memory pressure, IndicConformer released", file=sys.stderr)
         language = req.get("language")
-        return self.router.session(language if isinstance(language, str) and language else None)
+        if not (isinstance(language, str) and language):
+            # the engine's own warm-up streams are English clips, whatever the user chose
+            own = str(req.get("id") or "").startswith("__phonon_")
+            language = self.router.default_language if own else None
+        return self.router.session(language)
 
     def status(self) -> dict:
         return {
@@ -613,6 +630,7 @@ def main_cohere() -> None:
         }
     )
     emit({"type": "ready", "model": COHERE_MODEL_ID})
+    model.router.announce()  # the bar starts in the colour of the remembered language
     serve(model, COHERE_MODEL_ID)
 
 
@@ -1012,11 +1030,21 @@ def serve(model, model_id: str) -> None:
             )
             t1 = time.perf_counter()
             try:
-                result = transcribe_file(model, path)
-                text = getattr(result, "text", None)
-                if text is None:
-                    text = str(result)
-                text = (text or "").strip()
+                router = getattr(model, "router", None)
+                if (
+                    router is not None
+                    and router.current is not None
+                    and not str(rid or "").startswith("__phonon_")
+                    and path.lower().endswith(".wav")
+                ):
+                    rate = model.preprocessor_config.sample_rate
+                    text = model.transcribe_dictation(read_wav(path, rate))
+                else:
+                    result = transcribe_file(model, path)
+                    text = getattr(result, "text", None)
+                    if text is None:
+                        text = str(result)
+                    text = (text or "").strip()
                 emit(
                     {
                         "type": "result",

@@ -17,6 +17,11 @@ transcribe that utterance alone:
 Words the recognizer makes up over silence ("Thank you.", "Bye.") decide nothing: silence is not
 an utterance.
 
+The chosen language stays: a switch holds for every later dictation (and after a restart, from
+`asr_language.json` in the data folder) until another language is named; "English" goes back.
+A name released on its own changes the language too, and is typed. A dictation that names no
+language is heard whole in the chosen one.
+
 Warm policy: an IndicConformer model stays loaded after its dictation (the next one is instant)
 and is dropped when a dictation switches to a Cohere language, on `Router.release_indic()`
 (memory pressure, quit). Cohere stays resident.
@@ -28,6 +33,7 @@ stream_asr.StreamTranscriber: [(word, absolute start s)].
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -52,6 +58,14 @@ class Word(NamedTuple):
     text: str
     start: float
     end: float
+
+
+class Language(NamedTuple):
+    """The language the user chose by saying its name."""
+
+    engine: str  # "cohere" | "indic"
+    code: str
+    name: str  # as it was said, for the bar's messages
 
 
 class ModelMissing(Exception):
@@ -80,9 +94,32 @@ def load_table(path: str = LANGUAGES_FILE) -> dict[str, tuple[str, str]]:
     return table
 
 
+def load_language(path: str) -> Language | None:
+    """The saved choice, or None (English): no file, or one that names no language we have."""
+    try:
+        with open(path, encoding="utf-8") as handle:
+            raw = json.load(handle)
+        language = Language(str(raw["engine"]), str(raw["code"]), str(raw["name"]))
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    known = set(load_table().values())
+    return language if (language.engine, language.code) in known else None
+
+
+def save_language(path: str, language: Language | None) -> None:
+    if language is None:
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(path)
+        return
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path + ".tmp", "w", encoding="utf-8") as handle:
+        json.dump(language._asdict(), handle)
+    os.replace(path + ".tmp", path)
+
+
 @dataclass(frozen=True)
 class Decision:
-    kind: str  # "undecided" | "provisional" | "plain" | "switch"
+    kind: str  # "undecided" | "provisional" | "plain" | "switch" | "lone" (only a name, released)
     engine: str = ""
     code: str = ""
     name: str = ""
@@ -175,9 +212,9 @@ class LanguageGate:
             entries = {self.table.get(normalize_name(w.text)) for w in words}
             if len(entries) != 1 or None in entries:
                 return PLAIN  # not (only) a language name
-            if final and index == len(found) - 1:
-                return PLAIN  # released with only the name said: it is the text
             engine, code = entries.pop()
+            if final and index == len(found) - 1:
+                return Decision("lone", engine, code, words[0].text)
             cut = end * FRAME_S + min(CUT_AFTER_NAME_S, self.gap_s / 2)
             return Decision("switch", engine, code, words[0].text, cut)
         if final or len(samples) / RATE > GIVE_UP_S:
@@ -211,9 +248,32 @@ class Router:
         self.indic: dict[str, Recognizer] = {}
         # starts a background download of a missing language's files: fn(code, name)
         self.fetcher: Callable[[str, str], None] | None = None
+        self.current: Language | None = None  # the chosen language; None is the default
+        self.save: Callable[[Language | None], None] = lambda language: None
 
-    def session(self, default_language: str | None = None) -> RouterSession:
-        return RouterSession(self, default_language or self.default_language)
+    def session(self, language: str | None = None) -> RouterSession:
+        """A dictation in the chosen language, or in `language` when the caller names one."""
+        if language:
+            return RouterSession(self, Language("cohere", language, language))
+        return RouterSession(self, self.current)
+
+    def choose(self, engine: str, code: str, name: str) -> None:
+        """From now on dictations are heard in this language."""
+        default = engine == "cohere" and code == self.default_language
+        self.current = None if default else Language(engine, code, name)
+        try:
+            self.save(self.current)
+        except OSError as e:  # the choice still holds until the app restarts
+            print(f"asr_router: could not save the language: {e}", file=sys.stderr)
+
+    def announce(self) -> None:
+        """Tell the bar which engine and language the next dictation is heard in."""
+        engine, code = (
+            (self.current.engine, self.current.code)
+            if self.current
+            else ("cohere", self.default_language)
+        )
+        self.notify({"type": "asr_language", "engine": engine, "language": code})
 
     def indic_model(self, code: str) -> Recognizer:
         model = self.indic.get(code)
@@ -232,9 +292,10 @@ class Router:
 class RouterSession:
     """One dictation. Not thread-safe (the sidecar's command loop is one thread)."""
 
-    def __init__(self, router: Router, default_language: str):
+    def __init__(self, router: Router, base: Language | None):
         self.router = router
-        self.default = default_language
+        self.base = base  # the language heard unless this dictation names another
+        self.default = router.default_language  # what the names themselves are heard in
         self.decision: Decision = UNDECIDED
         self.final = False
         self.cut_abs = 0.0  # where the language cut is in dictation time, once switched
@@ -255,7 +316,9 @@ class RouterSession:
 
     @property
     def language(self) -> str:
-        return self.decision.code if self.decision.kind == "switch" else self.default
+        if self.decision.kind == "switch":
+            return self.decision.code
+        return self.base.code if self.base else self.default
 
     def words(self, samples, offset_s: float) -> list[tuple[str, float]]:
         router = self.router
@@ -265,7 +328,7 @@ class RouterSession:
                 lambda clip: router.cohere.words(clip, self.default),
                 self.final,
             )
-            if self.decision.kind in ("plain", "switch"):
+            if self.decision.kind in ("plain", "switch", "lone"):
                 # no transcript words: this line lands in the app's engine.log
                 print(
                     f"asr_router: language gate -> {self.decision.kind} {self.decision.code}".rstrip()
@@ -279,45 +342,71 @@ class RouterSession:
                 self.cut_abs = offset_s + self.decision.cut_s
                 self.awaiting_speech = True
                 self._enter_language()
+        if self.decision.kind == "lone":  # change the language, and type the name
+            self._enter_language()
+            self.decision = PLAIN
+            return self._name_words(samples, offset_s)
         if self.decision.kind in ("plain", "provisional"):
-            return self._default_words(samples, offset_s)
+            return self._base_words(samples, offset_s)
         return self._switched_words(samples, offset_s)
 
-    def _default_words(self, samples, offset_s: float) -> list[tuple[str, float]]:
+    def _name_words(self, samples, offset_s: float) -> list[tuple[str, float]]:
         heard = self.router.cohere.words(samples, self.default)
         return [(w.text, w.start + offset_s) for w in heard]
 
+    def _base_words(self, samples, offset_s: float) -> list[tuple[str, float]]:
+        recognizer, code = self.router.cohere, self.default
+        if self.base and self.base.engine == "cohere":
+            code = self.base.code
+        elif self.base:
+            model = self._load(self.base.code, self.base.name)
+            if model is None:  # the chosen language's file is gone: back to the default
+                self.base = None
+                self.router.choose("cohere", self.default, "English")
+                self.router.announce()
+            else:
+                recognizer, code = model, self.base.code
+        heard = recognizer.words(samples, code)
+        return [(w.text, w.start + offset_s) for w in heard]
+
+    def _load(self, code: str, name: str) -> Recognizer | None:
+        """The Indic model for `code`, reporting progress while a cold one loads; None when its
+        file is not on this Mac (a download is started)."""
+        if code not in self.router.indic:
+            self.router.notify(
+                {
+                    "type": "asr_language_progress",
+                    "engine": "indic",
+                    "language": code,
+                    "name": name,
+                    "phase": "loading",
+                }
+            )
+        try:
+            return self.router.indic_model(code)
+        except ModelMissing:
+            self.router.notify({"type": "asr_language_missing", "language": code})
+            if self.router.fetcher:
+                self.router.fetcher(code, name)
+            return None
+
     def _enter_language(self) -> None:
-        """Called once when the gate switches: load or drop models by the warm policy, and tell
-        the bar (progress while a cold model loads, then which engine hears the dictation)."""
+        """Called once when a name is chosen: load or drop models by the warm policy, remember
+        the choice, and tell the bar (which turns green for an Indic language)."""
         d = self.decision
         name = d.name.strip(" .,;:!?\"'") or d.code
         if d.engine == "cohere":
             self.router.release_indic()
-        else:
-            if d.code not in self.router.indic:
-                self.router.notify(
-                    {
-                        "type": "asr_language_progress",
-                        "engine": "indic",
-                        "language": d.code,
-                        "name": name,
-                        "phase": "loading",
-                    }
-                )
-            try:
-                self.router.indic_model(d.code)
-            except ModelMissing:
-                self.router.notify({"type": "asr_language_missing", "language": d.code})
-                if self.router.fetcher:
-                    self.router.fetcher(d.code, name)
-                self.decision = PLAIN
-                self.awaiting_speech = False
-                return
-        # the bar tints the capsule and the live text card green while an Indic model hears it
-        self.router.notify(
-            {"type": "asr_language", "engine": d.engine, "language": d.code}
-        )
+        elif self._load(d.code, name) is None:
+            self.decision = PLAIN
+            self.awaiting_speech = False
+            self.router.announce()  # still the language it was
+            return
+        else:  # one warm Indic model at a time: each is ~660 MB
+            for other in [c for c in self.router.indic if c != d.code]:
+                del self.router.indic[other]
+        self.router.choose(d.engine, d.code, name)
+        self.router.announce()
 
     def _switched_words(self, samples, offset_s: float) -> list[tuple[str, float]]:
         d = self.decision
@@ -330,7 +419,7 @@ class RouterSession:
             elif self.final:  # released with only the name said: it is the text
                 self.awaiting_speech = False
                 self.decision = PLAIN
-                return self._default_words(samples, offset_s)
+                return self._name_words(samples, offset_s)
             else:
                 return []
         if not len(rest):

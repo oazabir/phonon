@@ -501,7 +501,8 @@ enum LiveTextPolicy {
 final class LiveTextState: ObservableObject {
     @Published private(set) var items: [LiveItem] = []
     @Published private(set) var tail: [String] = []
-    /// An Indic speech model hears this dictation: the card is tinted green.
+    /// The chosen language is heard by an Indic speech model: the card is tinted green. Not
+    /// cleared by `reset()`: the choice holds for later dictations.
     @Published var indic = false
     /// A speech model for the language just named is loading or downloading (engine
     /// `asr_language_progress`). Not cleared by `reset()`: a download outlives the dictation.
@@ -573,7 +574,6 @@ final class LiveTextState: ObservableObject {
     var correctedText: String { correctedWords.joined(separator: " ") }
 
     func reset() {
-        indic = false
         items = []
         tail = []
         complete = true

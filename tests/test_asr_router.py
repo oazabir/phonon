@@ -4,12 +4,15 @@ import numpy as np
 import pytest
 
 from sidecar.asr_router import (
+    Language,
     LanguageGate,
     ModelMissing,
     Router,
     Word,
+    load_language,
     load_table,
     normalize_name,
+    save_language,
     split_words,
 )
 from sidecar.stream_asr import SCHEME_COHERE, StreamTranscriber
@@ -90,8 +93,8 @@ def test_a_name_followed_by_a_pause_switches():
 
 def test_the_switch_does_not_wait_for_anything_to_be_said_after_the_name():
     assert decide([NAME], LONE).kind == "switch"
-    # released with only the name said: it is the text
-    assert decide([NAME], LONE, final=True).kind == "plain"
+    # released with only the name said: the name is typed, and the language changes
+    assert decide([NAME], LONE, final=True).kind == "lone"
 
 
 def test_speech_that_runs_on_is_a_sentence():
@@ -267,9 +270,7 @@ def test_a_switch_tells_the_bar_which_engine_hears_the_dictation():
     assert events2 == [{"type": "asr_language", "engine": "cohere", "language": "es"}]
     r3, _, _, events3 = router({"en": [Word("Hindi", 0.2, 0.7)]}, missing=("hi",))
     r3.session().words(PAUSED, 0.0)
-    assert "asr_language" not in [
-        e["type"] for e in events3
-    ]  # no tint when nothing switched
+    assert events3[-1]["engine"] == "cohere"  # no tint when nothing switched
 
 
 def test_a_cold_model_reports_loading_before_the_switch_and_a_warm_one_does_not():
@@ -289,4 +290,96 @@ def test_a_missing_model_starts_its_download_and_the_dictation_stays_plain():
     out = r.session().words(PAUSED, 0.0)
     assert started == [("bn", "Bangla")]
     assert [w for w, _ in out] == ["Bangla."]
-    assert "asr_language" not in [e["type"] for e in events]
+    assert events[-1]["engine"] == "cohere"  # the bar goes back to the usual colour
+
+
+# ---------------------------------------------------------------- the chosen language stays
+
+HELLO = [Word("hello", 0.2, 0.7)]
+
+
+def test_the_language_stays_for_the_next_dictation():
+    r, cohere, loaded, _ = router({"en": [NAME]}, {"bn": [Word("ami", 0.1, 0.3)]})
+    r.session().words(PAUSED, 0.0)  # "Bangla, ..."
+    cohere.script["en"] = HELLO  # the next one does not start with a language name
+    s = r.session()
+    same(s.words(PAUSED, 0.0), [("ami", 0.1)])  # Bangla hears all of it, nothing cut
+    assert s.language == "bn"
+    assert loaded == ["bn"]  # still warm
+
+
+def test_naming_another_language_switches_again_and_english_goes_back():
+    r, cohere, _, _ = router(
+        {"en": [NAME], "es": [Word("hola", 0.3, 0.6)]},
+        {"bn": [Word("ami", 0.1, 0.3)]},
+    )
+    r.session().words(PAUSED, 0.0)
+    cohere.script["en"] = [Word("Spanish,", 0.2, 0.7)]
+    r.session().words(PAUSED, 0.0)
+    assert r.indic == {}
+    cohere.script["en"] = HELLO
+    s = r.session()
+    same(s.words(PAUSED, 0.0), [("hola", 0.3)])  # still Spanish
+    cohere.script["en"] = [Word("English.", 0.2, 0.7)]
+    r.session().words(PAUSED, 0.0)
+    assert r.current is None
+    cohere.script["en"] = HELLO
+    same(r.session().words(PAUSED, 0.0), [("hello", 0.2)])
+
+
+def test_a_name_released_on_its_own_changes_the_language_and_is_typed():
+    r, cohere, _, events = router({"en": [NAME]}, {"bn": [Word("ami", 0.1, 0.3)]})
+    s = r.session()
+    s.mark_final()  # the key came up right after the name
+    assert s.words(LONE, 0.0) == [("Bangla.", 0.2)]
+    assert r.current.code == "bn"
+    assert events[-1] == {"type": "asr_language", "engine": "indic", "language": "bn"}
+    cohere.script["en"] = HELLO
+    same(r.session().words(PAUSED, 0.0), [("ami", 0.1)])
+
+
+def test_a_missing_model_does_not_change_the_language():
+    r, _, _, events = router({"en": [Word("Hindi", 0.2, 0.7)]}, missing=("hi",))
+    r.session().words(PAUSED, 0.0)
+    assert r.current is None
+    assert events[-1] == {"type": "asr_language", "engine": "cohere", "language": "en"}
+
+
+def test_a_remembered_language_whose_model_is_gone_falls_back_to_english():
+    r, _, _, events = router({"en": HELLO}, missing=("hi",))
+    r.current = Language("indic", "hi", "Hindi")
+    same(r.session().words(PAUSED, 0.0), [("hello", 0.2)])
+    assert r.current is None
+    assert events[-1] == {"type": "asr_language", "engine": "cohere", "language": "en"}
+
+
+def test_a_session_asked_for_a_language_ignores_the_remembered_one():
+    # the engine's own warm-up streams must not be heard in the user's language
+    r, _, loaded, _ = router({"en": HELLO})
+    r.current = Language("indic", "bn", "Bangla")
+    same(r.session("en").words(PAUSED, 0.0), [("hello", 0.2)])
+    assert loaded == []
+
+
+def test_the_chosen_language_survives_a_restart(tmp_path):
+    path = str(tmp_path / "asr_language.json")
+    assert load_language(path) is None
+    r, _, _, _ = router({"en": [NAME]}, {})
+    r.save = lambda language: save_language(path, language)
+    r.session().words(PAUSED, 0.0)
+    assert load_language(path) == Language("indic", "bn", "Bangla")
+    r.choose("cohere", "en", "English")
+    assert load_language(path) is None
+    (tmp_path / "asr_language.json").write_text("not json")
+    assert load_language(path) is None
+
+
+def test_the_bar_is_told_the_language_at_startup():
+    r, _, _, events = router({})
+    r.announce()
+    r.current = Language("indic", "bn", "Bangla")
+    r.announce()
+    assert events == [
+        {"type": "asr_language", "engine": "cohere", "language": "en"},
+        {"type": "asr_language", "engine": "indic", "language": "bn"},
+    ]

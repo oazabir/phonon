@@ -72,15 +72,31 @@ final class IndicTintTests: XCTestCase {
         XCTAssertGreaterThan(indic.green, normal.green)
     }
 
-    func testAResetCardIsAmberAgain() {
+    func testTheGreenStaysForTheNextDictation() {
         let state = LiveTextState()
         state.indic = true
         state.reset()
-        XCTAssertFalse(state.indic)
+        XCTAssertTrue(state.indic)
         let pill = PillState()
         pill.indic = true
         pill.ignite(now: Date(), still: false)
-        XCTAssertFalse(pill.indic)
+        XCTAssertTrue(pill.indic)
+    }
+
+    func testTheRestingCapsuleShowsAGreenGradientWhileAnIndicLanguageIsChosen() throws {
+        func resting(indic: Bool) throws -> (red: Double, green: Double, count: Int) {
+            let pill = PillState()
+            pill.mode = .idle
+            pill.indic = indic
+            return try lit(
+                PillView(state: pill, fixedTime: Date(timeIntervalSinceReferenceDate: 100)),
+                size: CGSize(width: 120, height: 40), label: indic ? "rest-on" : "rest-off")
+        }
+        let usual = try resting(indic: false)
+        let indic = try resting(indic: true)
+        XCTAssertEqual(usual.count, 0, "the usual resting capsule has no colour")
+        XCTAssertGreaterThan(indic.count, 100)
+        XCTAssertGreaterThan(indic.green, 2 * indic.red)
     }
 }
 
