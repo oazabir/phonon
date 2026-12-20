@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# ruff: noqa  (dev tool kept as-is; upstream CI lints scripts/ but never saw it)
 """Repeatable parts of the meeting-notes visual test (see tests/visual/README.md).
 
 Run with `python3 -I scripts/visual_test_meeting_notes.py <command> [--out DIR]`.

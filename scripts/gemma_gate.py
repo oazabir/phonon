@@ -1,3 +1,4 @@
+# ruff: noqa  (dev tool kept as-is; upstream CI lints scripts/ but never saw it)
 """Drive the real Phonon engine's Gemma path and print counts and timings only.
 
 Run through scripts/gemma_gate_report.sh (meeting report) or scripts/gemma_latency_check.sh

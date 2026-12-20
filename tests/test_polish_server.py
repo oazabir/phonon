@@ -556,7 +556,7 @@ def test_the_settings_editor_shows_the_wording_the_refiner_was_trained_on():
     from pathlib import Path
 
     swift = (Path(__file__).parent.parent / "macos/Sources/CorrectionPrompt.swift").read_text()
-    pieces = re.findall(r'^\s*(?:\+ )?"(.*)"$', swift.split("static let trained =")[1].split("\n\n")[0], re.M)
+    pieces = re.findall(r'^\s*(?:\+ )?"(.*)"$', swift.split("static let trained =")[1].split("\n\n")[0], re.MULTILINE)
     assert "".join(pieces) == REFINER_SYSTEM_PROMPT
 
 

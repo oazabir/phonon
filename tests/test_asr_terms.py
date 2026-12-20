@@ -64,7 +64,7 @@ def test_trie_follows_the_vocabulary_size(size):
     # pa's NTOK is the vocabulary + blank (v2: 1025, v3: 8193): root, word_start and boundary scale with it
     v = toy_vocabulary(size)
     flat = asr_terms.flat_trie(v, ["ab", "Cd"])
-    nodes, edges, ok = layout(flat, size)
+    _nodes, _edges, ok = layout(flat, size)
     assert ok
 
 
