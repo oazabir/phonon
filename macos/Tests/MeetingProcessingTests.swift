@@ -41,16 +41,16 @@ private final class Harness {
         let link = GemmaModelLink()
         self.transcriber = transcriber
         self.link = link
-        transcriber.send = { [unowned self] in self.sent.append($0) }
-        link.send = { [unowned self] in self.sent.append($0) }
-        transcriber.gemmaReady = { [unowned self] in self.link.state == .ready }
+        transcriber.send = { [self] in self.sent.append($0) }
+        link.send = { [self] in self.sent.append($0) }
+        transcriber.gemmaReady = { [self] in self.link.state == .ready }
         llm = EngineLlmRuntime(
-            send: { [unowned self] command in
+            send: { [self] command in
                 self.sent.append(command)
                 guard let answer = self.llmReply?(command) else { return }
                 Task { @MainActor in self.llm.handle(answer) }
             },
-            isReady: { [unowned self] in self.link.state == .ready })
+            isReady: { [self] in self.link.state == .ready })
         let runtime = llm!
         cleaner = MeetingCleaner(
             environment: .init(
@@ -59,29 +59,29 @@ private final class Harness {
                     guard let adapter else { throw CleanupSetupError.baseModel }
                     return (adapter, "adaptersha")
                 },
-                gemmaRuntime: { runtime }, gemmaReady: { [unowned self] in self.link.state == .ready }))
-        actions = MeetingActions(runtime: runtime, gemmaReady: { [unowned self] in self.link.state == .ready })
-        monitor = MemoryPressureMonitor(read: { [unowned self] in self.sample }, interval: 0)
+                gemmaRuntime: { runtime }, gemmaReady: { [self] in self.link.state == .ready }))
+        actions = MeetingActions(runtime: runtime, gemmaReady: { [self] in self.link.state == .ready })
+        monitor = MemoryPressureMonitor(read: { [self] in self.sample }, interval: 0)
         controller = MeetingProcessingController(
             transcriber: transcriber, cleaner: cleaner, actions: actions, link: link, monitor: monitor,
             describe: MeetingProcessingController.describe(meetings: meetings),
-            now: { [unowned self] in self.clock },
-            after: { [unowned self] delay, work in self.scheduled.append((delay, work)) })
-        controller.onStopped = { [unowned self] id in self.stopped.append(id) }
-        statusWatch = controller.$status.sink { [unowned self] in self.statuses.append($0) }
-        transcriber.onJobsChanged = { [unowned self] _ in self.controller.refresh() }
-        cleaner.onJobsChanged = { [unowned self] _ in self.controller.refresh() }
-        actions.onJobsChanged = { [unowned self] _ in self.controller.refresh() }
+            now: { [self] in self.clock },
+            after: { [self] delay, work in self.scheduled.append((delay, work)) })
+        controller.onStopped = { [self] id in self.stopped.append(id) }
+        statusWatch = controller.$status.sink { [self] in self.statuses.append($0) }
+        transcriber.onJobsChanged = { [self] _ in self.controller.refresh() }
+        cleaner.onJobsChanged = { [self] _ in self.controller.refresh() }
+        actions.onJobsChanged = { [self] _ in self.controller.refresh() }
         MeetingPipeline.connect(
             transcriber: transcriber, cleaner: cleaner, actions: actions, link: link, meetings: meetings,
             changed: {})
         let pipelineFinished = cleaner.onFinished
         let pipelineFailed = cleaner.onFailed
-        cleaner.onFinished = { [unowned self] id in
+        cleaner.onFinished = { [self] id in
             self.finishedCleanups.append(id)
             pipelineFinished?(id)
         }
-        cleaner.onFailed = { [unowned self] id in
+        cleaner.onFailed = { [self] id in
             self.failedCleanups.append(id)
             pipelineFailed?(id)
         }

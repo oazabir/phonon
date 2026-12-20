@@ -56,12 +56,12 @@ private final class FakeEngine {
 
     init() {
         runtime = EngineLlmRuntime(
-            send: { [unowned self] command in
+            send: { [self] command in
                 self.sent.append(command)
                 guard let answer = self.reply?(command) else { return }
                 Task { @MainActor in self.runtime.handle(answer) }
             },
-            isReady: { [unowned self] in self.ready })
+            isReady: { [self] in self.ready })
     }
 
     var completions: [[String: Any]] { sent.filter { $0["cmd"] as? String == "llm_complete" } }

@@ -19,7 +19,7 @@ private final class FakeEngine {
 
     init() {
         runtime = EngineLlmRuntime(
-            send: { [unowned self] command in
+            send: { [self] command in
                 self.sent.append(command)
                 let answer: [String: Any]?
                 if (command["system"] as? String)?.contains("action items") == true {
@@ -30,7 +30,7 @@ private final class FakeEngine {
                 guard let answer else { return }
                 Task { @MainActor in self.runtime.handle(answer) }
             },
-            isReady: { [unowned self] in self.ready })
+            isReady: { [self] in self.ready })
     }
 
     var completions: [[String: Any]] { sent.filter { $0["cmd"] as? String == "llm_complete" } }
