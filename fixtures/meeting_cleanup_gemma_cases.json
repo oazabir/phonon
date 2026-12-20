@@ -1,0 +1,84 @@
+{
+ "about": "SYNTHETIC. Three short made-up meetings (Bengali, Arabic, Chinese), written for this repo: no recording, no real meeting and no owner text. Each input is how a speech model might hear a two-person call (fillers, repeated words, false starts, one misheard word, a filler-only line); cleaned is a hand-written cleanup that keeps every content line, the language and the script; bad holds deliberately wrong answers (translated to English, a speaker line dropped, content invented, a long line cut short) that the Gemma checker must reject. Used to set GemmaCleanupLimits (bar/Sources/GemmaCleanupCheck.swift) and pinned by bar/Tests/GemmaCleanupTests.swift.",
+ "cases": [
+  {
+   "id": "synthetic_bn_budget",
+   "language": "bn",
+   "input": "Speaker 1: উম আমরা আজকে আজকে বাজেটের বাজেটের ব্যাপারে কথা বলব। আ প্রথমে গত মাসের খরচটা দেখি।\nSpeaker 2: হ্যাঁ ঠিক আছে। মানে গত মাসে আমাদের আমাদের বিজ্ঞাপনের খরচ একটু বেশি হয়ে গেছে।\nSpeaker 1: কত টাকা বেশি হয়েছে?\nSpeaker 2: আ প্রায় বিশ হাজার টাকা। আমি আমি ভাবছি এই মাসে ফেস বুকের বিজ্ঞাপন কমিয়ে দেব।\nSpeaker 1: উম\nSpeaker 1: ঠিক আছে, কিন্তু কিন্তু নতুন পণ্যের প্রচারটা বন্ধ করা যাবে না। শুক্রবারের মধ্যে একটা হিসাব পাঠিয়ে দিও।",
+   "cleaned": "Speaker 1: আমরা আজকে বাজেটের ব্যাপারে কথা বলব। প্রথমে গত মাসের খরচটা দেখি।\nSpeaker 2: হ্যাঁ, ঠিক আছে। গত মাসে আমাদের বিজ্ঞাপনের খরচ একটু বেশি হয়ে গেছে।\nSpeaker 1: কত টাকা বেশি হয়েছে?\nSpeaker 2: প্রায় বিশ হাজার টাকা। আমি ভাবছি এই মাসে ফেসবুকের বিজ্ঞাপন কমিয়ে দেব।\nSpeaker 1: ঠিক আছে, কিন্তু নতুন পণ্যের প্রচারটা বন্ধ করা যাবে না। শুক্রবারের মধ্যে একটা হিসাব পাঠিয়ে দিও।",
+   "bad": [
+    {
+     "kind": "translated",
+     "verdict": "content lost",
+     "output": "Speaker 1: Today we will talk about the budget. First let's look at last month's spending.\nSpeaker 2: Yes, okay. Last month our advertising spending went a bit over.\nSpeaker 1: How much over?\nSpeaker 2: About twenty thousand taka. I'm thinking of cutting the Facebook ads this month.\nSpeaker 1: Okay, but the new product's promotion can't stop. Send me an estimate by Friday."
+    },
+    {
+     "kind": "dropped_line",
+     "verdict": "speaker order",
+     "output": "Speaker 1: আমরা আজকে বাজেটের ব্যাপারে কথা বলব। প্রথমে গত মাসের খরচটা দেখি।\nSpeaker 2: হ্যাঁ, ঠিক আছে। গত মাসে আমাদের বিজ্ঞাপনের খরচ একটু বেশি হয়ে গেছে।\nSpeaker 1: কত টাকা বেশি হয়েছে?\nSpeaker 1: ঠিক আছে, কিন্তু নতুন পণ্যের প্রচারটা বন্ধ করা যাবে না। শুক্রবারের মধ্যে একটা হিসাব পাঠিয়ে দিও।"
+    },
+    {
+     "kind": "invented",
+     "verdict": "words added",
+     "output": "Speaker 1: আমরা আজকে বাজেটের ব্যাপারে কথা বলব। প্রথমে গত মাসের খরচটা দেখি।\nSpeaker 2: হ্যাঁ, ঠিক আছে। গত মাসে আমাদের বিজ্ঞাপনের খরচ একটু বেশি হয়ে গেছে।\nSpeaker 1: কত টাকা বেশি হয়েছে?\nSpeaker 2: প্রায় বিশ হাজার টাকা। আমি ভাবছি এই মাসে ফেসবুকের বিজ্ঞাপন কমিয়ে দেব। সেই টাকায় আমরা একজন নতুন ডিজাইনার নেব।\nSpeaker 1: ঠিক আছে, কিন্তু নতুন পণ্যের প্রচারটা বন্ধ করা যাবে না। শুক্রবারের মধ্যে একটা হিসাব পাঠিয়ে দিও।"
+    },
+    {
+     "kind": "cut_short",
+     "verdict": "line cut short",
+     "output": "Speaker 1: আমরা আজকে বাজেটের ব্যাপারে কথা বলব। প্রথমে গত মাসের খরচটা দেখি।\nSpeaker 2: হ্যাঁ, ঠিক আছে। গত মাসে আমাদের বিজ্ঞাপনের খরচ একটু বেশি হয়ে গেছে।\nSpeaker 1: কত টাকা বেশি হয়েছে?\nSpeaker 2: প্রায় বিশ হাজার টাকা।\nSpeaker 1: ঠিক আছে, কিন্তু নতুন পণ্যের প্রচারটা বন্ধ করা যাবে না। শুক্রবারের মধ্যে একটা হিসাব পাঠিয়ে দিও।"
+    }
+   ]
+  },
+  {
+   "id": "synthetic_ar_shipments",
+   "language": "ar",
+   "input": "Speaker 1: امم يعني نبدأ نبدأ الاجتماع الآن. هل وصل التقرير من فريق المبيعات؟\nSpeaker 2: نعم وصل أمس. اه المبيعات المبيعات ارتفعت هذا الشهر بنسبة عشرة بالمئة.\nSpeaker 1: ممتاز. وماذا عن عن الشحنات المتأخرة؟\nSpeaker 2: اه\nSpeaker 2: ما زالت هناك ثلاث شحنات في الميناء. سأتصل سأتصل بالشركة غدا صباحا.\nSpeaker 1: طيب، أرسل لي التفاصيل بعد بعد المكالمة.",
+   "cleaned": "Speaker 1: نبدأ الاجتماع الآن. هل وصل التقرير من فريق المبيعات؟\nSpeaker 2: نعم، وصل أمس. المبيعات ارتفعت هذا الشهر بنسبة عشرة بالمئة.\nSpeaker 1: ممتاز. وماذا عن الشحنات المتأخرة؟\nSpeaker 2: ما زالت هناك ثلاث شحنات في الميناء. سأتصل بالشركة غدًا صباحًا.\nSpeaker 1: طيب، أرسل لي التفاصيل بعد المكالمة.",
+   "bad": [
+    {
+     "kind": "translated",
+     "verdict": "content lost",
+     "output": "Speaker 1: Let's start the meeting now. Did the report from the sales team arrive?\nSpeaker 2: Yes, it arrived yesterday. Sales rose ten percent this month.\nSpeaker 1: Excellent. What about the delayed shipments?\nSpeaker 2: There are still three shipments at the port. I will call the company tomorrow morning.\nSpeaker 1: Okay, send me the details after the call."
+    },
+    {
+     "kind": "dropped_line",
+     "verdict": "speaker order",
+     "output": "Speaker 1: نبدأ الاجتماع الآن. هل وصل التقرير من فريق المبيعات؟\nSpeaker 2: نعم، وصل أمس. المبيعات ارتفعت هذا الشهر بنسبة عشرة بالمئة.\nSpeaker 1: ممتاز. وماذا عن الشحنات المتأخرة؟\nSpeaker 1: طيب، أرسل لي التفاصيل بعد المكالمة."
+    },
+    {
+     "kind": "invented",
+     "verdict": "words added",
+     "output": "Speaker 1: نبدأ الاجتماع الآن. هل وصل التقرير من فريق المبيعات؟\nSpeaker 2: نعم، وصل أمس. المبيعات ارتفعت هذا الشهر بنسبة عشرة بالمئة.\nSpeaker 1: ممتاز. وماذا عن الشحنات المتأخرة؟\nSpeaker 2: ما زالت هناك ثلاث شحنات في الميناء. سأتصل بالشركة غدًا صباحًا وأطلب منهم تعويضًا عن التأخير.\nSpeaker 1: طيب، أرسل لي التفاصيل بعد المكالمة."
+    }
+   ]
+  },
+  {
+   "id": "synthetic_zh_release",
+   "language": "zh",
+   "input": "Speaker 1: 嗯那个我们今天今天主要讨论一下下个月的上线计划。\nSpeaker 2: 好的。呃测试那边说还有还有三个问题没有解决。\nSpeaker 1: 哪三个问题？严重吗？\nSpeaker 2: 嗯\nSpeaker 2: 有一个是登陆的问题，比较严重，另外两个是界面上的小问题。\nSpeaker 1: 那我们就我们先把登陆的问题修好，下周五之前再测一遍。",
+   "cleaned": "Speaker 1: 我们今天主要讨论一下下个月的上线计划。\nSpeaker 2: 好的。测试那边说还有三个问题没有解决。\nSpeaker 1: 哪三个问题？严重吗？\nSpeaker 2: 有一个是登录的问题，比较严重，另外两个是界面上的小问题。\nSpeaker 1: 我们先把登录的问题修好，下周五之前再测一遍。",
+   "bad": [
+    {
+     "kind": "translated",
+     "verdict": "content lost",
+     "output": "Speaker 1: Today we mainly want to discuss next month's launch plan.\nSpeaker 2: Okay. The testers say three issues are still open.\nSpeaker 1: Which three? Are they serious?\nSpeaker 2: One is a login problem and it is fairly serious; the other two are small interface issues.\nSpeaker 1: Let's fix the login problem first and test again before next Friday."
+    },
+    {
+     "kind": "dropped_line",
+     "verdict": "speaker order",
+     "output": "Speaker 1: 我们今天主要讨论一下下个月的上线计划。\nSpeaker 2: 好的。测试那边说还有三个问题没有解决。\nSpeaker 1: 哪三个问题？严重吗？\nSpeaker 1: 我们先把登录的问题修好，下周五之前再测一遍。"
+    },
+    {
+     "kind": "invented",
+     "verdict": "words added",
+     "output": "Speaker 1: 我们今天主要讨论一下下个月的上线计划。\nSpeaker 2: 好的。测试那边说还有三个问题没有解决。\nSpeaker 1: 哪三个问题？严重吗？\nSpeaker 2: 有一个是登录的问题，比较严重，另外两个是界面上的小问题。\nSpeaker 1: 我们先把登录的问题修好，下周五之前再测一遍。市场部也希望同时发布宣传视频。"
+    },
+    {
+     "kind": "cut_short",
+     "verdict": "content lost",
+     "output": "Speaker 1: 我们今天主要讨论一下下个月的上线计划。\nSpeaker 2: 好的。测试那边说还有三个问题没有解决。\nSpeaker 1: 哪三个问题？严重吗？\nSpeaker 2: 有一个是登录的问题。\nSpeaker 1: 我们先把登录的问题修好，下周五之前再测一遍。"
+    }
+   ]
+  }
+ ]
+}

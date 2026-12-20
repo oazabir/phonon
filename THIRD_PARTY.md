@@ -13,16 +13,30 @@ The signed DMG bundles the arm64 `uv` executable so a clean Mac can create the
 local Python environment used by the sidecars. Model weights and Python
 packages are still downloaded into the user's normal caches on first launch.
 
-## Parakeet TDT 0.6B v2
+## Parakeet TDT 0.6B v3
 
-- Source: <https://huggingface.co/mlx-community/parakeet-tdt-0.6b-v2>
-- Upstream model: NVIDIA Parakeet TDT 0.6B v2,
-  <https://huggingface.co/nvidia/parakeet-tdt-0.6b-v2>
+- Source: <https://huggingface.co/mlx-community/parakeet-tdt-0.6b-v3>
+- Upstream model: NVIDIA Parakeet TDT 0.6B v3,
+  <https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3>
 - License: CC-BY-4.0. Converted to MLX by mlx-community; Phonon downloads it
   unchanged from that repository.
 - Primary weight: `model.safetensors`
-- Size: 2,471,559,904 bytes
+- Size: 2,508,288,736 bytes
 - SHA-256: `b958c37a6baa6874a279108755c8f2818e27bf647d72d54800a234a421341dfe`
+
+## Phonon ASR: Parakeet TDT 0.6B v2 + N8avg, int8 ONNX (Windows, Linux, Android)
+
+- Source: <https://huggingface.co/Infatoshi/phonon-asr-parakeet-tdt-0.6b-v2-onnx>,
+  revision `76fbda42bfcf7be26cca2488f8fe38ea4328f755`
+- Upstream model: NVIDIA Parakeet TDT 0.6B v2 (CC-BY-4.0), with Phonon's N8avg
+  LoRA merged; exported in the layout of
+  <https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8>
+  (CC-BY-4.0). Trained on GLOBE (CC0), LibriSpeech (CC-BY-4.0), YODAS2 and
+  CC BY YouTube clips, and EdAcc (CC-BY-SA-4.0).
+- License: CC-BY-SA-4.0.
+- Files and SHA-256: `crates/phonon-win/src/manifest.rs` (`ASR_MODEL`) and
+  `android/.../Models.kt`; the encoder's weights are `encoder.int8.onnx.data`
+  (609,820,416 bytes).
 
 ## Phonon refiner 1.7B
 
@@ -52,6 +66,33 @@ statically links llama.cpp's tokenizer, prompt prefill and drafter code. The
 app carries the license at `Contents/Resources/licenses/llama.cpp/`, together
 with the license of nlohmann/json (MIT, `LICENSE-jsonhpp`), which llama.cpp
 vendors.
+
+Meeting transcript cleanup on macOS runs the unmodified llama.cpp release
+`b12132` (`llama-b12132-bin-macos-arm64.tar.gz`, 16,671,755 bytes, SHA-256
+`0f7b107b860d3e9b7066ddc2b90e2f417641a4fd5f37355a603a1e52a98dc461`, MIT; the
+archive carries its own `LICENSE`). It is not bundled: the app downloads it on
+first use into `Application Support/Phonon/runtime/llama-b12132-macos-arm64/`.
+The same unmodified release runs Gemma 4 E2B for meeting transcription in other
+languages, cleanup and action items (`llama-server`, on 127.0.0.1 only).
+
+## Gemma 4 E2B (meeting languages and action items, macOS)
+
+- Source: <https://huggingface.co/ggml-org/gemma-4-E2B-it-GGUF>, revision
+  `2a8538c2e2d4687953a86c422c7c623cfd022880`
+- Upstream model: Google Gemma 4 E2B instruction-tuned,
+  <https://huggingface.co/google/gemma-4-E2B-it>; the GGUF files are ggml-org's
+  conversion.
+- License: Apache-2.0, as stated by `license: apache-2.0` in the model card at
+  that revision (checked 2026-11-23). Phonon downloads the files unchanged.
+- Files: `gemma-4-E2B-it-Q4_0.gguf`, 2,841,481,184 bytes, SHA-256
+  `8e30dff3ac4c8434c49a7036fa15564bdbb6044e42bf04550bf1a096ad7e6a52`;
+  `mmproj-gemma-4-E2B-it-Q8_0.gguf` (audio part), 557,368,096 bytes, SHA-256
+  `042cc2561806cd3b5cb5efb25cab76911e3100c43cc09d854904f921924b1429`
+  (`crates/phonon-gemma/src/assets.rs`).
+
+Not bundled: the app downloads them on first use, after the user presses
+Download, into `Application Support/Phonon/models/gemma-4-e2b-it-q4_0/`. They
+run locally; no audio or text is sent anywhere.
 
 ## mlx-lm LFM3 model definition
 

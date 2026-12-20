@@ -18,7 +18,8 @@ use serde_json::{json, Value};
 pub enum AppCategory {
     /// Personal chat (Discord, iMessage, WhatsApp): casual.
     Chat,
-    /// Work chat (Slack, Teams, Google Chat): formal, like email.
+    /// Work chat (Slack, Teams, Google Chat): casual too; a chat message is a
+    /// chat message wherever it is sent.
     WorkChat,
     Email,
     /// Editors, IDEs and terminals (including agent CLIs run in them).
@@ -254,6 +255,10 @@ const CODE_BUNDLES: &[&str] = &[
     "com.sublimetext.*",
     "com.panic.Nova",
     "com.barebones.bbedit",
+    // Lapis, the desktop host for terminal coding agents (plus Lapis Studio)
+    "dev.lapis.desktop",
+    "dev.lapis.studio",
+    "local.bin.lapis_studio",
 ];
 const DOCS_BUNDLES: &[&str] = &[
     "notion.id",
@@ -409,12 +414,51 @@ pub fn polish_context(
 /// else (`app`, absent, unknown) follows the app's category.
 const WRITING_STYLES: &[&str] = &["minimal", "casual", "formal"];
 
+/// settings.json `writing_modes_by_app` values: bundle id, or a browser site's
+/// host, -> one of the refiner's four modes (Settings > Advanced > Writing mode
+/// per app). Others are ignored.
+pub const APP_WRITING_MODES: &[&str] = &["minimal", "casual", "formal", "prompt"];
+
+/// Add the screen text to a sidecar `context` as `screen_text`, shaped as the
+/// refiner's On-screen line takes it (`phonon_llm::refiner_prompt::screen_text`:
+/// the first 350 words, whitespace collapsed); nothing when there is none. A
+/// refiner trained with that line puts it in its prompt; others ignore the key.
+pub fn with_screen_text(context: Option<Value>, screen_text: &str) -> Option<Value> {
+    let shown = phonon_llm::refiner_prompt::screen_text(screen_text);
+    if shown.is_empty() {
+        return context;
+    }
+    let mut context = context.unwrap_or_else(|| json!({}));
+    context["screen_text"] = json!(shown);
+    Some(context)
+}
+
 /// Add the user's fixed writing mode to a sidecar `context` (the sidecar then
 /// uses it instead of the app category's mode).
 pub fn with_writing_mode(context: Option<Value>, mode: Option<&str>) -> Option<Value> {
     let Some(mode) = mode else { return context };
     let mut context = context.unwrap_or_else(|| json!({}));
     context["writing_mode"] = json!(mode);
+    Some(context)
+}
+
+/// The longest correction prompt the owner may set (Settings > Advanced > Correction prompt).
+/// The sidecar enforces the same cap and falls back to the trained wording above it.
+pub const REFINER_PROMPT_MAX_CHARS: usize = 4000;
+
+/// `prompt` as the sidecar may run it: trimmed, and None when blank or over the cap.
+pub fn usable_refiner_prompt(prompt: &str) -> Option<String> {
+    let prompt = prompt.trim();
+    (!prompt.is_empty() && prompt.chars().count() <= REFINER_PROMPT_MAX_CHARS)
+        .then(|| prompt.to_string())
+}
+
+/// Add the owner's own correction prompt to a sidecar `context`; the sidecar then runs the
+/// refiner under it instead of the trained wording. None leaves `context` as it is.
+pub fn with_refiner_prompt(context: Option<Value>, prompt: Option<&str>) -> Option<Value> {
+    let Some(prompt) = prompt else { return context };
+    let mut context = context.unwrap_or_else(|| json!({}));
+    context["refiner_prompt"] = json!(prompt);
     Some(context)
 }
 
@@ -433,9 +477,16 @@ pub struct StylePreferenceCache {
     styles: std::collections::BTreeMap<String, Vec<String>>,
     /// `live_text` from the same file (asked once per dictation, at `stream_start`).
     live_text: bool,
+    /// `number_pass` from the same file (off when absent).
+    number_pass: bool,
     /// `writing_style` from the same file when it names one refiner mode
     /// (Settings > Advanced); None follows the app.
     writing_mode: Option<String>,
+    /// `writing_modes_by_app` from the same file: bundle id or site host -> mode.
+    app_writing_modes: std::collections::BTreeMap<String, String>,
+    /// `refiner_prompt` from the same file: the owner's own correction prompt, None for the
+    /// trained wording.
+    refiner_prompt: Option<String>,
     /// Successful parses (for tests and diagnostics).
     pub loads: usize,
     /// File reads and parse attempts (for tests and diagnostics).
@@ -453,8 +504,16 @@ impl StylePreferenceCache {
         Self {
             path,
             live_text: false,
+            number_pass: false,
             ..Self::default()
         }
+    }
+
+    /// settings.json `number_pass` as the file says now: the number pass
+    /// (`phonon_llm::numpass`) runs on the refiner's text. Off when absent.
+    pub fn number_pass(&mut self) -> bool {
+        self.refresh();
+        self.number_pass
     }
 
     pub fn styles_for(&mut self, category: AppCategory) -> Vec<String> {
@@ -471,11 +530,55 @@ impl StylePreferenceCache {
         self.live_text
     }
 
+    /// The owner's own correction prompt (settings.json `refiner_prompt`), None when it is
+    /// unset, blank or over `REFINER_PROMPT_MAX_CHARS`: the refiner then keeps its trained one.
+    pub fn refiner_prompt(&mut self) -> Option<String> {
+        self.refresh();
+        self.refiner_prompt.clone()
+    }
+
     /// The one writing mode the user picked for every app (`minimal`,
     /// `casual` or `formal`), or None to follow the app (the default).
     pub fn writing_mode(&mut self) -> Option<String> {
         self.refresh();
         self.writing_mode.clone()
+    }
+
+    /// The writing mode for a dictation into `bundle_id`, on the page `url_host`
+    /// when it is a browser tab whose site is known: the user's pick for that site
+    /// first, then for the app, then the one mode picked for every app, else None
+    /// (follow the app's category).
+    pub fn writing_mode_for(
+        &mut self,
+        bundle_id: Option<&str>,
+        url_host: Option<&str>,
+    ) -> Option<String> {
+        self.refresh();
+        url_host
+            .and_then(normalize_host)
+            .and_then(|host| self.site_writing_mode(&host))
+            .or_else(|| {
+                bundle_id
+                    .filter(|id| !id.is_empty())
+                    .and_then(|id| self.app_writing_modes.get(id))
+                    .cloned()
+            })
+            .or_else(|| self.writing_mode.clone())
+    }
+
+    /// A per-site pick: a `writing_modes_by_app` key that is a site host
+    /// (`mail.google.com`, or `slack.com` for every Slack workspace). The most
+    /// specific matching key wins. Bundle-id keys (reversed domains such as
+    /// `com.google.Chrome`) name no real site, so they do not match pages.
+    fn site_writing_mode(&self, host: &str) -> Option<String> {
+        self.app_writing_modes
+            .iter()
+            .filter_map(|(key, mode)| {
+                let site = normalize_host(key)?;
+                host_matches(host, &site).then_some((site.len(), mode))
+            })
+            .max_by_key(|(len, _)| *len)
+            .map(|(_, mode)| mode.clone())
     }
 
     fn refresh(&mut self) {
@@ -492,7 +595,10 @@ impl StylePreferenceCache {
             self.content = None;
             self.styles.clear();
             self.live_text = false;
+            self.number_pass = false;
             self.writing_mode = None;
+            self.app_writing_modes.clear();
+            self.refiner_prompt = None;
             return;
         };
         let stamp = Some((meta.modified().ok(), meta.len()));
@@ -530,12 +636,34 @@ impl StylePreferenceCache {
                 self.loads += 1;
                 self.styles = settings.style_preferences;
                 self.live_text = settings.live_text;
+                self.number_pass = settings.number_pass;
                 self.writing_mode = settings
                     .extra
                     .get("writing_style")
                     .and_then(Value::as_str)
                     .filter(|mode| WRITING_STYLES.contains(mode))
                     .map(str::to_string);
+                self.refiner_prompt = settings
+                    .extra
+                    .get("refiner_prompt")
+                    .and_then(Value::as_str)
+                    .and_then(usable_refiner_prompt);
+                self.app_writing_modes = settings
+                    .extra
+                    .get("writing_modes_by_app")
+                    .and_then(Value::as_object)
+                    .map(|modes| {
+                        modes
+                            .iter()
+                            .filter_map(|(app, mode)| {
+                                let mode = mode.as_str()?;
+                                APP_WRITING_MODES
+                                    .contains(&mode)
+                                    .then(|| (app.clone(), mode.to_string()))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 self.content = Some(hash);
                 self.failed = None;
             }
@@ -709,6 +837,7 @@ mod tests {
                     source: "test".into(),
                     starred: false,
                     usage_count: 0,
+                    last_used_unix_ms: None,
                 })
                 .collect(),
             ..Default::default()
@@ -729,6 +858,7 @@ mod tests {
         assert_eq!(categorize("com.apple.MobileSMS", None), AppCategory::Chat);
         assert_eq!(categorize("com.apple.mail", None), AppCategory::Email);
         assert_eq!(categorize("com.mitchellh.ghostty", None), AppCategory::Code);
+        assert_eq!(categorize("dev.lapis.desktop", None), AppCategory::Code);
         assert_eq!(
             categorize("com.jetbrains.rustrover", None),
             AppCategory::Code
@@ -740,6 +870,52 @@ mod tests {
         assert_eq!(categorize("com.openai.chat", None), AppCategory::AiPrompt);
         assert_eq!(categorize("md.obsidian", None), AppCategory::Docs);
         assert_eq!(categorize("com.apple.finder", None), AppCategory::Other);
+    }
+
+    #[test]
+    fn the_owners_correction_prompt_rides_along_in_the_sidecar_context() {
+        use super::{usable_refiner_prompt, with_refiner_prompt, REFINER_PROMPT_MAX_CHARS};
+        assert_eq!(with_refiner_prompt(None, None), None);
+        assert_eq!(
+            with_refiner_prompt(Some(json!({"app_category": "chat"})), Some("Fix it.")),
+            Some(json!({"app_category": "chat", "refiner_prompt": "Fix it."}))
+        );
+        assert_eq!(
+            usable_refiner_prompt("  Fix it.\n").as_deref(),
+            Some("Fix it.")
+        );
+        assert_eq!(usable_refiner_prompt("   "), None);
+        assert_eq!(
+            usable_refiner_prompt(&"x".repeat(REFINER_PROMPT_MAX_CHARS)).map(|p| p.len()),
+            Some(REFINER_PROMPT_MAX_CHARS)
+        );
+        assert_eq!(
+            usable_refiner_prompt(&"x".repeat(REFINER_PROMPT_MAX_CHARS + 1)),
+            None
+        );
+    }
+
+    #[test]
+    fn the_settings_file_supplies_the_correction_prompt() {
+        let dir =
+            std::env::temp_dir().join(format!("phonon-refiner-prompt-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        let mut cache = StylePreferenceCache::new(Some(path.clone()));
+        assert_eq!(cache.refiner_prompt(), None); // no file
+        for (body, expected) in [
+            (
+                r#"{"schema_version":2,"refiner_prompt":" Fix grammar. "}"#,
+                Some("Fix grammar."),
+            ),
+            (r#"{"schema_version":2,"refiner_prompt":"   "}"#, None),
+            (r#"{"schema_version":2,"refiner_prompt":7}"#, None),
+            (r#"{"schema_version":2}"#, None),
+        ] {
+            std::fs::write(&path, body).unwrap();
+            assert_eq!(cache.refiner_prompt().as_deref(), expected, "{body}");
+        }
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -870,6 +1046,22 @@ mod tests {
         assert_eq!(context["textbox"]["after_text"], "\n\nThanks");
     }
 
+    #[test]
+    fn screen_text_reaches_the_context_shaped_for_the_on_screen_line() {
+        assert!(with_screen_text(None, " \n\t").is_none());
+        let context = with_screen_text(None, "Inbox\n  Drafts\tSent").unwrap();
+        assert_eq!(context["screen_text"], "Inbox Drafts Sent");
+        let long = (0..400)
+            .map(|i| format!("w{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let context = with_screen_text(Some(json!({"app_category": "chat"})), &long).unwrap();
+        assert_eq!(context["app_category"], "chat");
+        let shown = context["screen_text"].as_str().unwrap();
+        assert_eq!(shown.split(' ').count(), 350);
+        assert!(shown.starts_with("w0 w1 ") && shown.ends_with(" w349"));
+    }
+
     /// Review item 9: settings.json is parsed once, then again only when it
     /// changes.
     #[test]
@@ -932,10 +1124,129 @@ mod tests {
             .unwrap();
             assert_eq!(cache.writing_mode().as_deref(), mode, "{style}");
         }
+        // per-app writing mode: wins over the global pick; unknown modes are ignored
+        std::fs::write(
+            &path,
+            r#"{"schema_version":2,"writing_style":"formal","writing_modes_by_app":
+                {"com.mitchellh.ghostty":"minimal","dev.lapis.desktop":"prompt",
+                 "com.hnc.Discord":"verbatim","com.apple.mail":3}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            cache
+                .writing_mode_for(Some("com.mitchellh.ghostty"), None)
+                .as_deref(),
+            Some("minimal")
+        );
+        assert_eq!(
+            cache
+                .writing_mode_for(Some("dev.lapis.desktop"), None)
+                .as_deref(),
+            Some("prompt")
+        );
+        for other in [
+            Some("com.hnc.Discord"),
+            Some("com.apple.mail"),
+            Some(""),
+            None,
+        ] {
+            assert_eq!(
+                cache.writing_mode_for(other, None).as_deref(),
+                Some("formal"),
+                "{other:?}"
+            );
+        }
+        std::fs::write(
+            &path,
+            r#"{"schema_version":2,"writing_modes_by_app":{"com.mitchellh.ghostty":"casual"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            cache
+                .writing_mode_for(Some("com.mitchellh.ghostty"), None)
+                .as_deref(),
+            Some("casual")
+        );
+        assert_eq!(cache.writing_mode_for(Some("com.apple.mail"), None), None);
         std::fs::remove_file(&path).unwrap();
         assert_eq!(cache.writing_mode(), None);
+        assert_eq!(
+            cache.writing_mode_for(Some("com.mitchellh.ghostty"), None),
+            None
+        );
         assert!(cache.styles_for(AppCategory::Chat).is_empty());
         assert!(!cache.live_text(), "no file: the default");
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    /// A browser's mode can be picked per site: the site's pick wins when the
+    /// tab's host is known, else the browser's own pick (saved overrides keep
+    /// working), else the global pick.
+    #[test]
+    fn a_browser_mode_is_picked_per_site_with_the_app_as_fallback() {
+        let directory = std::env::temp_dir().join(format!(
+            "phonon-site-mode-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("settings.json");
+        std::fs::write(
+            &path,
+            r#"{"schema_version":2,"writing_style":"minimal","writing_modes_by_app":
+                {"com.google.Chrome":"formal","slack.com":"casual",
+                 "mail.google.com":"formal","google.com":"prompt"}}"#,
+        )
+        .unwrap();
+        let mut cache = StylePreferenceCache::new(Some(path.clone()));
+        let chrome = Some("com.google.Chrome");
+        let mode = |cache: &mut StylePreferenceCache, host: Option<&str>| {
+            cache.writing_mode_for(chrome, host)
+        };
+        // a site key, its subdomains, and case and www. ignored
+        assert_eq!(
+            mode(&mut cache, Some("slack.com")).as_deref(),
+            Some("casual")
+        );
+        assert_eq!(
+            mode(&mut cache, Some("acme.slack.com")).as_deref(),
+            Some("casual")
+        );
+        assert_eq!(
+            mode(&mut cache, Some("WWW.Slack.com")).as_deref(),
+            Some("casual")
+        );
+        // the most specific site wins over a parent domain
+        assert_eq!(
+            mode(&mut cache, Some("mail.google.com")).as_deref(),
+            Some("formal")
+        );
+        assert_eq!(
+            mode(&mut cache, Some("docs.google.com")).as_deref(),
+            Some("prompt")
+        );
+        // a site with no pick, or an unreadable tab: the browser's own pick
+        assert_eq!(
+            mode(&mut cache, Some("example.org")).as_deref(),
+            Some("formal")
+        );
+        assert_eq!(mode(&mut cache, None).as_deref(), Some("formal"));
+        // another browser with no pick: the global pick; a site pick still applies
+        assert_eq!(
+            cache
+                .writing_mode_for(Some("org.mozilla.firefox"), Some("example.org"))
+                .as_deref(),
+            Some("minimal")
+        );
+        assert_eq!(
+            cache
+                .writing_mode_for(Some("org.mozilla.firefox"), Some("app.slack.com"))
+                .as_deref(),
+            Some("casual")
+        );
         let _ = std::fs::remove_dir_all(&directory);
     }
 

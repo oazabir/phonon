@@ -1,4 +1,11 @@
 #!/usr/bin/env python3
+# The engine runs this with `uv run --frozen --script`: these dependencies resolve only from
+# polish_server.py.lock next to this file, every wheel sha256-checked (`uv lock --script` to
+# update; tests/test_sidecar_locks.py checks the lock matches this block and the engine's pin).
+# /// script
+# requires-python = "==3.12.*"
+# dependencies = ["mlx-lm==0.31.3"]
+# ///
 """JSONL correction sidecar: load the pinned MLX correction model, polish transcripts.
 
 Speaks the same line protocol the engine already used for the correction stage:
@@ -26,6 +33,9 @@ from __future__ import annotations
 
 import argparse
 import copy
+import datetime
+import gc
+import hashlib
 import json
 import math
 import os
@@ -34,6 +44,52 @@ import sys
 import time
 import traceback
 from difflib import SequenceMatcher
+from typing import NamedTuple
+
+# The sidecar's own modules live inside the signed app bundle; a __pycache__
+# written next to them invalidates the bundle's code signature.
+sys.dont_write_bytecode = True
+
+if __package__:  # imported as sidecar.polish_server
+    from .asr_uncertainty import (
+        load_english_words,
+        prepare_refiner_inputs,
+        tokens_from_dicts,
+        verify_and_ground_output,
+    )
+    from .coherence_guard import (
+        apply_orthogonal_style_and_fidelity,
+        clean_discourse_fillers,
+        evaluate_coherence,
+    )
+    from .refiner_prompt import (
+        INSTRUCTION,
+        VOCAB_PREFIX,
+        StylePlan,
+        plan_orthogonal_style,
+        system_prompt,
+        user_turn,
+    )
+else:  # run as sidecar/polish_server.py (sidecar dir on sys.path)
+    from asr_uncertainty import (
+        load_english_words,
+        prepare_refiner_inputs,
+        tokens_from_dicts,
+        verify_and_ground_output,
+    )
+    from coherence_guard import (
+        apply_orthogonal_style_and_fidelity,
+        clean_discourse_fillers,
+        evaluate_coherence,
+    )
+    from refiner_prompt import (
+        INSTRUCTION,
+        VOCAB_PREFIX,
+        StylePlan,
+        plan_orthogonal_style,
+        system_prompt,
+        user_turn,
+    )
 
 # Gemma 4 opens a thought channel by default even when the template omits
 # `<|think|>`. Prefilling a closed thought channel puts the model straight into
@@ -51,8 +107,13 @@ OUTPUT_TOKEN_FLOOR = 48
 # would pass it is refined in parts (StreamSession freezes the older sentences), on either
 # backend, so the text does not depend on which one serves it.
 STREAM_CONTEXT_TOKENS = 2048
+# The native engine's hard stop: its llama.cpp path serves requests past CTX up to 2 * CTX (pe.mm).
+ENGINE_CONTEXT_TOKENS = 2 * STREAM_CONTEXT_TOKENS
+# A one-shot request that stops at a cap is refined again in halves down to this many words,
+# below which the part's spoken text is used instead.
+SPLIT_MIN_WORDS = 16
 TRANSCRIPT_PATTERN = re.compile(r"<transcript>(.*?)</transcript>", re.DOTALL)
-LEAKED_MARKER_PATTERN = re.compile(r"<\|?/?(?:channel|turn|think)\|?>?")
+LEAKED_MARKER_PATTERN = re.compile(r"<\|?/?(?:channel|turn|think)\|?>?|<unk>")
 
 # The speaker profile (SPEC, "User vocabulary onboarding", step 5). Both files
 # are optional; when present they are appended to the system prompt once, at
@@ -74,18 +135,22 @@ PROFILE_LEAD_IN = (
 # the user message) and the suffix after it. Never appears in real input.
 PROMPT_SPLIT_SENTINEL = "\x00PHONON_USER_TURN\x00"
 
-# A model directory holding this file is a trained refiner (ml/, phonon-bench
-# format) rather than an instruction-following polisher: it gets the exact
-# system prompt and vocabulary line it was trained on, the bare transcript as
-# the user turn, and the word-count guard. Byte-identical to
-# ml/research/bench_v0 prompts.py; a different wording is a different model.
+# A model directory holding this file is a trained refiner (phonon-research
+# ml/, phonon-bench format) rather than an instruction-following polisher: it
+# gets the exact system prompt and vocabulary line it was trained on, the bare
+# transcript as the user turn, and the word-count guard. The prompt's wording,
+# line order and the join rule live in refiner_prompt.py (checked against the
+# training-side builders' output in fixtures/refiner_prompt_cases.json); a
+# different wording is a different model.
 REFINER_MARKER_FILE = "phonon_refiner.json"
-REFINER_SYSTEM_PROMPT = (
-    "Rewrite the raw dictation transcript into the exact text the speaker intended. "
-    "Fix recognition errors and technical terms, keep the speaker's wording and casing style, "
-    "do not add or drop content."
-)
-REFINER_VOCAB_PREFIX = "Vocabulary the speaker may use: "
+REFINER_SYSTEM_PROMPT = INSTRUCTION
+REFINER_VOCAB_PREFIX = VOCAB_PREFIX
+# A refiner trained with the On-screen and Before-cursor lines lists them in its
+# marker: "context_lines": ["on_screen", "before_cursor"]. Only then does a
+# request's screen text (context.screen_text) and text before the cursor
+# (context.textbox.before_text) reach the prompt; a refiner without the key
+# gets the prompt it always had.
+CONTEXT_LINES = ("on_screen", "before_cursor")
 # Dictionary lines that become vocabulary, most confident first. Term lines are
 # comma-separated; pair lines are `spoken => canonical` joined by `;` and
 # contribute the canonical side.
@@ -99,7 +164,7 @@ REFINER_VOCAB_LINES = (
 DICTIONARY_PATTERN = re.compile(
     r"<phonon_dictionary>(.*?)</phonon_dictionary>", re.DOTALL
 )
-# Word-count guard and output cap (ml/AGENTS.md: on for every reported number).
+# Word-count guard and output cap (phonon-research ml/AGENTS.md: on for every reported number).
 GUARD_TOK_MULT = 1.5
 GUARD_TOK_ADD = 32
 GUARD_MAX_RATIO = 2.0
@@ -111,9 +176,11 @@ GUARD_MIN_WORDS = 8
 # fixed instructions and the vocabulary line, as in training. A refiner without
 # the key gets no mode line (its prompt is unchanged). The marker may override
 # this category -> mode table with "writing_modes_by_app_category".
+# MLX's cache of freed buffers (issue #27); see main().
+POLISH_MLX_CACHE_LIMIT = 1 << 30
 WRITING_MODE_BY_CATEGORY = {
     "chat": "casual",  # personal chat: Discord, iMessage, WhatsApp
-    "work_chat": "formal",  # Slack, Teams, Google Chat
+    "work_chat": "casual",  # Slack, Teams, Google Chat: a chat message at work is still one
     "email": "formal",
     "ai_prompt": "prompt",
     "code": "prompt",  # terminals and editors: mostly prompts to a coding agent
@@ -132,6 +199,12 @@ REFINER_ENGINE_FILE = "phonon_engine.json"
 # the engine's own prime check (`llm_prime_passed`): no collapse, no runaway,
 # and at least half of the words kept (a refiner may rewrite "fluid voice").
 ENGINE_PROBE_TEXT = "hello fluid voice startup prime"
+# A native engine that has not said it is ready within this long (it maps a
+# GGUF of about 1 GB and builds its Metal pipelines; a cold disk at 50 MB/s
+# reads that GGUF in about 20 s), or has not answered the probe within
+# ENGINE_PROBE_TIMEOUT_S, counts as hung: it is killed and MLX takes over.
+ENGINE_READY_TIMEOUT_S = 120.0
+ENGINE_PROBE_TIMEOUT_S = 60.0
 
 
 # The engine's JSON-lines channel. isolate_protocol() moves it off fds 0 and 1,
@@ -267,13 +340,297 @@ def restore_terms(spoken: str, output: str, vocab: list[str]) -> str:
     return "".join(out) + output[last:]
 
 
-def refiner_system_prompt(vocab: list[str], mode_line: str = "") -> str:
-    system = REFINER_SYSTEM_PROMPT
-    if mode_line:
-        system += "\n" + mode_line
-    if not vocab:
-        return system
-    return system + "\n" + REFINER_VOCAB_PREFIX + ", ".join(vocab)
+# The instructions the refiner runs under. The trained wording unless the owner wrote their own
+# (Settings > Advanced > Correction prompt): the engine puts it in a request's `context` as
+# `refiner_prompt`, and use_refiner_prompt() reads it before each request is served. Prompts
+# are rendered per request and compared token by token with the cached prefix, so a different
+# wording only misses that cache; it can never be served stale state.
+REFINER_PROMPT_MAX_CHARS = 4000
+_refiner_instructions = REFINER_SYSTEM_PROMPT
+
+
+def use_refiner_prompt(context) -> str:
+    """Select the instructions for the request `context` belongs to; returns them. The trained
+    wording when the context names none (or one that is empty, not text, or over the cap)."""
+    global _refiner_instructions
+    custom = context.get("refiner_prompt") if isinstance(context, dict) else None
+    if (
+        isinstance(custom, str)
+        and custom.strip()
+        and len(custom) <= REFINER_PROMPT_MAX_CHARS
+        and PROMPT_SPLIT_SENTINEL not in custom
+    ):
+        _refiner_instructions = custom.strip()
+    else:
+        _refiner_instructions = REFINER_SYSTEM_PROMPT
+    return _refiner_instructions
+
+
+def _context_screen_text(mode: tuple, context=None) -> str:
+    """Active screen text from request context or RequestLines, for non-destructive coherence checks."""
+    if isinstance(context, dict):
+        raw = context.get("screen_text")
+        if isinstance(raw, str) and raw:
+            return raw
+    if isinstance(mode, RequestLines) and mode.screen:
+        return mode.screen
+    return ""
+
+
+def _with_grounded_envelope(
+    text: str,
+    grounded_spoken: str,
+    grounded_vocab: tuple[str, ...] | list[str],
+    *,
+    update_vocab: bool,
+) -> str:
+    """Rebuild request envelope with grounded transcript and distractor-pruned vocabulary."""
+    out = with_transcript(text, grounded_spoken.split()) if TRANSCRIPT_PATTERN.search(text) else grounded_spoken
+    if not update_vocab:
+        return out
+    terms = [t.strip() for t in grounded_vocab if isinstance(t, str) and t.strip()]
+    dict_block = f"<phonon_dictionary>\nlikely_terms: {', '.join(terms)}\n</phonon_dictionary>" if terms else ""
+    if DICTIONARY_PATTERN.search(out):
+        if dict_block:
+            return DICTIONARY_PATTERN.sub(lambda _: dict_block, out, count=1)
+        return re.sub(r"<phonon_dictionary>.*?</phonon_dictionary>\s*", "", out, count=1, flags=re.DOTALL)
+    if dict_block:
+        body = out if TRANSCRIPT_PATTERN.search(out) else f"<transcript>\n{out}\n</transcript>"
+        return f"{dict_block}\n{body}"
+    return out
+
+
+def _opt_str_seq(context: dict, key: str) -> tuple[str, ...]:
+    val = context.get(key)
+    if isinstance(val, (list, tuple)):
+        return tuple(v for v in val if isinstance(v, str) and v.strip())
+    return ()
+
+
+def prepare_refiner_request(
+    text: str,
+    mode_lines: dict[str, str],
+    mode_table: dict[str, str],
+    context,
+    context_lines: frozenset[str] = frozenset(),
+    *,
+    refiner: bool = True,
+    lexicon: frozenset[str] | None = None,
+) -> tuple[str, RequestLines, StylePlan, object | None, dict]:
+    """Prepare ASR-grounded prompt inputs and orthogonal style plan for a refiner request."""
+    raw_spoken = transcript_payload(text)
+    orig_vocab = refiner_vocabulary(text)
+    ctx = context if isinstance(context, dict) else {}
+    screen_val = ctx.get("screen_text")
+    raw_screen = screen_val if isinstance(screen_val, str) else ""
+    textbox_val = ctx.get("textbox")
+    raw_before = (
+        textbox_val.get("before_text")
+        if isinstance(textbox_val, dict) and isinstance(textbox_val.get("before_text"), str)
+        else ""
+    )
+
+    if not refiner:
+        meta = {
+            "raw_spoken": raw_spoken,
+            "orig_vocab": orig_vocab,
+            "raw_screen": raw_screen,
+            "raw_before": raw_before,
+            "has_context": False,
+        }
+        return text, RequestLines(), StylePlan(), None, meta
+
+    raw_mode, _ = writing_mode(mode_lines, mode_table, ctx)
+    forced = ctx.get("writing_mode")
+    forced_valid = forced if isinstance(forced, str) and forced in mode_lines else None
+    app_category = ctx.get("app_category") if isinstance(ctx.get("app_category"), str) else None
+    # User-picked Writing style in Settings wins over app category, matching writing_mode().
+    plan = plan_orthogonal_style(
+        None if forced_valid else app_category,
+        requested_mode=forced_valid or raw_mode,
+        use_prompt_decode=False,
+    )
+    decode_mode = plan.decode_mode if plan.decode_mode in mode_lines else raw_mode
+    decode_line = mode_lines.get(decode_mode, "") if decode_mode else ""
+
+    var_names = _opt_str_seq(ctx, "variable_names")
+    repo_files = _opt_str_seq(ctx, "repo_files")
+    raw_toks = ctx.get("asr_tokens")
+    toks = tokens_from_dicts(raw_toks) if isinstance(raw_toks, list) else None
+    raw_score = ctx.get("asr_score")
+    utt_score = float(raw_score) if isinstance(raw_score, (int, float)) and not isinstance(raw_score, bool) else None
+
+    screen_for_prep = raw_screen if "on_screen" in context_lines else ""
+    before_for_prep = raw_before if "before_cursor" in context_lines else ""
+    has_context = bool(orig_vocab or screen_for_prep.strip() or before_for_prep.strip() or var_names or repo_files)
+
+    prepared = prepare_refiner_inputs(
+        raw_spoken,
+        vocab=orig_vocab,
+        on_screen=screen_for_prep,
+        before_cursor=before_for_prep,
+        variable_names=var_names,
+        repo_files=repo_files,
+        tokens=toks,
+        utterance_score=utt_score,
+        lexicon=lexicon,
+        pre_normalize_text=True,
+        pre_ground_strong=has_context,
+        filter_vocab=True,
+        screen_mode="full" if ("on_screen" in context_lines) else "none",
+    )
+    grounded_text = _with_grounded_envelope(
+        text,
+        prepared.transcript,
+        prepared.grounded_vocab,
+        update_vocab=has_context,
+    )
+    lines = RequestLines(
+        decode_mode,
+        decode_line,
+        prepared.grounded_screen if ("on_screen" in context_lines) else "",
+        before_for_prep,
+        prepared.transcript,
+    )
+    meta = {
+        "raw_spoken": raw_spoken,
+        "orig_vocab": orig_vocab,
+        "raw_screen": raw_screen,
+        "raw_before": raw_before,
+        "has_context": has_context,
+    }
+    return grounded_text, lines, plan, prepared, meta
+
+
+def apply_refiner_postprocess(
+    output: str,
+    mode: str | None = None,
+    screen_text: str = "",
+    vocab: list[str] | None = None,
+    *,
+    raw_spoken: str | None = None,
+    prepared: object | None = None,
+    style_plan: StylePlan | None = None,
+    before_cursor: str | None = None,
+    has_context: bool = False,
+    lexicon: frozenset[str] | None = None,
+) -> tuple[str, dict]:
+    """Run ASR entity verification, orthogonal style/fidelity layout, and coherence checks."""
+    if prepared is None and style_plan is None and raw_spoken is None:
+        if mode in ("casual", "prompt"):
+            output = clean_discourse_fillers(output, mode=mode)
+        coherence = evaluate_coherence(output, screen_text=screen_text, vocab=vocab)
+        return output, coherence
+
+    out = output
+    if not (out or "").strip():
+        return "", evaluate_coherence("", screen_text=screen_text, vocab=vocab)
+    verifications: list[str] = []
+    reverted: list[str] = []
+    if prepared is not None:
+        grounded = verify_and_ground_output(
+            out,
+            prepared,
+            lexicon=lexicon,
+            verify_strong_entities=has_context,
+            guard_distractors=has_context,
+        )
+        out = grounded.text
+        verifications = list(grounded.applied_verifications)
+        reverted = list(grounded.reverted_distractors)
+
+    plan = style_plan or StylePlan()
+    raw_ref = raw_spoken if raw_spoken is not None else out
+    out, fid_diag = apply_orthogonal_style_and_fidelity(
+        raw_ref,
+        out,
+        style_plan=plan,
+        before_cursor=before_cursor or None,
+        vocab=vocab or (),
+        on_screen=screen_text,
+        minimal_fallback=out,
+        enable_discourse_restore=True,
+        enable_layout=True,
+    )
+    coherence = evaluate_coherence(out, screen_text=screen_text, vocab=vocab)
+    if verifications or reverted:
+        coherence["asrGrounding"] = {
+            "verifications": verifications,
+            "revertedDistractors": reverted,
+        }
+    coherence["fidelity"] = fid_diag.get("fidelity")
+    if fid_diag.get("fallback_used") and fid_diag["fallback_used"] != "none":
+        coherence["fallbackUsed"] = fid_diag["fallback_used"]
+    return out, coherence
+
+
+def refiner_system_prompt(
+    vocab: list[str],
+    mode_line: str = "",
+    screen: str | None = None,
+    before: str | None = None,
+) -> str:
+    return system_prompt(
+        vocab, mode_line, screen, before, instruction=_refiner_instructions
+    )
+
+
+class RequestLines(NamedTuple):
+    """What a request adds to the refiner's fixed instructions: the writing mode and its line,
+    and (for a refiner trained with context lines) the screen text and the text before the
+    cursor as the engine sent them. `spoken` is the request's whole transcript: a part of a long
+    dictation that does not start it gets no Before-cursor line (that text is not before it).
+    Indexes 0 and 1 are the (mode, line) pair writing_mode returns."""
+
+    mode: str | None = None
+    line: str = ""
+    screen: str = ""
+    before: str = ""
+    spoken: str = ""
+
+    def for_part(self, part: str) -> RequestLines:
+        if not self.before:
+            return self
+        words, spoken = part.split(), self.spoken.split()
+        if words == spoken[: len(words)]:
+            return self
+        return self._replace(before="")
+
+
+def read_context_lines(model_dir: str) -> frozenset[str]:
+    """The context lines the refiner was trained with (marker "context_lines")."""
+    try:
+        with open(os.path.join(model_dir, REFINER_MARKER_FILE)) as handle:
+            marker = json.load(handle)
+    except (OSError, ValueError):
+        return frozenset()
+    names = marker.get("context_lines") if isinstance(marker, dict) else None
+    if not isinstance(names, list):
+        return frozenset()
+    return frozenset(n for n in names if n in CONTEXT_LINES)
+
+
+def request_lines(
+    lines: dict[str, str],
+    table: dict[str, str],
+    context,
+    context_lines: frozenset[str] = frozenset(),
+    text: str = "",
+) -> RequestLines:
+    """writing_mode's (mode, line), plus the context lines this refiner reads from `context`:
+    `screen_text` (the engine's screen text) and `textbox.before_text`."""
+    mode, line = writing_mode(lines, table, context)
+    context = context if isinstance(context, dict) else {}
+    screen = context.get("screen_text") if "on_screen" in context_lines else None
+    textbox = context.get("textbox") if "before_cursor" in context_lines else None
+    before = textbox.get("before_text") if isinstance(textbox, dict) else None
+    return RequestLines(
+        mode,
+        line,
+        screen if isinstance(screen, str) else "",
+        before if isinstance(before, str) else "",
+        transcript_payload(text),
+    )
 
 
 def read_writing_modes(model_dir: str) -> tuple[dict[str, str], dict[str, str]]:
@@ -361,6 +718,25 @@ def refiner_token_budget(input_tokens: int) -> int:
     )
 
 
+def stopped_at_cap(
+    generated: int, max_tokens: int, prompt_tokens: int = 0, context: int | None = None
+) -> bool:
+    """Generation ended at the output budget or the context instead of an end token. The
+    engines drop the end token, so an answer that ended on one is shorter than either limit.
+    A capped answer lost its tail, and the 0.4x length guard misses most such cuts (a 1,829
+    word transcript came back as 1,451 words on 2026-11-08)."""
+    if generated >= max_tokens:
+        return True
+    return context is not None and prompt_tokens + generated >= context
+
+
+def split_point(words: list[str]) -> int:
+    """Where to halve a part: the sentence end nearest the middle, else the middle."""
+    mid = len(words) // 2
+    ends = [i + 1 for i in range(len(words) - 1) if words[i][-1:] in ".?!"]
+    return min(ends, key=lambda e: abs(e - mid)) if ends else mid
+
+
 def guard_output(spoken: str, output: str) -> tuple[str, bool]:
     """The spoken text instead of a runaway or a collapsed output."""
     spoken_words = len(spoken.split())
@@ -420,6 +796,27 @@ def engine_probe_passed(output: str) -> bool:
     return len(spoken) - 1 <= len(words) <= len(spoken) + 2 and 2 * kept >= len(spoken)
 
 
+def _is_mlx_weight_file(name: str) -> bool:
+    return name == "model.safetensors.index.json" or name.endswith(".safetensors")
+
+
+def engine_only_files(
+    model: str, revision: str, pins: dict | None = None
+) -> list[str] | None:
+    """Pinned files needed to run the native engine and its tokenizer, omitting MLX
+    safetensors weights when the repository carries a native engine config. Returns
+    None when the full snapshot must be fetched up front."""
+    if __package__:
+        from .model_pins import expected_files
+    else:
+        from model_pins import expected_files
+
+    expected = expected_files(model, revision, pins)
+    if REFINER_ENGINE_FILE not in expected:
+        return None
+    return [name for name in sorted(expected) if not _is_mlx_weight_file(name)]
+
+
 def has_mlx_weights(model_dir: str) -> bool:
     """config.json plus every safetensors shard the index names (or one file)."""
     if not os.path.isfile(os.path.join(model_dir, "config.json")):
@@ -440,7 +837,7 @@ def has_mlx_weights(model_dir: str) -> bool:
     )
 
 
-def snapshot_is_complete(model_dir: str) -> bool:
+def snapshot_is_complete(model_dir: str, only: list[str] | None = None) -> bool:
     """Every file this directory needs is on disk. An interrupted first download
     leaves a snapshot with some files missing; that one is downloaded again."""
     config = None
@@ -454,6 +851,8 @@ def snapshot_is_complete(model_dir: str) -> bool:
                 os.path.join(model_dir, config[key])
             ):
                 return False
+    if only is not None:
+        return all(os.path.isfile(os.path.join(model_dir, name)) for name in only)
     return has_mlx_weights(model_dir)
 
 
@@ -472,23 +871,76 @@ def _gigabytes(size: int) -> str:
     return f"{size / 1e9:.1f} GB"
 
 
-def resolve_model_dir(model: str, revision: str) -> str:
-    """A local directory as it is; otherwise the pinned snapshot, from the cache
-    when it is complete (no network at all), else downloaded with progress."""
+def _cached_hf_snapshot(
+    model: str, revision: str, only: list[str] | None
+) -> str | None:
+    """Locate an already-cached HF snapshot on disk without importing huggingface_hub."""
+    if "huggingface_hub" in sys.modules:
+        return None
+    hub = os.environ.get("HF_HUB_CACHE")
+    if not hub:
+        hf_home = os.environ.get("HF_HOME") or os.path.join(
+            os.path.expanduser("~"), ".cache", "huggingface"
+        )
+        hub = os.path.join(hf_home, "hub")
+    snap = os.path.join(
+        hub, "models--" + model.replace("/", "--"), "snapshots", revision
+    )
+    if os.path.isdir(snap) and snapshot_is_complete(snap, only=only):
+        return snap
+    return None
+
+
+def resolve_model_dir(
+    model: str, revision: str, *, engine_only: bool = False
+) -> str:
+    """A local directory as it is; otherwise the pinned snapshot (model_pins.json),
+    from the cache when it is complete (no network at all), else downloaded with
+    progress, and sha256-checked before it is used.
+
+    With `engine_only`, repositories carrying `phonon_engine.json` fetch only the
+    native engine and tokenizer files (omitting MLX safetensors weights) so first
+    launch skips ~1.13 GB; a failing engine calls this again with `engine_only=False`
+    to fetch and hash-check the MLX weights lazily."""
     if os.path.isdir(model):
         return model
-    from huggingface_hub import snapshot_download
+    if __package__:
+        from .model_pins import verified_snapshot
+    else:
+        from model_pins import verified_snapshot
 
-    try:
-        cached = snapshot_download(model, revision=revision, local_files_only=True)
-        if snapshot_is_complete(cached):
+    only = engine_only_files(model, revision) if engine_only else None
+    local_kwargs = {"allow_patterns": only} if only is not None else {}
+
+    def cached_or_download() -> str:
+        cached = _cached_hf_snapshot(model, revision, only)
+        if cached is not None:
             return cached
-    except Exception:  # noqa: BLE001, S110 - not cached yet
-        pass
-    return download_with_progress(model, revision)
+        from huggingface_hub import snapshot_download
+
+        try:
+            cached = snapshot_download(
+                model, revision=revision, local_files_only=True, **local_kwargs
+            )
+            if snapshot_is_complete(cached, only=only):
+                return cached
+        except Exception:  # noqa: BLE001, S110 - not cached yet
+            pass
+        return download_with_progress(model, revision, allow_patterns=only)
+
+    return verified_snapshot(
+        model,
+        revision,
+        cached_or_download,
+        label="correction model",
+        refetch=lambda: download_with_progress(model, revision, allow_patterns=only),
+        only=only,
+    )
 
 
-def download_with_progress(model: str, revision: str) -> str:
+def download_with_progress(
+    model: str, revision: str, allow_patterns: list[str] | None = None
+) -> str:
     """snapshot_download, reporting bytes on disk once a second. Progress is the
     growth of the repository's blob directory in the Hugging Face cache, so it
     counts only bytes that actually arrived."""
@@ -501,10 +953,22 @@ def download_with_progress(model: str, revision: str) -> str:
     # HTTPS writes the blob as bytes arrive (and was faster in a 135 MB test).
     os.environ["HF_HUB_DISABLE_XET"] = "1"
     constants.HF_HUB_DISABLE_XET = True
+    snap_dir = os.path.join(
+        constants.HF_HUB_CACHE,
+        "models--" + model.replace("/", "--"),
+        "snapshots",
+        revision,
+    )
+    allowed = set(allow_patterns) if allow_patterns is not None else None
     total = 0
     try:
         info = HfApi().model_info(model, revision=revision, files_metadata=True)
-        total = sum(sibling.size or 0 for sibling in info.siblings or [])
+        total = sum(
+            sibling.size or 0
+            for sibling in info.siblings or []
+            if (allowed is None or sibling.rfilename in allowed)
+            and not os.path.isfile(os.path.join(snap_dir, sibling.rfilename))
+        )
     except Exception:  # noqa: BLE001, S110 - progress without a total is still progress
         pass
     blobs = os.path.join(
@@ -533,7 +997,10 @@ def download_with_progress(model: str, revision: str) -> str:
     reporter = threading.Thread(target=report, daemon=True)
     reporter.start()
     try:
-        return snapshot_download(model, revision=revision)
+        kwargs = (
+            {"allow_patterns": allow_patterns} if allow_patterns is not None else {}
+        )
+        return snapshot_download(model, revision=revision, **kwargs)
     finally:
         stop.set()
         reporter.join(timeout=2)
@@ -562,6 +1029,248 @@ def render_chat(tokenizer, system: str, user: str) -> str:
     )
 
 
+PE_EAGER_METAL_LIBS = (
+    "fa_aux,fa_f16,fa_vec_f16,mul_mv,mul_mv_mma,mul_mm,"
+    "softmax,norm,unary,binbcast,reduce,rope,ssm,misc"
+)
+
+
+def _special_token_str(value) -> str | None:
+    if isinstance(value, str):
+        return value
+    if isinstance(value, dict) and isinstance(value.get("content"), str):
+        return value["content"]
+    return None
+
+
+_PINNED_REFINER_CHAT_TEMPLATE_SHA256 = (
+    "f45005c50cd2a97329722bf3a2dee9f16c04cdf825a589b280fb7e99e6827818"
+)
+
+
+def _render_pinned_chatml(
+    messages,
+    *,
+    bos_token: str,
+    add_generation_prompt: bool,
+    enable_thinking: bool,
+) -> str | None:
+    """Pure-Python render for the pinned refiner chat_template.jinja (no jinja2 import)."""
+    if not isinstance(messages, list):
+        return None
+    parts = [bos_token]
+    idx = 0
+    if messages and isinstance(messages[0], dict) and messages[0].get("role") == "system":
+        content = messages[0].get("content")
+        if content is not None and not isinstance(content, str):
+            return None
+        if content:
+            parts.append(f"<|im_start|>system\n{content}<|im_end|>\n")
+        idx = 1
+    for msg in messages[idx:]:
+        if not isinstance(msg, dict) or msg.get("role") != "user":
+            return None
+        content = msg.get("content")
+        if content is not None and not isinstance(content, str):
+            return None
+        parts.append(f"<|im_start|>user\n{content or ''}<|im_end|>\n")
+    if add_generation_prompt:
+        think = "<think>" if enable_thinking else "<think></think>"
+        parts.append(f"<|im_start|>assistant\n{think}")
+    return "".join(parts)
+
+
+def _compile_jinja_template(template: str):
+    from jinja2.ext import Extension
+    from jinja2.sandbox import ImmutableSandboxedEnvironment
+
+    class _GenerationTagExtension(Extension):
+        # HF chat templates wrap assistant turns in {% generation %}...{% endgeneration %}.
+        tags = frozenset({"generation"})
+
+        def parse(self, parser):
+            next(parser.stream)
+            return parser.parse_statements(("name:endgeneration",), drop_needle=True)
+
+    env = ImmutableSandboxedEnvironment(
+        trim_blocks=True,
+        lstrip_blocks=True,
+        extensions=["jinja2.ext.loopcontrols", _GenerationTagExtension],
+    )
+    env.filters["tojson"] = (
+        lambda v, ensure_ascii=False, indent=None, separators=None, sort_keys=False: (
+            json.dumps(
+                v,
+                ensure_ascii=ensure_ascii,
+                indent=indent,
+                separators=separators,
+                sort_keys=sort_keys,
+            )
+        )
+    )
+
+    def _raise_exception(msg: str) -> None:
+        raise ValueError(msg)
+
+    env.globals["raise_exception"] = _raise_exception
+    env.globals["strftime_now"] = lambda fmt: datetime.datetime.now().strftime(fmt)
+    return env.from_string(template)
+
+
+class _EngineTokenizer:
+    """Lightweight tokenizer backed by `pe` (`tokenize`/`detok` RPCs) + chat template.
+
+    Avoids importing `mlx`, `mlx_lm`, `transformers`, `tokenizers`, and `numpy`, and avoids
+    loading a duplicate 17+ MB `tokenizer.json` on the native `pe` path (~150-250 MiB saved).
+    """
+
+    def __init__(
+        self,
+        model_dir: str,
+        engine: RefinerEngine,
+        *,
+        timeout: float | None = None,
+    ):
+        if not callable(getattr(engine, "call", None)):
+            raise TypeError("engine does not support RPC tokenization")
+        tok_cfg_path = os.path.join(model_dir, "tokenizer_config.json")
+        if not os.path.isfile(tok_cfg_path):
+            raise FileNotFoundError(tok_cfg_path)
+        with open(tok_cfg_path, encoding="utf-8") as handle:
+            tok_cfg = json.load(handle)
+        template = None
+        template_bytes = b""
+        jinja_path = os.path.join(model_dir, "chat_template.jinja")
+        if os.path.isfile(jinja_path):
+            with open(jinja_path, "rb") as handle:
+                template_bytes = handle.read()
+            template = template_bytes.decode("utf-8")
+        elif isinstance(tok_cfg.get("chat_template"), str):
+            template = tok_cfg["chat_template"]
+            template_bytes = template.encode("utf-8")
+        if not template:
+            raise ValueError("missing chat_template")
+        self._pinned_chatml = (
+            hashlib.sha256(template_bytes).hexdigest()
+            == _PINNED_REFINER_CHAT_TEMPLATE_SHA256
+        )
+        self._template = None if self._pinned_chatml else _compile_jinja_template(template)
+        self.chat_template = template
+        self.bos_token = _special_token_str(tok_cfg.get("bos_token"))
+        self.eos_token = _special_token_str(tok_cfg.get("eos_token"))
+        self._engine = engine
+        eos_ids: set[int] = set()
+        for filename in ("generation_config.json", "config.json"):
+            cfg_path = os.path.join(model_dir, filename)
+            if os.path.isfile(cfg_path):
+                try:
+                    with open(cfg_path, encoding="utf-8") as handle:
+                        raw_eos = json.load(handle).get("eos_token_id")
+                    if isinstance(raw_eos, int):
+                        eos_ids.add(raw_eos)
+                    elif isinstance(raw_eos, list):
+                        eos_ids.update(int(x) for x in raw_eos if isinstance(x, int))
+                except (OSError, ValueError):
+                    pass
+        if getattr(engine, "eos_id", None) is not None:
+            eos_ids.add(int(engine.eos_id))
+        if not eos_ids and self.eos_token:
+            probe_eos = engine.call(
+                {"op": "tokenize", "text": self.eos_token, "add_special": 0},
+                timeout=timeout,
+            )
+            if probe_eos.get("ok") and probe_eos.get("ids"):
+                eos_ids.add(int(probe_eos["ids"][-1]))
+        if not eos_ids:
+            raise ValueError("could not determine eos_token_id")
+        self.eos_token_ids = eos_ids
+        self.eos_token_id = min(eos_ids)
+        self._bos_id = getattr(engine, "bos_id", None)
+        probe = engine.call(
+            {"op": "tokenize", "text": "hello", "add_special": 0},
+            timeout=timeout,
+        )
+        if not probe.get("ok") or not isinstance(probe.get("ids"), list):
+            raise RuntimeError(f"engine tokenize failed: {probe}")
+        self._strip_bos = (
+            self._bos_id is not None
+            and bool(probe["ids"])
+            and probe["ids"][0] == self._bos_id
+        )
+        # Verify template rendering works before committing to the lightweight path.
+        self.apply_chat_template(
+            [{"role": "system", "content": "s"}, {"role": "user", "content": "u"}],
+            add_generation_prompt=True,
+            tokenize=False,
+        )
+
+    def apply_chat_template(
+        self,
+        messages,
+        add_generation_prompt: bool = True,
+        tokenize: bool = False,
+        **kwargs,
+    ):
+        rendered = None
+        if self._pinned_chatml and not (set(kwargs) - {"enable_thinking", "preserve_thinking"}):
+            rendered = _render_pinned_chatml(
+                messages,
+                bos_token=self.bos_token or "",
+                add_generation_prompt=add_generation_prompt,
+                enable_thinking=bool(kwargs.get("enable_thinking", True)),
+            )
+        if rendered is None:
+            if self._template is None:
+                self._template = _compile_jinja_template(self.chat_template)
+            rendered = self._template.render(
+                messages=messages,
+                add_generation_prompt=add_generation_prompt,
+                bos_token=self.bos_token or "",
+                eos_token=self.eos_token or "",
+                **kwargs,
+            )
+        if tokenize:
+            return self.encode(rendered, add_special_tokens=False)
+        return rendered
+
+    def encode(
+        self,
+        text: str,
+        add_special_tokens: bool = True,
+        *,
+        timeout: float | None = None,
+    ) -> list[int]:
+        if not text:
+            return []
+        effective_timeout = ENGINE_PROBE_TIMEOUT_S if timeout is None else timeout
+        res = self._engine.call(
+            {
+                "op": "tokenize",
+                "text": text,
+                "add_special": 1 if add_special_tokens else 0,
+            },
+            timeout=effective_timeout,
+        )
+        if not res.get("ok"):
+            raise RuntimeError(f"engine tokenize failed: {res}")
+        ids = [int(i) for i in res.get("ids", [])]
+        if not add_special_tokens and self._strip_bos and ids and ids[0] == self._bos_id:
+            return ids[1:]
+        return ids
+
+    def decode(self, ids, *, timeout: float | None = None) -> str:
+        id_list = [int(i) for i in ids]
+        if not id_list:
+            return ""
+        effective_timeout = ENGINE_PROBE_TIMEOUT_S if timeout is None else timeout
+        res = self._engine.call(
+            {"op": "detok", "ids": id_list}, timeout=effective_timeout
+        )
+        if not res.get("ok"):
+            raise RuntimeError(f"engine detok failed: {res}")
+        return str(res.get("text", ""))
+
+
 class RefinerEngine:
     """The native refiner engine as a child process: one JSON line per request
     on its stdin, one reply line on its stdout. It exits when stdin closes, so
@@ -573,26 +1282,60 @@ class RefinerEngine:
         config: dict,
         command: list[str] | None = None,
         env: dict | None = None,
+        ready_timeout: float | None = None,
     ):
-        import subprocess
-
+        if ready_timeout is None:
+            ready_timeout = ENGINE_READY_TIMEOUT_S
         if command is None:
             spec = engine_command(model_dir, config)
             if spec is None:
                 raise RuntimeError("no refiner engine binary")
             command, env = spec
+        proc_env = dict(os.environ if env is None else env)
+        proc_env.setdefault("GGML_METAL_EAGER_LIBS", PE_EAGER_METAL_LIBS)
+        proc_env.setdefault("GGML_METAL_RESIDENCY_KEEP_ALIVE_S", "10")
+        self._command = list(command)
+        self._env = proc_env
+        self._ready_timeout = ready_timeout
+        self._prefix_text: str | None = None
+        self._supports_trim = True
+        self._default_timeout: float | None = None
+        self._start()
+
+    def set_default_timeout(self, timeout: float | None) -> None:
+        self._default_timeout = timeout
+
+    def _start(self) -> None:
+        import subprocess
+
         self.process = subprocess.Popen(
-            command,
+            self._command,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             text=True,
             bufsize=1,
-            env=env,
+            env=self._env,
         )
-        ready = self._reply()
+        ready = self._reply(self._ready_timeout)
         if not ready.get("ready"):
+            self.close()
             raise RuntimeError(f"refiner engine did not start: {ready}")
         self.init_seconds = float(ready.get("init_s", 0.0))
+        self.bos_id = ready.get("bos_id")
+        self.eos_id = ready.get("eos_id")
+
+    def restart(self) -> int | None:
+        """Restart the engine child process and restore any cached prompt prefix."""
+        self.close()
+        self._start()
+        self._supports_trim = True
+        if self._prefix_text is not None:
+            return self.set_prefix(
+                self._prefix_text,
+                timeout=self._ready_timeout,
+                _allow_restart=False,
+            )
+        return None
 
     def close(self) -> None:
         try:
@@ -601,22 +1344,172 @@ class RefinerEngine:
         except Exception:  # noqa: BLE001, S110 - already gone
             pass
 
-    def _reply(self) -> dict:
-        line = self.process.stdout.readline()
+    def _reply(self, timeout: float | None = None) -> dict:
+        """The next reply line; with `timeout`, an engine silent for that long
+        is killed and this raises (the caller falls back to MLX)."""
+        if timeout is None:
+            line = self.process.stdout.readline()
+        else:
+            import threading
+
+            lines: list[str] = []
+            reader = threading.Thread(
+                target=lambda: lines.append(self.process.stdout.readline()),
+                daemon=True,
+            )
+            reader.start()
+            reader.join(timeout)
+            if reader.is_alive():
+                # killing the engine closes its stdout, which ends the reader
+                self.close()
+                reader.join(5)
+                raise RuntimeError(
+                    f"refiner engine did not answer within {timeout:g} s"
+                )
+            line = lines[0] if lines else ""
         if not line:
             raise RuntimeError(f"refiner engine exited (code {self.process.poll()})")
         return json.loads(line)
 
-    def call(self, request: dict) -> dict:
-        self.process.stdin.write(json.dumps(request) + "\n")
-        self.process.stdin.flush()
-        return self._reply()
+    def call(
+        self,
+        request: dict,
+        timeout: float | None = None,
+        *,
+        _allow_restart: bool = True,
+    ) -> dict:
+        if _allow_restart and self.process.poll() is not None:
+            self.restart()
+        try:
+            self.process.stdin.write(json.dumps(request) + "\n")
+            self.process.stdin.flush()
+        except OSError:
+            if not _allow_restart:
+                raise
+            self.restart()
+            self.process.stdin.write(json.dumps(request) + "\n")
+            self.process.stdin.flush()
+        effective_timeout = self._default_timeout if timeout is None else timeout
+        return self._reply(effective_timeout)
 
-    def set_prefix(self, text: str) -> int:
-        return int(self.call({"prefix": text})["prefix_tokens"])
+    def set_prefix(
+        self,
+        text: str,
+        timeout: float | None = None,
+        *,
+        _allow_restart: bool = True,
+    ) -> int:
+        self._prefix_text = text
+        return int(
+            self.call(
+                {"prefix": text},
+                timeout=timeout,
+                _allow_restart=_allow_restart,
+            )["prefix_tokens"]
+        )
 
-    def generate(self, prompt: str, max_tokens: int) -> dict:
-        return self.call({"max_tokens": max_tokens, "prompt": prompt})
+    def generate(
+        self, prompt: str, max_tokens: int, timeout: float | None = None
+    ) -> dict:
+        return self.call({"max_tokens": max_tokens, "prompt": prompt}, timeout)
+
+    def trim(self, timeout: float = 2.0) -> bool:
+        """Ask `pe` to release/mark volatile idle Metal buffers without unloading weights.
+
+        If `pe` times out or exits during trim, restart it and restore the cached prefix
+        so subsequent corrections and `_EngineTokenizer` calls stay functional.
+        """
+        if not self._supports_trim:
+            return False
+        if self.process.poll() is not None:
+            print(
+                "refiner engine exited before trim; restarting engine",
+                file=sys.stderr,
+                flush=True,
+            )
+            self.restart()
+            return False
+        try:
+            res = self.call({"op": "trim"}, timeout=timeout)
+        except Exception as err:  # noqa: BLE001
+            print(
+                f"refiner engine trim failed ({err}); restarting engine",
+                file=sys.stderr,
+                flush=True,
+            )
+            self.restart()
+            return False
+        if not res.get("ok"):
+            self._supports_trim = False
+            return False
+        return True
+
+
+def _trim_idle_state(
+    engine,
+    stream,
+    stream_prefix: list[int],
+    mx,
+    *,
+    trim_timeout: float = 2.0,
+) -> None:
+    """Release idle state in the refiner stream and backend under bounded timeouts.
+
+    For the native engine, invalidate the Python session handle locally before calling
+    the timed `trim` RPC (which closes any open session in `pe` itself) so an
+    unresponsive `pe` cannot hang indefinitely in an untimed `op == "close"`.
+    """
+    open_sid = 0
+    if stream is not None:
+        stream.reset()
+        if engine is not None:
+            open_sid = int(getattr(stream.e, "session", 0) or 0)
+            if hasattr(stream.e, "invalidate"):
+                stream.e.invalidate()
+        else:
+            stream.e.rollback(len(stream_prefix))
+            if hasattr(stream.e, "trim_idle"):
+                stream.e.trim_idle()
+    if engine is not None:
+        proc_before = getattr(engine, "process", None)
+        trimmed = False
+        try:
+            if hasattr(engine, "trim"):
+                trimmed = bool(engine.trim(timeout=trim_timeout))
+            if (
+                open_sid
+                and not trimmed
+                and getattr(engine, "process", None) is proc_before
+                and hasattr(engine, "call")
+            ):
+                try:
+                    engine.call(
+                        {"op": "close", "session": open_sid}, timeout=trim_timeout
+                    )
+                except Exception as err:  # noqa: BLE001
+                    print(
+                        f"refiner engine close failed ({err}); restarting engine",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    if hasattr(engine, "restart"):
+                        engine.restart()
+        except Exception as err:  # noqa: BLE001
+            # Never let an idle-trim restart failure kill the serve loop; the next
+            # request will retry `restart()` via `RefinerEngine.call()`.
+            print(
+                f"refiner engine idle recovery failed ({err}); will retry on next request",
+                file=sys.stderr,
+                flush=True,
+            )
+        if stream is not None and hasattr(stream.e, "invalidate"):
+            stream.e.invalidate()
+    elif mx is not None and callable(getattr(mx, "clear_cache", None)):
+        try:
+            mx.clear_cache()
+        except Exception:  # noqa: BLE001, S110 - best-effort cache trim
+            pass
+    gc.collect()
 
 
 def register_vendored_models() -> None:
@@ -799,29 +1692,64 @@ def main() -> None:
             "status": {"state": "loading", "message": "Loading the correction model"},
         }
     )
-    try:
-        import huggingface_hub  # noqa: F401 - fail here, not mid-download
-        import mlx.core as mx
-        from mlx_lm import load
-        from mlx_lm.generate import stream_generate
-        from mlx_lm.models.cache import make_prompt_cache
-        from mlx_lm.sample_utils import make_sampler
+    mx = None
+    load = None
+    stream_generate = None
+    make_prompt_cache = None
+    make_sampler = None
 
-        register_vendored_models()
-    except Exception as error:  # noqa: BLE001 - report to the engine, never crash silently
-        emit({"ok": False, "error": f"correction runtime import failed: {error}"})
-        return
+    def init_mlx_runtime() -> bool:
+        """Import MLX/mlx-lm and apply the cache limit only when the MLX fallback is needed."""
+        nonlocal mx, load, stream_generate, make_prompt_cache, make_sampler
+        if mx is not None:
+            return True
+        try:
+            import huggingface_hub  # noqa: F401 - fail here, not mid-download
+            import mlx.core as _mx
+            from mlx_lm import load as _load
+            from mlx_lm.generate import stream_generate as _stream_generate
+            from mlx_lm.models.cache import make_prompt_cache as _make_prompt_cache
+            from mlx_lm.sample_utils import make_sampler as _make_sampler
+
+            register_vendored_models()
+        except Exception as error:  # noqa: BLE001 - report to the engine, never crash silently
+            emit({"ok": False, "error": f"correction runtime import failed: {error}"})
+            return False
+        mx = _mx
+        load = _load
+        stream_generate = _stream_generate
+        make_prompt_cache = _make_prompt_cache
+        make_sampler = _make_sampler
+        # Issue #27 (fix from outside PR #33): MLX keeps freed GPU buffers in a cache
+        # it only reuses for a request of nearly the same size, and its default limit
+        # is effectively unbounded, so dictations of varying length grew this process
+        # by about 1 GB each. The limit caps idle buffers only, not what a request
+        # needs; asr_server.py sets the same one.
+        mx.set_cache_limit(POLISH_MLX_CACHE_LIMIT)
+        return True
 
     print(f"model: {args.model}@{args.revision[:7]}", file=sys.stderr)
     try:
         # A local directory (developer model comparisons, the user's own
         # refiner) is used as it is.
-        local_dir = resolve_model_dir(args.model, args.revision)
+        local_dir = resolve_model_dir(
+            args.model, args.revision, engine_only=bool(args.engine_binary)
+        )
     except Exception as error:  # noqa: BLE001
         emit({"ok": False, "error": f"correction model download failed: {error}"})
         return
+    if not os.path.isdir(args.model):
+        # The pinned version is on disk: note it as Phonon's, and drop older versions of this
+        # model that Phonon fetched (cache_gc's manifest) from the cache.
+        try:
+            from cache_gc import prune_in_background
+        except ImportError:
+            from sidecar.cache_gc import prune_in_background
+        prune_in_background(args.model, args.revision, "correction model")
     refiner = os.path.isfile(os.path.join(local_dir, REFINER_MARKER_FILE))
     mode_lines, mode_table = read_writing_modes(local_dir) if refiner else ({}, {})
+    context_lines = read_context_lines(local_dir) if refiner else frozenset()
+    english_lexicon = load_english_words() if refiner else None
     engine_config = read_engine_config(local_dir) if refiner else None
     engine_spec = (
         engine_command(
@@ -835,6 +1763,7 @@ def main() -> None:
     engine = None
     engine_fallback = None
     model = None
+    tokenizer = None
     if engine_spec is not None:
         emit(
             {
@@ -846,21 +1775,43 @@ def main() -> None:
             }
         )
         try:
-            from mlx_lm.utils import load_tokenizer
-
-            tokenizer = load_tokenizer(local_dir)
             engine = RefinerEngine(local_dir, engine_config, *engine_spec)
+            if hasattr(engine, "set_default_timeout"):
+                engine.set_default_timeout(ENGINE_PROBE_TIMEOUT_S)
+            try:
+                tokenizer = _EngineTokenizer(
+                    local_dir, engine, timeout=ENGINE_PROBE_TIMEOUT_S
+                )
+            except Exception as tok_err:
+                proc = getattr(engine, "process", None)
+                if proc is not None and proc.poll() is not None:
+                    raise
+                print(
+                    f"engine tokenizer fallback ({tok_err}); loading HF tokenizer",
+                    file=sys.stderr,
+                )
+                from mlx_lm.utils import load_tokenizer
+
+                tokenizer = load_tokenizer(local_dir)
             # One literal request before anything else: a Mac whose GPU the
             # engine has never been tuned on must produce real text here, or
             # the MLX weights in the same directory take over.
             probe_prompt = render_chat(
                 tokenizer, REFINER_SYSTEM_PROMPT, ENGINE_PROBE_TEXT
             ) + think_prefill_for(tokenizer)
+            probe_tokens = (
+                tokenizer.encode(
+                    ENGINE_PROBE_TEXT,
+                    add_special_tokens=False,
+                    timeout=ENGINE_PROBE_TIMEOUT_S,
+                )
+                if isinstance(tokenizer, _EngineTokenizer)
+                else tokenizer.encode(ENGINE_PROBE_TEXT, add_special_tokens=False)
+            )
             probe = engine.generate(
                 probe_prompt,
-                refiner_token_budget(
-                    len(tokenizer.encode(ENGINE_PROBE_TEXT, add_special_tokens=False))
-                ),
+                refiner_token_budget(len(probe_tokens)),
+                timeout=ENGINE_PROBE_TIMEOUT_S,
             )
             if not probe.get("ok") or not engine_probe_passed(probe.get("text", "")):
                 raise RuntimeError(f"probe request failed: {probe}")
@@ -869,10 +1820,47 @@ def main() -> None:
             if engine is not None:
                 engine.close()
                 engine = None
-            if not has_mlx_weights(local_dir):
+            tokenizer = None
+            if not has_mlx_weights(local_dir) and os.path.isdir(args.model):
                 emit({"ok": False, "error": f"refiner engine start failed: {error}"})
                 return
             engine_fallback = str(error)
+    if engine_config is not None and engine_spec is None and engine_fallback is None:
+        engine_fallback = "no engine binary"
+    if engine is None:
+        if not init_mlx_runtime():
+            return
+        if not has_mlx_weights(local_dir) and not os.path.isdir(args.model):
+            emit(
+                {
+                    "ok": True,
+                    "status": {
+                        "state": "loading",
+                        "message": (
+                            "The native engine is unavailable on this Mac; "
+                            "downloading the MLX correction model"
+                        ),
+                    },
+                }
+            )
+            try:
+                local_dir = resolve_model_dir(
+                    args.model, args.revision, engine_only=False
+                )
+            except Exception as download_error:  # noqa: BLE001
+                reason = (
+                    f"refiner engine start failed ({engine_fallback}); "
+                    if engine_fallback
+                    else ""
+                )
+                emit(
+                    {
+                        "ok": False,
+                        "error": f"{reason}MLX fallback download failed: {download_error}",
+                    }
+                )
+                return
+        if engine_fallback is not None:
             emit(
                 {
                     "ok": True,
@@ -885,9 +1873,6 @@ def main() -> None:
                     },
                 }
             )
-    if engine_config is not None and engine_spec is None:
-        engine_fallback = "no engine binary"
-    if engine is None:
         emit(
             {
                 "ok": True,
@@ -934,7 +1919,7 @@ def main() -> None:
         )
         print(f"profile: {describe_profile(profile_report)}", file=sys.stderr)
 
-    sampler = make_sampler(temp=0.0)
+    sampler = make_sampler(temp=0.0) if engine is None else None
 
     think_prefill = think_prefill_for(tokenizer)
 
@@ -971,10 +1956,14 @@ def main() -> None:
     else:
         prompt_prefix, prompt_suffix = split_rendered_prompt(render, system_prompt)
 
-    def build_prompt(text: str, mode_line: str = "") -> str:
+    def build_prompt(text: str, lines: tuple = (None, "")) -> str:
         if refiner:
-            system = refiner_system_prompt(refiner_vocabulary(text), mode_line)
-            return render(system, transcript_payload(text)) + think_prefill
+            spoken = transcript_payload(text)
+            lines = RequestLines(*lines).for_part(spoken)
+            system = refiner_system_prompt(
+                refiner_vocabulary(text), lines.line, lines.screen, lines.before
+            )
+            return render(system, user_turn(spoken, lines.before)) + think_prefill
         if args.transcript_only:
             text = transcript_payload(text)
         return prompt_prefix + text + prompt_suffix + think_prefill
@@ -1002,7 +1991,17 @@ def main() -> None:
         # The engine keeps its own prefix state (llama.cpp KV + conv, drafter
         # rows) and checks each request's tokens against it the same way.
         if not args.no_prefix_cache:
-            engine_prefix_tokens = engine.set_prefix(prompt_prefix)
+            try:
+                try:
+                    engine_prefix_tokens = engine.set_prefix(
+                        prompt_prefix, timeout=ENGINE_PROBE_TIMEOUT_S
+                    )
+                except TypeError:
+                    engine_prefix_tokens = engine.set_prefix(prompt_prefix)
+            except Exception as error:  # noqa: BLE001
+                engine.close()
+                emit({"ok": False, "error": f"refiner engine init failed: {error}"})
+                return
             print(
                 f"prefix cache: {engine_prefix_tokens} tokens (engine)", file=sys.stderr
             )
@@ -1024,8 +2023,51 @@ def main() -> None:
         budget = math.ceil(spoken_tokens * 1.8) + 24
         return max(OUTPUT_TOKEN_FLOOR, min(OUTPUT_TOKEN_CEILING, budget))
 
-    def run_engine(text: str, mode: tuple = (None, "")) -> dict:
-        prompt = build_prompt(text, mode[1])
+    def postprocess_refiner_output(
+        text: str,
+        raw_output: str,
+        mode: tuple,
+        context=None,
+        *,
+        style_plan: StylePlan | None = None,
+        prepared: object | None = None,
+        req_meta: dict | None = None,
+    ) -> tuple[str, bool, dict]:
+        meta = req_meta or {}
+        raw_spoken = meta.get("raw_spoken") or transcript_payload(text)
+        orig_vocab = (
+            meta["orig_vocab"]
+            if "orig_vocab" in meta
+            else refiner_vocabulary(text)
+        )
+        screen = meta.get("raw_screen") or _context_screen_text(mode, context)
+        before = RequestLines(*mode).for_part(transcript_payload(text)).before
+        output, guard_fired = guard_output(raw_spoken, raw_output)
+        output = restore_terms(raw_spoken, output, orig_vocab)
+        output, coherence = apply_refiner_postprocess(
+            output,
+            mode=mode[0] if mode else None,
+            screen_text=screen,
+            vocab=orig_vocab,
+            raw_spoken=raw_spoken,
+            prepared=prepared,
+            style_plan=style_plan,
+            before_cursor=before,
+            has_context=bool(meta.get("has_context")),
+            lexicon=english_lexicon,
+        )
+        return output, guard_fired, coherence
+
+    def run_engine(
+        text: str,
+        mode: tuple = (None, ""),
+        context=None,
+        *,
+        style_plan: StylePlan | None = None,
+        prepared: object | None = None,
+        req_meta: dict | None = None,
+    ) -> dict:
+        prompt = build_prompt(text, mode)
         max_tokens = output_budget(text)
         started_at = time.perf_counter()
         reply = engine.generate(prompt, max_tokens)
@@ -1034,17 +2076,24 @@ def main() -> None:
             stream.e.invalidate()  # a one-shot request ends the engine's session
         if not reply.get("ok"):
             raise RuntimeError(f"refiner engine: {reply}")
-        output, guard_fired = guard_output(
-            transcript_payload(text), clean_output(reply["text"])
-        )
-        output = restore_terms(
-            transcript_payload(text), output, refiner_vocabulary(text)
+        output, guard_fired, coherence = postprocess_refiner_output(
+            text,
+            clean_output(reply["text"]),
+            mode,
+            context=context,
+            style_plan=style_plan,
+            prepared=prepared,
+            req_meta=req_meta,
         )
         generated = int(reply["tokens"])
+        capped = stopped_at_cap(
+            generated, max_tokens, int(reply["prompt_tokens"]), ENGINE_CONTEXT_TOKENS
+        )
         return {
             "ok": True,
             "outputText": output,
             "diagnostics": {
+                "stoppedAtCap": capped,
                 "latencyMilliseconds": latency_ms,
                 # the engine returns the whole output at once
                 "timeToFirstTokenMilliseconds": latency_ms,
@@ -1063,6 +2112,7 @@ def main() -> None:
                 "refiner": refiner,
                 "writingMode": mode[0],
                 "guardFired": guard_fired,
+                "coherence": coherence,
                 "engine": "native",
                 "draftedTokenCount": int(reply.get("drafted", 0)),
                 "acceptedDraftTokenCount": int(reply.get("accepted", 0)),
@@ -1095,15 +2145,19 @@ def main() -> None:
 
         class EnvelopePrompter:
             """Refiner prompt pieces for an engine envelope (vocabulary + transcript), with
-            the writing-mode line of the request being served (set before each job)."""
+            the writing-mode and context lines of the request being served (set before each
+            job)."""
 
-            mode_line = ""
+            lines = RequestLines()
 
             def prompt_tokens(self, text: str) -> list[int]:
-                return encode_prompt(build_prompt(text, self.mode_line))
+                return encode_prompt(build_prompt(text, self.lines))
 
             def open_prompt_tokens(self, text: str) -> list[int]:
-                system = refiner_system_prompt(refiner_vocabulary(text), self.mode_line)
+                lines = self.lines.for_part(transcript_payload(text))
+                system = refiner_system_prompt(
+                    refiner_vocabulary(text), lines.line, lines.screen, lines.before
+                )
                 rendered = render(
                     system, transcript_payload(text) + PROMPT_SPLIT_SENTINEL
                 )
@@ -1130,7 +2184,13 @@ def main() -> None:
             def with_words(self, text: str, words: list[str]) -> str:
                 return with_transcript(text, words)
 
-        stream_prefix = encode_prompt(prompt_prefix)[:-1]
+        try:
+            stream_prefix = encode_prompt(prompt_prefix)[:-1]
+        except Exception as error:  # noqa: BLE001
+            if engine is not None:
+                engine.close()
+            emit({"ok": False, "error": f"refiner engine init failed: {error}"})
+            return
         eos = getattr(tokenizer, "eos_token_ids", None) or {tokenizer.eos_token_id}
         if engine is not None:
             # The session opens from the same prefix tokens the engine's one-shot prefix cache
@@ -1173,7 +2233,7 @@ def main() -> None:
         started_at = time.perf_counter()
         aborted = False
         info: dict = {}
-        stream.p.mode_line = mode[1]
+        stream.p.lines = RequestLines(*mode)
         try:
             info = stream.commit(text, should_abort=should_abort)
         except Aborted:
@@ -1202,28 +2262,66 @@ def main() -> None:
             )
         return {"ok": True, "stream": reply}
 
-    def run_streamed(text: str, mode: tuple = (None, "")) -> dict:
+    def run_streamed(
+        text: str,
+        mode: tuple = (None, ""),
+        context=None,
+        *,
+        style_plan: StylePlan | None = None,
+        prepared: object | None = None,
+        req_meta: dict | None = None,
+    ) -> dict:
         max_tokens = output_budget(text)
         started_at = time.perf_counter()
         commits, draft_tokens = stream.commits, len(stream.draft or [])
         cached = len(stream.e.tokens)
-        # A draft made under another mode line still drafts; the answer is this prompt's.
-        stream.p.mode_line = mode[1]
+        # A draft made under other mode or context lines still drafts; the answer is this
+        # prompt's.
+        stream.p.lines = RequestLines(*mode)
         try:
             ids, info = stream.final(text)
         except EngineError as error:
-            # e.g. the session's context cap: the one-shot request continues past it
+            # e.g. the session's context cap: the one-shot path (split to fit) answers instead
             print(f"stream: {error}; one-shot refine", file=sys.stderr)
             stream_reset(lost=True)
-            return run_engine(text, mode)
+            return run(
+                text,
+                streamed=False,
+                mode=mode,
+                context=context,
+                style_plan=style_plan,
+                prepared=prepared,
+                req_meta=req_meta,
+            )
+        if info.get("capped"):
+            print(
+                f"refine: a streamed part stopped at its token budget "
+                f"({len(transcript_payload(text).split())} words); one-shot refine in parts",
+                file=sys.stderr,
+            )
+            stream_reset(lost=True)
+            return run(
+                text,
+                streamed=False,
+                mode=mode,
+                context=context,
+                style_plan=style_plan,
+                prepared=prepared,
+                req_meta=req_meta,
+            )
         latency_ms = (time.perf_counter() - started_at) * 1000
         prompt_tokens = len(stream.p.prompt_tokens(text))
         pieces = stream.pieces(ids)
         stream_reset()
-        output = decode_pieces(tokenizer.decode, pieces)
-        output, guard_fired = guard_output(transcript_payload(text), output)
-        output = restore_terms(
-            transcript_payload(text), output, refiner_vocabulary(text)
+        raw_output = decode_pieces(tokenizer.decode, pieces)
+        output, guard_fired, coherence = postprocess_refiner_output(
+            text,
+            raw_output,
+            mode,
+            context=context,
+            style_plan=style_plan,
+            prepared=prepared,
+            req_meta=req_meta,
         )
         return {
             "ok": True,
@@ -1244,6 +2342,7 @@ def main() -> None:
                 "refiner": refiner,
                 "writingMode": mode[0],
                 "guardFired": guard_fired,
+                "coherence": coherence,
                 "engine": "native session" if engine is not None else "mlx",
                 "streamCommits": commits,
                 "streamDraftTokenCount": draft_tokens,
@@ -1255,12 +2354,223 @@ def main() -> None:
             },
         }
 
-    def run(text: str, streamed: bool = True, mode: tuple = (None, "")) -> dict:
+    def run(
+        text: str,
+        streamed: bool = True,
+        mode: tuple = (None, ""),
+        context=None,
+        *,
+        style_plan: StylePlan | None = None,
+        prepared: object | None = None,
+        req_meta: dict | None = None,
+    ) -> dict:
         if streamed and stream is not None and stream.commits:
-            return run_streamed(text, mode)
+            return run_streamed(
+                text,
+                mode,
+                context=context,
+                style_plan=style_plan,
+                prepared=prepared,
+                req_meta=req_meta,
+            )
+        if refiner:
+            return run_parts(
+                text,
+                mode,
+                context=context,
+                style_plan=style_plan,
+                prepared=prepared,
+                req_meta=req_meta,
+            )
+        return run_one(
+            text,
+            mode,
+            context=context,
+            style_plan=style_plan,
+            prepared=prepared,
+            req_meta=req_meta,
+        )
+
+    # Long one-shot requests (no streamed commits: under 16 GB streaming is off by default, or a
+    # streamed release fell back). An answer that stops at a cap loses its tail, so a request
+    # whose prompt plus output budget would not fit the engine's fast context is refined in
+    # groups of whole sentences that do, and any part that still stops at a cap is refined
+    # again in halves, or left as spoken below SPLIT_MIN_WORDS. Parts are joined in order.
+    def fits_one_request(text: str, lines: tuple) -> bool:
+        prompt = encode_prompt(build_prompt(text, lines))
+        return len(prompt) + output_budget(text) <= STREAM_CONTEXT_TOKENS
+
+    def sentence_groups(text: str, lines: tuple) -> list[list[str]]:
+        words = transcript_payload(text).split()
+        if fits_one_request(text, lines):
+            return [words]
+        groups: list[list[str]] = []
+        start = 0
+        while start < len(words):
+            ends = [i + 1 for i in range(start, len(words)) if words[i][-1:] in ".?!"]
+            if not ends or ends[-1] != len(words):
+                ends.append(len(words))
+            end = 0
+            for e in ends:  # the most whole sentences that still fit
+                if not fits_one_request(with_transcript(text, words[start:e]), lines):
+                    break
+                end = e
+            if end == 0:  # one sentence too long for a request: cut it by words
+                end = ends[0]
+                while end - start > 1 and not fits_one_request(
+                    with_transcript(text, words[start:end]), lines
+                ):
+                    end = start + (end - start) // 2
+            groups.append(words[start:end])
+            start = end
+        return groups
+
+    def refine_part(
+        text: str,
+        mode: tuple,
+        depth: int = 0,
+        context=None,
+        *,
+        style_plan: StylePlan | None = None,
+        prepared: object | None = None,
+        req_meta: dict | None = None,
+    ) -> list[dict]:
+        reply = run_one(
+            text,
+            mode,
+            context=context,
+            style_plan=style_plan,
+            prepared=prepared,
+            req_meta=req_meta,
+        )
+        d = reply["diagnostics"]
+        if not d.get("stoppedAtCap"):
+            return [reply]
+        words = transcript_payload(text).split()
+        cap = f"{d['generatedTokenCount']} of {d['maxOutputTokenBudget']} tokens, prompt {d['promptTokenCount']}"
+        if len(words) < 2 * SPLIT_MIN_WORDS or depth >= 6:
+            print(
+                f"refine: stopped at the token cap ({cap}, {len(words)} words); "
+                "keeping this part as spoken",
+                file=sys.stderr,
+            )
+            reply["outputText"] = transcript_payload(text)
+            d["guardFired"] = True
+            return [reply]
+        print(
+            f"refine: stopped at the token cap ({cap}, {len(words)} words); "
+            "refining it again in halves",
+            file=sys.stderr,
+        )
+        k = split_point(words)
+        left_text = with_transcript(text, words[:k])
+        right_text = with_transcript(text, words[k:])
+        left_meta = dict(req_meta, raw_spoken=transcript_payload(left_text)) if req_meta else None
+        right_meta = dict(req_meta, raw_spoken=transcript_payload(right_text)) if req_meta else None
+        return refine_part(
+            left_text,
+            mode,
+            depth + 1,
+            context=context,
+            style_plan=style_plan,
+            prepared=prepared,
+            req_meta=left_meta,
+        ) + refine_part(
+            right_text,
+            mode,
+            depth + 1,
+            context=context,
+            style_plan=style_plan,
+            prepared=prepared,
+            req_meta=right_meta,
+        )
+
+    def run_parts(
+        text: str,
+        mode: tuple,
+        context=None,
+        *,
+        style_plan: StylePlan | None = None,
+        prepared: object | None = None,
+        req_meta: dict | None = None,
+    ) -> dict:
+        groups = sentence_groups(text, mode)
+        if len(groups) > 1:
+            print(
+                f"refine: {sum(map(len, groups))} words do not fit one request; "
+                f"refining {len(groups)} sentence groups",
+                file=sys.stderr,
+            )
+        replies = []
+        for g in groups:
+            part_text = text if len(groups) == 1 else with_transcript(text, g)
+            part_meta = (
+                req_meta
+                if len(groups) == 1
+                else (dict(req_meta, raw_spoken=transcript_payload(part_text)) if req_meta else None)
+            )
+            replies.extend(
+                refine_part(
+                    part_text,
+                    mode,
+                    context=context,
+                    style_plan=style_plan,
+                    prepared=prepared,
+                    req_meta=part_meta,
+                )
+            )
+        if len(replies) == 1:
+            return replies[0]
+        ds = [r["diagnostics"] for r in replies]
+        output = " ".join(o for o in (r["outputText"].strip() for r in replies) if o)
+        vocab = req_meta["orig_vocab"] if (req_meta and "orig_vocab" in req_meta) else refiner_vocabulary(text)
+        screen = (req_meta.get("raw_screen") if req_meta else None) or _context_screen_text(mode, context)
+        coherence = evaluate_coherence(output, screen_text=screen, vocab=vocab)
+        latency_ms = sum(d["latencyMilliseconds"] for d in ds)
+        generated = sum(d["generatedTokenCount"] for d in ds)
+        return {
+            "ok": True,
+            "outputText": output,
+            "diagnostics": {
+                **ds[0],
+                "latencyMilliseconds": latency_ms,
+                # the parts run one after another and the answer is sent once, whole
+                "timeToFirstTokenMilliseconds": latency_ms,
+                "tokensPerSecond": (
+                    generated / (latency_ms / 1000) if latency_ms > 0 else 0.0
+                ),
+                "generatedTokenCount": generated,
+                "inputCharacterCount": len(text),
+                "outputCharacterCount": len(output),
+                "maxOutputTokenBudget": sum(d["maxOutputTokenBudget"] for d in ds),
+                "promptTokenCount": sum(d["promptTokenCount"] for d in ds),
+                "cachedPromptTokenCount": sum(d["cachedPromptTokenCount"] for d in ds),
+                "guardFired": any(d["guardFired"] for d in ds),
+                "stoppedAtCap": any(d.get("stoppedAtCap") for d in ds),
+                "coherence": coherence,
+                "oneShotParts": len(replies),
+            },
+        }
+
+    def run_one(
+        text: str,
+        mode: tuple = (None, ""),
+        context=None,
+        *,
+        style_plan: StylePlan | None = None,
+        prepared: object | None = None,
+        req_meta: dict | None = None,
+    ) -> dict:
         if engine is not None:
-            return run_engine(text, mode)
-        prompt = build_prompt(text, mode[1])
+            return run_engine(
+                text,
+                mode,
+                context=context,
+                style_plan=style_plan,
+                prepared=prepared,
+                req_meta=req_meta,
+            )
+        prompt = build_prompt(text, mode)
         max_tokens = output_budget(text)
         started_at = time.perf_counter()
         tokens = encode_prompt(prompt)
@@ -1293,15 +2603,33 @@ def main() -> None:
         latency_ms = (time.perf_counter() - started_at) * 1000
         output = clean_output("".join(pieces))
         guard_fired = False
+        vocab = (
+            req_meta["orig_vocab"]
+            if (req_meta and "orig_vocab" in req_meta)
+            else refiner_vocabulary(text)
+        )
+        screen = (
+            (req_meta.get("raw_screen") if req_meta else None)
+            or _context_screen_text(mode, context)
+        )
         if refiner:
-            output, guard_fired = guard_output(transcript_payload(text), output)
-            output = restore_terms(
-                transcript_payload(text), output, refiner_vocabulary(text)
+            output, guard_fired, coherence = postprocess_refiner_output(
+                text,
+                output,
+                mode,
+                context=context,
+                style_plan=style_plan,
+                prepared=prepared,
+                req_meta=req_meta,
             )
+        else:
+            coherence = evaluate_coherence(output, screen_text=screen, vocab=vocab)
         return {
             "ok": True,
             "outputText": output,
             "diagnostics": {
+                # MLX has no fixed context; the output budget is its only cap
+                "stoppedAtCap": stopped_at_cap(generated, max_tokens),
                 "latencyMilliseconds": latency_ms,
                 "timeToFirstTokenMilliseconds": ttft_ms or 0.0,
                 "tokensPerSecond": (
@@ -1317,6 +2645,7 @@ def main() -> None:
                 "refiner": refiner,
                 "writingMode": mode[0],
                 "guardFired": guard_fired,
+                "coherence": coherence,
             },
         }
 
@@ -1325,6 +2654,8 @@ def main() -> None:
         ready_message += "; refiner prompt and word-count guard"
     if mode_lines:
         ready_message += "; writing modes " + ", ".join(sorted(mode_lines))
+    if context_lines:
+        ready_message += "; context lines " + ", ".join(sorted(context_lines))
     if engine is not None:
         ready_message += "; native refiner engine"
         if engine_config.get("draft"):
@@ -1377,15 +2708,78 @@ def main() -> None:
         if command == "stream_reset":
             stream_reset()
             return True
+        if command == "trim":
+            trim_idle()
+            return True
         if command == "run":
+            if engine is not None and hasattr(engine, "set_default_timeout"):
+                engine.set_default_timeout(
+                    ENGINE_PROBE_TIMEOUT_S if request.get("startup") else None
+                )
             text = request.get("inputText") or ""
             if not text.strip():
                 stream_reset()
                 emit({"ok": False, "error": "empty inputText"})
                 return True
-            mode = writing_mode(mode_lines, mode_table, request.get("context"))
             try:
-                emit(run(text, mode=mode))
+                import remote_asr as _remote_asr
+            except Exception:  # noqa: BLE001
+                _remote_asr = None
+            if _remote_asr is not None:
+                matched = _remote_asr.consume_remote_result(transcript_payload(text))
+                if matched is not None:
+                    remote_text, rmeta = matched
+                    stream_reset()
+                    emit(
+                        {
+                            "ok": True,
+                            "outputText": remote_text,
+                            "diagnostics": {
+                                "latencyMilliseconds": float(rmeta.get("ms") or 0.1),
+                                "timeToFirstTokenMilliseconds": float(rmeta.get("ms") or 0.1),
+                                "tokensPerSecond": 0.0,
+                                "generatedTokenCount": int(rmeta.get("tokens") or 0),
+                                "inputCharacterCount": len(text),
+                                "outputCharacterCount": len(remote_text),
+                                "maxOutputTokenBudget": 0,
+                                "promptTokenCount": 0,
+                                "cachedPromptTokenCount": 0,
+                                "profileTokenCount": 0,
+                                "refiner": False,
+                                "writingMode": None,
+                                "guardFired": False,
+                                "engine": "remote-asr",
+                                "streamCommits": 0,
+                                "streamDraftTokenCount": 0,
+                                "releaseForwardPasses": [],
+                                "streamWaste": 0,
+                                "streamFrozenParts": 0,
+                            },
+                        }
+                    )
+                    return True
+            req_context = request.get("context")
+            use_refiner_prompt(req_context)
+            grounded_text, mode, style_plan, prepared, req_meta = prepare_refiner_request(
+                text,
+                mode_lines,
+                mode_table,
+                req_context,
+                context_lines,
+                refiner=refiner,
+                lexicon=english_lexicon,
+            )
+            try:
+                emit(
+                    run(
+                        grounded_text,
+                        mode=mode,
+                        context=req_context,
+                        style_plan=style_plan,
+                        prepared=prepared,
+                        req_meta=req_meta,
+                    )
+                )
             except Exception as error:  # noqa: BLE001
                 stream_reset(lost=True)
                 emit({"ok": False, "error": f"correction failed: {error}"})
@@ -1393,6 +2787,9 @@ def main() -> None:
             return True
         emit({"ok": False, "error": f"unknown command: {command}"})
         return True
+
+    def trim_idle() -> None:
+        _trim_idle_state(engine, stream, stream_prefix, mx)
 
     try:  # run as sidecar/polish_server.py (sidecar dir on sys.path) or imported as a package
         from linereader import LineReader
@@ -1404,6 +2801,11 @@ def main() -> None:
     reader = LineReader((PROTOCOL_IN or sys.stdin).fileno())
     queue: list = []
     pending_commit = None
+    try:
+        idle_trim_s = float(os.environ.get("PHONON_IDLE_TRIM_S", "30"))
+    except ValueError:
+        idle_trim_s = 30.0
+    trimmed_idle = False
 
     def is_commit(request) -> bool:
         return isinstance(request, dict) and request.get("command") == "stream_commit"
@@ -1423,35 +2825,68 @@ def main() -> None:
                     pending_commit = None
                 queue.append(message)
 
-    while True:
-        if not queue:
-            take(reader.poll(None if pending_commit is None else 0.0))
-            if reader.eof and not queue and pending_commit is None:
-                break
-        if queue:
-            if not handle(queue.pop(0)):
-                break
-            continue
-        if pending_commit is None:
-            continue
-        request, pending_commit = pending_commit, None
-        text = request.get("inputText") or ""
-        if not text.strip():
-            continue
+    try:
+        while True:
+            if not queue:
+                if pending_commit is not None:
+                    poll_timeout = 0.0
+                elif idle_trim_s > 0 and not trimmed_idle:
+                    poll_timeout = idle_trim_s
+                else:
+                    poll_timeout = None
+                polled = reader.poll(poll_timeout)
+                take(polled)
+                if reader.eof and not queue and pending_commit is None:
+                    break
+                if not polled and not queue and pending_commit is None and poll_timeout is not None:
+                    trim_idle()
+                    trimmed_idle = True
+                    continue
+            if queue:
+                req = queue.pop(0)
+                cmd_name = req.get("command") if isinstance(req, dict) else None
+                if cmd_name == "trim":
+                    trim_idle()
+                    trimmed_idle = True
+                    continue
+                if cmd_name not in ("status", "shutdown"):
+                    trimmed_idle = False
+                if not handle(req):
+                    break
+                continue
+            if pending_commit is None:
+                continue
+            trimmed_idle = False
+            request, pending_commit = pending_commit, None
+            text = request.get("inputText") or ""
+            if not text.strip():
+                continue
 
-        def should_abort() -> bool:
-            take(reader.poll(0.0))
-            return bool(queue)
+            def should_abort() -> bool:
+                take(reader.poll(0.0))
+                return bool(queue)
 
-        context = request.get("context")
-        mode = writing_mode(mode_lines, mode_table, context)
-        try:
-            emit(stream_commit(text, should_abort, mode, draft_request(context)))
-        except Exception as error:  # noqa: BLE001
-            # A failed background commit must not surface as a correction error.
-            stream_reset(lost=True)
-            emit({"ok": True, "stream": {"error": str(error)}})
-            traceback.print_exc(file=sys.stderr)
+            context = request.get("context")
+            use_refiner_prompt(context)
+            grounded_text, mode, _style_plan, _prepared, _req_meta = prepare_refiner_request(
+                text,
+                mode_lines,
+                mode_table,
+                context,
+                context_lines,
+                refiner=refiner,
+                lexicon=english_lexicon,
+            )
+            try:
+                emit(stream_commit(grounded_text, should_abort, mode, draft_request(context)))
+            except Exception as error:  # noqa: BLE001
+                # A failed background commit must not surface as a correction error.
+                stream_reset(lost=True)
+                emit({"ok": True, "stream": {"error": str(error)}})
+                traceback.print_exc(file=sys.stderr)
+    finally:
+        if engine is not None:
+            engine.close()
 
 
 if __name__ == "__main__":

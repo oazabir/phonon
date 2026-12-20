@@ -1,16 +1,22 @@
 use std::path::{Path, PathBuf};
 
 /// Pinned correction model: Phonon's public refiner, fine-tuned from
-/// LiquidAI/LFM3-1.7B on public and synthetic transcripts, with writing
-/// modes (`phonon_refiner.json` `writing_modes`). One repository holds the
+/// LiquidAI/LFM3-1.7B on public and synthetic data only, with writing
+/// modes (`phonon_refiner.json` `writing_modes`) and the On-screen and
+/// Before-cursor context lines (`context_lines`; SPEC "Refiner prompt"); the
+/// Phonon 1.1 refiner en_v6_avg since 2026-11-20. One repository holds the
 /// native engine's GGUF target and drafter (`phonon_engine.json`) and the MLX
 /// weights the sidecar falls back to. The revision is exact so an upstream
 /// re-upload cannot change what shipped users run.
 /// RELEASE: the revision is the Hugging Face commit of the upload; set it
-/// after the upload and before tagging.
+/// after the upload and before tagging, together with the file hashes in
+/// sidecar/model_pins.json (a test checks the two agree).
 pub const POLISH_MODEL_ID: &str = "Infatoshi/phonon-refiner-1.7b";
-pub const POLISH_MODEL_REVISION: &str = "2b0ab74bee7ab7cf364695bbe44f64ce4c47439e";
-/// Pinned runtime, for the same reason.
+pub const POLISH_MODEL_REVISION: &str = "90e40ad29f234f3c3e8261e2af6acd9d126bf8d8";
+/// Pinned runtime, for the same reason: the inline dependency of
+/// sidecar/polish_server.py, installed from its hashed lock
+/// (`phonon_asr::sidecar_run_args`); this copy is for display, and a test keeps
+/// the three in step.
 pub const POLISH_RUNTIME_REQUIREMENT: &str = "mlx-lm==0.31.3";
 
 /// The native refiner engine bundled with the app: `pe` next to the running

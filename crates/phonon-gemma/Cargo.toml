@@ -1,0 +1,22 @@
+[package]
+name = "phonon-gemma"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[features]
+# Exposes `phonon_gemma::testing` (a fake HTTP responder and a fake llama-server script) to
+# other crates' tests. This crate's own tests always have it.
+test-support = []
+
+[dependencies]
+anyhow.workspace = true
+base64 = "0.22"
+phonon-fetch = { path = "../phonon-fetch" }
+serde.workspace = true
+serde_json.workspace = true
+# No TLS: the server is on 127.0.0.1.
+ureq = { version = "2", default-features = false, features = ["json"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

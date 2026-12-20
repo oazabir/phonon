@@ -55,6 +55,17 @@ SCHEME = {
     "quiet_skip": True,  # and no rounds over that silence
 }
 
+# Cohere Transcribe 2 Nano decodes token by token, so a round costs about 17 ms per second of
+# audio (93 ms for 2 s, 369 ms for 20 s, 515 ms for 30 s; M-series, MLX, with word times).
+# Rounds stay under about 400 ms when no window passes about 22 s: commit past 15 s of
+# pending audio and keep 6 s of left context.
+SCHEME_COHERE = {
+    **SCHEME,
+    "before_s": 6.0,
+    "soft_max_s": 15.0,
+    "release_before_s": 6.0,
+}
+
 
 def words_of(result, offset_s: float) -> list[tuple[str, float]]:
     """Words with absolute start times from a parakeet-mlx AlignedResult."""
@@ -122,6 +133,9 @@ class StreamTranscriber:
         self.quiet_skip = quiet_skip and self.quiet_f >= 0
         self.reused = False
         self.skipped_rounds = 0
+        # hold() true: the transcriber behind transcribe_words has not settled (asr_router's
+        # language gate), so silence still gets rounds and the release reuses none
+        self.hold = None
 
     # -- audio ----------------------------------------------------------------------------
     def _append(self, samples) -> list[tuple[int, int]]:
@@ -208,7 +222,8 @@ class StreamTranscriber:
             # Rounds start with the first speech of the stream and then run whatever the VAD says: in
             # long stretches without pauses its noise floor rises to speech level, and rounds gated on
             # the pending audio stopped, leaving the release window everything since the last round.
-            if self.quiet_skip and self._quiet_after_round():
+            held = self.hold is not None and self.hold()
+            if self.quiet_skip and not held and self._quiet_after_round():
                 # only silence since the last round: it heard every word
                 self.skipped_rounds += 1
             elif have - pend >= 25 and self._speech(0, have):
@@ -234,7 +249,7 @@ class StreamTranscriber:
         if tail is not None and len(tail):
             self._append(np.asarray(tail, dtype=np.float32))
         end = self.frames()
-        if self.last_round is not None:
+        if self.last_round is not None and not (self.hold is not None and self.hold()):
             pend, f1, k, words = self.last_round
             t_cut = f1 - self.overlap_f
             if t_cut - pend >= 25 and self._quiet_after_round():

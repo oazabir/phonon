@@ -1,0 +1,43 @@
+{
+ "_about": "Spoken language names that start a dictation (asr_router.LanguageGate). Matching is on the first word, lowercased, letters only. `cohere` languages run on Cohere Transcribe 2 Nano with that language code; `indic` ones on IndicConformer (one file per language), only when Cohere does not cover them. Later spellings are what the recognizer wrote for the spoken name in tests (a TTS voice saying 'Kannada' came out as 'Canada'); they only count when a pause follows the word, so ordinary sentences are not hijacked.",
+ "cohere": {
+  "en": ["english"],
+  "fr": ["french", "français", "francais"],
+  "de": ["german", "deutsch"],
+  "it": ["italian", "italiano"],
+  "es": ["spanish", "español", "espanol"],
+  "pt": ["portuguese", "português", "portugues"],
+  "el": ["greek"],
+  "nl": ["dutch", "nederlands"],
+  "pl": ["polish"],
+  "zh": ["chinese", "mandarin"],
+  "ja": ["japanese"],
+  "ko": ["korean"],
+  "vi": ["vietnamese"],
+  "ar": ["arabic"]
+ },
+ "indic": {
+  "as": ["assamese", "awesomeies", "asamiya"],
+  "bn": ["bangla", "bengali", "bangali"],
+  "brx": ["bodo", "boro"],
+  "doi": ["dogri", "doggery"],
+  "gu": ["gujarati", "gujrati"],
+  "hi": ["hindi"],
+  "kn": ["kannada", "canada"],
+  "kok": ["konkani"],
+  "ks": ["kashmiri"],
+  "mai": ["maithili", "mathily", "maithily"],
+  "ml": ["malayalam", "malayulam"],
+  "mni": ["manipuri", "meitei"],
+  "mr": ["marathi"],
+  "ne": ["nepali"],
+  "or": ["odia", "oriya", "odiya", "ogia"],
+  "pa": ["punjabi", "panjabi"],
+  "sa": ["sanskrit"],
+  "sat": ["santali", "santhali", "santuli", "sandaly"],
+  "sd": ["sindhi", "cindy", "sindi"],
+  "ta": ["tamil"],
+  "te": ["telugu"],
+  "ur": ["urdu"]
+ }
+}

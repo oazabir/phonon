@@ -1,0 +1,28 @@
+{
+  "about": "A synthetic meeting (1 kHz) whose dictations must blank these mic-track sample ranges: the bar's MeetingMetadata.dictationSampleRanges() and scripts/gemma_gate.py mute_ranges() both read it. Mic chunk 1 has a clock re-anchor at sample 7000 (host 9.5 s). Dictations: one starting before sample 0 (clamped), two overlapping (merged), one after the re-anchor and one just before it in host time that maps after it and overlaps it (merged), and one whose end is before its start (skipped).",
+  "metadata": {
+    "schema_version": 2,
+    "id": "meeting_fixture",
+    "started_at": "2026-11-23T00:00:00Z",
+    "started_host_ns": 0,
+    "system_source": "fixture",
+    "sample_rate": 1000,
+    "chunk_seconds": 5,
+    "mic_first_sample_host_ns": 1000000000,
+    "mic_chunks": [
+      {"index": 0, "file": "0000.wav", "start_sample": 0, "sample_count": 5000, "start_host_ns": 1000000000},
+      {"index": 1, "file": "0001.wav", "start_sample": 5000, "sample_count": 5000, "start_host_ns": 6000000000,
+       "discontinuities": [{"sample": 7000, "host_ns": 9500000000, "jump_ns": 500000000}]}
+    ],
+    "system_chunks": [],
+    "dictations": [
+      {"start_host_ns": 500000000, "end_host_ns": 1300000000},
+      {"start_host_ns": 3000000000, "end_host_ns": 3500000000},
+      {"start_host_ns": 3400000000, "end_host_ns": 4200000000},
+      {"start_host_ns": 10000000000, "end_host_ns": 10500000000},
+      {"start_host_ns": 9000000000, "end_host_ns": 9200000000},
+      {"start_host_ns": 12000000000, "end_host_ns": 11000000000}
+    ]
+  },
+  "expected_mic_ranges": [[0, 400], [1900, 3300], [7400, 8300]]
+}

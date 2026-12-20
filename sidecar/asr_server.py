@@ -1,4 +1,11 @@
 #!/usr/bin/env python3
+# The engine runs this with `uv run --frozen --script`: these dependencies resolve only from
+# asr_server.py.lock next to this file, every wheel sha256-checked (`uv lock --script` to
+# update; tests/test_sidecar_locks.py checks the lock matches this block and the engine's pin).
+# /// script
+# requires-python = "==3.12.*"
+# dependencies = ["mlx-audio==0.6.10", "sherpa-onnx==2.0.4", "parakeet-mlx==0.5.2", "onnx==1.23.2"]
+# ///
 """JSONL ASR sidecar: load Parakeet MLX, transcribe wav paths.
 
 Segment streaming ({"cmd":"stream_start","id":..,"segments":true}): stream_chunk audio goes
@@ -14,9 +21,11 @@ segment is transcribed instead of the whole recording.
 from __future__ import annotations
 
 import base64
+import gc
 import json
 import os
 import sys
+import threading
 import time
 import traceback
 import wave
@@ -34,9 +43,40 @@ def stream_refine_enabled() -> bool:
     return value.strip().lower() in ("1", "true", "on")
 
 
+COHERE_MODEL_ID = "CohereLabs/cohere-transcribe-2.0-nano"
+
+
+def memory_pressure_level() -> int:
+    """The kernel's memory pressure: 1 normal, 2 warning, 4 critical (0 if unreadable)."""
+    try:
+        import ctypes
+
+        value = ctypes.c_int(0)
+        size = ctypes.c_size_t(ctypes.sizeof(value))
+        libc = ctypes.CDLL("libc.dylib")
+        name = b"kern.memorystatus_vm_pressure_level"
+        if libc.sysctlbyname(name, ctypes.byref(value), ctypes.byref(size), None, 0) == 0:
+            return int(value.value)
+    except Exception:  # noqa: BLE001
+        return 0
+    return 0
+
+
+def asr_engine() -> str:
+    """"cohere" (Cohere Transcribe 2 Nano, with IndicConformer for Indic languages) or
+    "parakeet" (PHONON_ASR=parakeet: the previous recognizer, kept for one release)."""
+    value = os.environ.get("PHONON_ASR", "cohere").strip().lower()
+    return "parakeet" if value == "parakeet" else "cohere"
+
+
+_EMIT_LOCK = threading.Lock()
+
+
 def emit(obj: dict) -> None:
-    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
-    sys.stdout.flush()
+    line = json.dumps(obj, ensure_ascii=False) + "\n"
+    with _EMIT_LOCK:  # a background download reports from its own thread
+        sys.stdout.write(line)
+        sys.stdout.flush()
 
 
 def decode_pcm16(encoded: str):
@@ -66,16 +106,150 @@ def read_wav(path: str, sample_rate: int):
     samples = np.frombuffer(frames, dtype="<i2").astype(np.float32) / 32768.0
     if channels > 1:
         samples = samples.reshape(-1, channels).mean(axis=1)
-    if rate != sample_rate and samples.size:
-        # Linear resample. Phonon records at the model's rate, so this only runs
-        # for imported audio, where exactness matters less than working at all.
-        duration = samples.size / rate
-        target = np.linspace(
-            0.0, duration, num=int(duration * sample_rate), endpoint=False
-        )
-        source = np.arange(samples.size, dtype=np.float32) / rate
-        samples = np.interp(target, source, samples).astype(np.float32)
-    return samples
+    return resample_linear(samples, rate, sample_rate)
+
+
+def wav_pcm16_beyond(path: str, start_sample: int) -> bytes:
+    """Mono 16 kHz PCM16 of the wav past `start_sample` (audio the stream never received);
+    b"" when there is none or the wav is in another format."""
+    try:
+        with wave.open(path, "rb") as wav:
+            if wav.getsampwidth() != 2 or wav.getnchannels() != 1 or wav.getframerate() != 16000:
+                return b""
+            n = wav.getnframes()
+            if n <= start_sample:
+                return b""
+            wav.setpos(start_sample)
+            return wav.readframes(n - start_sample)
+    except Exception:  # noqa: BLE001
+        return b""
+
+
+def resample_linear(samples, rate: int, sample_rate: int):
+    """Linear resample of mono float samples. Dictation records at the model's rate, so this
+    runs for imported audio and for meeting tracks recorded before 2026-11-10 (48 kHz; newer ones
+    are 16 kHz and pass through), where exactness matters less than working at all."""
+    import numpy as np
+
+    if rate == sample_rate or not samples.size:
+        return samples
+    duration = samples.size / rate
+    target = np.linspace(0.0, duration, num=int(duration * sample_rate), endpoint=False)
+    source = np.arange(samples.size, dtype=np.float64) / rate
+    return np.interp(target, source, samples).astype(np.float32)
+
+
+# A span whose loudest 20 ms frame stays under this RMS (-50 dBFS) is treated as silence and
+# never reaches the model: digital silence, or a muted or idle track's noise floor.
+QUIET_RMS = 10 ** (-50 / 20)
+
+
+def is_quiet(samples, rate: int) -> bool:
+    """True when no 20 ms frame of `samples` rises above QUIET_RMS."""
+    import numpy as np
+
+    if not samples.size:
+        return True
+    frame = max(1, rate // 50)
+    usable = samples.size // frame * frame
+    if usable == 0:
+        return float(np.sqrt(np.mean(samples**2))) < QUIET_RMS
+    frames = samples[:usable].reshape(-1, frame)
+    loudest = float(np.sqrt(np.max(np.mean(frames.astype(np.float64) ** 2, axis=1))))
+    return loudest < QUIET_RMS
+
+
+def read_span(chunks: list, start_sample: int, end_sample: int):
+    """Samples [start_sample, end_sample) of one meeting track, as (mono float samples, rate).
+
+    `chunks`: the track's chunk WAVs that cover the span, each {"path", "start_sample"} with
+    start_sample the chunk's first sample on the track. A part no chunk covers (a missing or
+    short chunk) is silence, so the span keeps its length and the times stay on the track's clock.
+    Only these chunks are read: a long meeting is never held in memory."""
+    import numpy as np
+
+    rate = None
+    pieces = []
+    for chunk in sorted(chunks, key=lambda c: int(c["start_sample"])):
+        with wave.open(chunk["path"], "rb") as wav:
+            if wav.getsampwidth() != 2:
+                raise ValueError("meeting chunks must be 16-bit PCM")
+            channels = wav.getnchannels()
+            chunk_rate = wav.getframerate()
+            first = int(chunk["start_sample"])
+            frames = wav.getnframes()
+            lo = max(start_sample, first)
+            hi = min(end_sample, first + frames)
+            if hi <= lo:
+                rate = rate or chunk_rate
+                continue
+            wav.setpos(lo - first)
+            data = wav.readframes(hi - lo)
+        if rate is not None and chunk_rate != rate:
+            raise ValueError("meeting chunks disagree on the sample rate")
+        rate = chunk_rate
+        samples = np.frombuffer(data, dtype="<i2").astype(np.float32) / 32768.0
+        if channels > 1:
+            samples = samples.reshape(-1, channels).mean(axis=1)
+        pieces.append((lo, samples))
+    if rate is None:
+        raise ValueError("no chunk covers the span")
+    out = np.zeros(max(0, end_sample - start_sample), dtype=np.float32)
+    for lo, samples in pieces:
+        at = lo - start_sample
+        out[at : at + samples.size] = samples[: out.size - at]
+    return out, rate
+
+
+def words_of(sentence) -> list:
+    """A sentence's words as [{"start","end","text"}]: its tokens grouped at each token that
+    starts with a space (a word start in Parakeet's vocabulary). Empty when it has no tokens."""
+    words = []
+    for token in getattr(sentence, "tokens", None) or []:
+        text = getattr(token, "text", "") or ""
+        start = float(getattr(token, "start", 0.0))
+        end = float(getattr(token, "end", start))
+        if not words or text.startswith(" "):
+            words.append({"start": start, "end": end, "text": text})
+        else:
+            words[-1]["end"] = end
+            words[-1]["text"] += text
+    out = []
+    for word in words:
+        text = word["text"].strip()
+        if text:
+            start = round(word["start"], 3)
+            out.append(
+                {"start": start, "end": max(start, round(word["end"], 3)), "text": text}
+            )
+    return out
+
+
+def sentences_of(result) -> list:
+    """The sentences of an AlignedResult as [{"start","end","text","words"}] in seconds from
+    the start of the audio it was given; empty sentences are dropped. `words` lets the bar take
+    a dictation made during a meeting out of the "me" track."""
+    out = []
+    for sentence in getattr(result, "sentences", None) or []:
+        text = (getattr(sentence, "text", "") or "").strip()
+        if not text:
+            continue
+        start = float(getattr(sentence, "start", 0.0))
+        end = float(getattr(sentence, "end", start))
+        row = {"start": round(start, 3), "end": round(max(start, end), 3), "text": text}
+        words = words_of(sentence)
+        if words:
+            row["words"] = words
+        out.append(row)
+    return out
+
+
+def model_label(model_id: str) -> str:
+    """The model as a meeting transcript names it: the hub id, or a local folder's name only
+    (never its full path)."""
+    if os.path.isdir(model_id):
+        return "local:" + os.path.basename(os.path.normpath(model_id))
+    return model_id
 
 
 def metal_asr_config() -> dict | None:
@@ -106,6 +280,31 @@ def metal_asr_config() -> dict | None:
     ):
         return {"pa": str(pa), "pa_dir": str(shaders), "client": str(here)}
     return None
+
+
+PINNED_BYTES = 2 << 30  # the speech weights (~1.2 GB in bf16) plus the buffer cache's first part
+
+
+def pin_weights(mx) -> None:
+    """Keep the speech model's GPU memory resident (MLX's residency set, macOS 15+).
+
+    On a 16 GB Mac under memory pressure the OS paged this model out while it sat idle, and the
+    first dictation after 10+ minutes took 8-10 s to show live text while the weights came back
+    from swap. The correction model is left pageable on purpose: it is the larger one and a slow
+    first correction is the cheaper wait. PHONON_ASR_PIN_MB=0 turns this off; any other number
+    sets the size. Best effort: an older macOS or MLX just does not pin.
+    """
+    try:
+        megabytes = int(os.environ.get("PHONON_ASR_PIN_MB", PINNED_BYTES >> 20))
+        if megabytes <= 0 or not hasattr(mx, "set_wired_limit"):
+            return
+        info = mx.device_info() if hasattr(mx, "device_info") else mx.metal.device_info()
+        # never more than what the GPU may keep resident anyway
+        limit = min(megabytes << 20, int(info.get("max_recommended_working_set_size", 0)))
+        if limit > 0:
+            mx.set_wired_limit(limit)
+    except Exception as e:  # noqa: BLE001
+        print(f"asr_server: could not pin the speech weights: {e}", file=sys.stderr)
 
 
 def load_metal_asr(cfg: dict, source: str):
@@ -176,12 +375,17 @@ def transcribe_file(model, path: str):
 def stream_transcriber(model, req: dict):
     """StreamTranscriber over this model with stream_asr.SCHEME; stream_start may override its
     settings."""
-    from stream_asr import SCHEME, StreamTranscriber, words_of
+    from stream_asr import SCHEME, SCHEME_COHERE, StreamTranscriber, words_of
 
-    def transcribe_words(samples, offset_s):
-        return words_of(transcribe_samples(model, samples), offset_s)
+    session = model.new_session(req) if hasattr(model, "new_session") else None
+    if session is not None:
+        transcribe_words = session.words
+    else:
 
-    settings = dict(SCHEME)
+        def transcribe_words(samples, offset_s):
+            return words_of(transcribe_samples(model, samples), offset_s)
+
+    settings = dict(SCHEME_COHERE if session is not None else SCHEME)
     for key in (
         "pause_s",
         "before_s",
@@ -195,11 +399,323 @@ def stream_transcriber(model, req: dict):
             settings[key] = float(req[key])
     if req.get("round_every") is not None:
         settings["round_every"] = int(req["round_every"])
-    return StreamTranscriber(transcribe_words, **settings)
+    stream = StreamTranscriber(transcribe_words, **settings)
+    stream.session = session  # the language gate's state (None for Parakeet)
+    if session is not None:
+        stream.hold = lambda: session.pending
+    return stream
+
+
+def draft_after(segments, start_s: float) -> str:
+    """The local transcript-so-far from `start_s` (seconds on the stream's clock) on, for the
+    remote tail's speculative draft: committed pieces ending after start_s (whole: the server
+    tolerates extra leading text) plus the last round's words starting at or after start_s."""
+    from stream_asr import FRAME_S, join
+
+    lr = segments.last_round
+    k = lr[2] if lr is not None else len(segments.pieces)
+    parts = [p["text"] for p in segments.pieces[:k] if p["e"] * FRAME_S > start_s]
+    if lr is not None:
+        lo = max(start_s, lr[0] * FRAME_S)
+        parts.append(" ".join(w for w, s in lr[3] if s >= lo))
+    return join(parts)
+
+
+def _takes_entries(fn) -> bool:
+    import inspect
+
+    try:
+        params = inspect.signature(fn).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(p.name == "entries" or p.kind is p.VAR_KEYWORD for p in params)
+
+
+def apply_terms(model, req: dict) -> str:
+    """`{"cmd": "terms", "terms": [...], "entries": [{"term", "spoken_forms"}]}` -> the model's dictionary (Metal
+    only); entries go along when the model's set_terms takes them. Returns the log line."""
+    if not hasattr(model, "set_terms"):
+        return "dictionary not applied: speech recognition runs on MLX"
+    terms = [str(t) for t in req.get("terms") or []]
+    entries = [e for e in req.get("entries") or [] if isinstance(e, dict | str)]
+    if entries and _takes_entries(model.set_terms):
+        return model.set_terms(terms, entries=entries)
+    return model.set_terms(terms)
+
+
+def apply_screen_terms(model, req: dict) -> str:
+    """`{"cmd": "screen_terms", "terms": [...]}`: this dictation's screen terms ([] clears them)."""
+    if not hasattr(model, "set_screen_terms"):
+        return "screen terms not applied: speech recognition runs on MLX"
+    return model.set_screen_terms([str(t) for t in req.get("terms") or []])
+
+
+def _cached_converted_dir(model_id: str, revision: str | None, entry: dict) -> str | None:
+    """Return an already-verified converted ASR folder without importing huggingface_hub or onnx."""
+    if not revision:
+        return None
+    layout = entry.get("mlx_layout")
+    converted = (entry.get("converted") or {}).get("model.safetensors")
+    if not layout or not converted:
+        return None
+    try:
+        from cache_gc import phonon_data_dir
+    except ImportError:
+        from sidecar.cache_gc import phonon_data_dir
+    data_dir = phonon_data_dir()
+    if not data_dir:
+        return None
+    folder = os.path.join(data_dir, "converted-models", f"{model_id.replace('/', '--')}@{revision}")
+    required = ["model.safetensors", *layout.get("files", ())]
+    if not all(os.path.isfile(os.path.join(folder, name)) for name in required):
+        return None
+    try:
+        import model_pins
+    except ImportError:
+        from sidecar import model_pins
+    marker_dir = model_pins.default_marker_dir()
+    marker = model_pins._marker_path(marker_dir, model_id + "@converted") if marker_dir else None
+    if marker is None or not os.path.isfile(marker):
+        return None
+    pinned = {"model.safetensors": converted}
+    if not model_pins.check_snapshot(folder, revision, pinned, marker, lambda _m: None):
+        return folder
+    return None
+
+
+def model_source(model_id: str, revision: str | None) -> str:
+    """Where the Parakeet weights load from. An existing directory (the engine's PHONON_ASR_MODEL_DIR: a folder in
+    the pinned snapshot's layout, config.json + model.safetensors + tokenizer files) is used as it is, revision
+    ignored, for both MLX and pa (pa_client reads <source>/model.safetensors). Otherwise a hub id at a revision
+    listed in model_pins.json (never a branch): the snapshot is downloaded and sha256-checked first, and
+    parakeet_mlx, which has no revision argument, loads that folder.
+
+    A pin with "mlx_layout" (the published fine-tuned int8 ONNX model, the one Windows and Linux run) fetches only
+    its listed files plus the MLX repository's config and tokenizer files, both sha256-checked, and loads the
+    folder asr_convert builds from them once, itself checked against the pinned sha256 of the result."""
+    if os.path.isdir(model_id):
+        return model_id
+    try:
+        import model_pins
+    except ImportError:
+        from sidecar import model_pins
+
+    entry = model_pins.load_pins().get(model_id) or {}
+    layout = entry.get("mlx_layout")
+    if layout and revision == entry.get("revision"):
+        cached = _cached_converted_dir(model_id, revision, entry)
+        if cached is not None:
+            return cached
+    from huggingface_hub import snapshot_download
+    if not layout:
+        return model_pins.verified_snapshot(
+            model_id, revision, lambda: snapshot_download(model_id, revision=revision), label="speech model"
+        )
+    files = sorted(entry["files"])
+    onnx_dir = model_pins.verified_snapshot(
+        model_id,
+        revision,
+        lambda: snapshot_download(model_id, revision=revision, allow_patterns=files),
+        label="speech model",
+    )
+    layout_repo = layout["repo"]
+    layout_revision = model_pins.pinned_revision(layout_repo)
+    layout_dir = model_pins.verified_snapshot(
+        layout_repo,
+        layout_revision,
+        lambda: snapshot_download(layout_repo, revision=layout_revision, allow_patterns=layout["files"]),
+        label="speech model layout",
+        only=layout["files"],
+    )
+    try:
+        from asr_convert import converted_model
+    except ImportError:
+        from sidecar.asr_convert import converted_model
+    return converted_model(model_id, revision, onnx_dir, layout_dir, entry)
+
+
+class CohereBackend:
+    """The sidecar's `model` when the recognizer is Cohere: asr_router.Router over Cohere
+    Transcribe 2 Nano, with IndicConformer models loaded by language on a dictation's first word."""
+
+    def __init__(self, cohere, store):
+        try:
+            from asr_router import Router, load_language, save_language
+            from cache_gc import phonon_data_dir
+        except ImportError:
+            from sidecar.asr_router import Router, load_language, save_language
+            from sidecar.cache_gc import phonon_data_dir
+        self.cohere = cohere
+        self.store = store
+        self.preprocessor_config = cohere.preprocessor_config
+        self.router = Router(cohere, store.load, notify=emit)
+        self.router.fetcher = self.fetch_in_background
+        data = phonon_data_dir()
+        if data:  # the language chosen by voice outlives the app
+            path = os.path.join(data, "asr_language.json")
+            self.router.current = load_language(path)
+            self.router.save = lambda language: save_language(path, language)
+        self._fetching: set[str] = set()
+
+    def transcribe_samples(self, samples):
+        return self.cohere.transcribe_samples(samples, self.router.default_language)
+
+    def transcribe_dictation(self, samples) -> str:
+        """A whole dictation at once (no stream answered it), in the chosen language."""
+        session = self.router.session()
+        session.mark_final()
+        return " ".join(word for word, _ in session.words(samples, 0.0)).strip()
+
+    def fetch_in_background(self, code: str, name: str) -> None:
+        """A language was asked for by name and its files are missing: download them without
+        holding up dictation, reporting progress to the bar."""
+        if code in self._fetching:
+            return
+        self._fetching.add(code)
+
+        def progress(phase: str, pct: float | None = None, msg: str = "") -> None:
+            emit(
+                {
+                    "type": "asr_language_progress",
+                    "engine": "indic",
+                    "language": code,
+                    "name": name,
+                    "phase": phase,
+                    "pct": pct,
+                    "msg": msg,
+                }
+            )
+
+        def work() -> None:
+            last = [-1]
+
+            def report(pct: float) -> None:
+                if int(pct * 100) != last[0]:
+                    last[0] = int(pct * 100)
+                    progress("downloading", pct)
+
+            try:
+                progress("downloading", 0.0)
+                self.store.fetch(code, report)
+                progress("ready", 1.0)
+            except Exception as e:  # noqa: BLE001
+                print(f"asr_server: fetching {code} failed: {e}", file=sys.stderr)
+                progress("failed", None, str(e))
+            finally:
+                self._fetching.discard(code)
+
+        threading.Thread(target=work, name=f"fetch-{code}", daemon=True).start()
+
+    def new_session(self, req: dict):
+        # a warm IndicConformer model is the one thing this process can give back when the Mac
+        # is critically short of memory (level 4; level 2 "warning" is normal on a busy 16 GB Mac and would
+        # defeat keeping it warm); checked as a dictation starts, so a warm one is never dropped
+        # while it is being used
+        if memory_pressure_level() >= 4 and self.router.release_indic():
+            print("asr_server: memory pressure, IndicConformer released", file=sys.stderr)
+        language = req.get("language")
+        if not (isinstance(language, str) and language):
+            # the engine's own warm-up streams are English clips, whatever the user chose
+            own = str(req.get("id") or "").startswith("__phonon_")
+            language = self.router.default_language if own else None
+        return self.router.session(language)
+
+    def status(self) -> dict:
+        return {
+            "type": "asr_status",
+            "engine": "cohere",
+            "default_language": self.router.default_language,
+            "indic_loaded": sorted(self.router.indic),
+            "indic_installed": [
+                code for code in self.store.available_languages() if self._installed(code)
+            ],
+        }
+
+    def _installed(self, code: str) -> bool:
+        try:
+            self.store.locate(code, log=lambda _m: None)
+            return True
+        except Exception:  # noqa: BLE001  (ModelMissing, or a pin problem: not usable)
+            return False
+
+
+def cohere_source() -> str:
+    """The pinned Cohere snapshot, downloaded and sha256-checked; a folder named by
+    PHONON_ASR_MODEL_DIR is used as it is."""
+    local = os.environ.get("PHONON_ASR_MODEL_DIR", "").strip()
+    if local and os.path.isdir(local):
+        return local
+    from huggingface_hub import snapshot_download
+
+    try:
+        import model_pins
+    except ImportError:
+        from sidecar import model_pins
+    revision = model_pins.pinned_revision(COHERE_MODEL_ID)
+    files = sorted(model_pins.expected_files(COHERE_MODEL_ID, revision))
+    return model_pins.verified_snapshot(
+        COHERE_MODEL_ID,
+        revision,
+        lambda: snapshot_download(COHERE_MODEL_ID, revision=revision, allow_patterns=files),
+        label="speech model",
+        only=files,
+    )
+
+
+def main_cohere() -> None:
+    emit({"type": "status", "phase": "loading", "pct": 0.05, "msg": f"importing ({COHERE_MODEL_ID})"})
+    try:
+        import mlx.core as mx
+        from asr_cohere import CohereModel
+        from asr_indic import IndicStore
+    except Exception as e:  # noqa: BLE001
+        emit({"type": "error", "msg": f"speech runtime import failed: {e}"})
+        return
+    emit({"type": "status", "phase": "loading", "pct": 0.15, "msg": "loading weights (MLX)"})
+    t0 = time.perf_counter()
+    try:
+        source = cohere_source()
+        try:
+            from cache_gc import prune_in_background
+        except ImportError:
+            from sidecar.cache_gc import prune_in_background
+        prune_in_background(COHERE_MODEL_ID, model_pins_revision(), "speech model")
+        model = CohereBackend(CohereModel(source), IndicStore())
+    except Exception as e:  # noqa: BLE001
+        emit({"type": "error", "msg": f"load failed: {e}"})
+        traceback.print_exc(file=sys.stderr)
+        return
+    try:
+        mx.set_cache_limit(1 << 30)  # see main(): the buffer cache would otherwise grow without bound
+        pin_weights(mx)
+    except Exception as e:  # noqa: BLE001
+        print(f"asr_server: could not size the MLX cache: {e}", file=sys.stderr)
+    emit(
+        {
+            "type": "status",
+            "phase": "loading",
+            "pct": 0.9,
+            "msg": f"weights resident in {time.perf_counter() - t0:.1f}s",
+        }
+    )
+    emit({"type": "ready", "model": COHERE_MODEL_ID})
+    model.router.announce()  # the bar starts in the colour of the remembered language
+    serve(model, COHERE_MODEL_ID)
+
+
+def model_pins_revision() -> str | None:
+    try:
+        import model_pins
+    except ImportError:
+        from sidecar import model_pins
+    return model_pins.pinned_revision(COHERE_MODEL_ID)
 
 
 def main() -> None:
-    model_id = "mlx-community/parakeet-tdt-0.6b-v2"
+    if asr_engine() == "cohere":
+        main_cohere()
+        return
+    model_id = "Infatoshi/phonon-asr-parakeet-tdt-0.6b-v2-onnx"
     revision = None
     args = sys.argv[1:]
     for i, a in enumerate(args):
@@ -207,42 +723,44 @@ def main() -> None:
             model_id = args[i + 1]
         elif a == "--revision" and i + 1 < len(args):
             revision = args[i + 1]
+    if revision is None and not os.path.isdir(model_id):
+        try:
+            from model_pins import pinned_revision
+        except ImportError:
+            from sidecar.model_pins import pinned_revision
+        revision = pinned_revision(model_id)
 
     emit(
         {
             "type": "status",
             "phase": "loading",
             "pct": 0.05,
-            "msg": f"importing ({model_id})",
-        }
-    )
-    try:
-        from parakeet_mlx import from_pretrained
-    except Exception as e:  # noqa: BLE001
-        emit({"type": "error", "msg": f"parakeet_mlx import failed: {e}"})
-        return
-
-    emit(
-        {
-            "type": "status",
-            "phase": "loading",
-            "pct": 0.15,
-            "msg": "loading weights (MLX)",
+            "msg": f"preparing ({model_id})",
         }
     )
     t0 = time.perf_counter()
     metal_cfg = metal_asr_config()
     metal = False
     try:
-        # parakeet_mlx has no revision argument, so pin by resolving the exact
-        # snapshot first and loading it from disk.
-        source = model_id
-        if revision or metal_cfg:
-            from huggingface_hub import snapshot_download
-
-            source = snapshot_download(model_id, revision=revision)
+        source = model_source(model_id, revision)
+        if not os.path.isdir(model_id):
+            # The pinned version is on disk: note it as Phonon's, and drop older versions of
+            # this model that Phonon fetched (cache_gc's manifest) from the cache.
+            try:
+                from cache_gc import prune_in_background
+            except ImportError:
+                from sidecar.cache_gc import prune_in_background
+            prune_in_background(model_id, revision, "speech model")
         model = None
         if metal_cfg:
+            emit(
+                {
+                    "type": "status",
+                    "phase": "loading",
+                    "pct": 0.15,
+                    "msg": "starting Metal speech engine",
+                }
+            )
             try:
                 model, note = load_metal_asr(metal_cfg, source)
             except Exception as e:  # noqa: BLE001  (the helper did not start): MLX, as before
@@ -251,6 +769,19 @@ def main() -> None:
             metal = model is not None
             emit({"type": "status", "phase": "loading", "pct": 0.3, "msg": note})
         if model is None:
+            emit(
+                {
+                    "type": "status",
+                    "phase": "loading",
+                    "pct": 0.15,
+                    "msg": "loading weights (MLX)",
+                }
+            )
+            try:
+                from parakeet_mlx import from_pretrained
+            except Exception as e:  # noqa: BLE001
+                emit({"type": "error", "msg": f"parakeet_mlx import failed: {e}"})
+                return
             model = from_pretrained(source)
     except Exception as e:  # noqa: BLE001
         emit({"type": "error", "msg": f"load failed: {e}"})
@@ -273,12 +804,20 @@ def main() -> None:
         # 1 GB keeps short clips at 39.7 ms median (256 MB: 43.0 ms; clearing every call:
         # 51.6 ms; M4 Max, 52 clips under 4 s).
         mx.set_cache_limit(1 << 30)
+        pin_weights(mx)  # before the weights are materialized below, so they are what gets pinned
         if not metal:  # Metal: the self-test already ran windows through pa serve
             mx.eval(model.parameters())
         if stream_refine_enabled():  # MLX path (or Metal's fallback model)
             import fast_tdt
 
             fast_tdt.install()  # same tokens, fewer GPU round trips per decode step
+    except ModuleNotFoundError as e:
+        if not metal:
+            emit({"type": "error", "msg": f"weight materialization failed: {e}"})
+            traceback.print_exc(file=sys.stderr)
+            return
+        # Metal serves speech; the MLX fallback model is not installed, so there is nothing to size or pin
+        print(f"asr_server: MLX not available, skipped: {e}", file=sys.stderr, flush=True)
     except Exception as e:  # noqa: BLE001
         emit({"type": "error", "msg": f"weight materialization failed: {e}"})
         traceback.print_exc(file=sys.stderr)
@@ -292,46 +831,138 @@ def main() -> None:
         }
     )
     emit({"type": "ready", "model": model_id})
+    serve(model, model_id)
 
+
+def serve(model, model_id: str) -> None:
+    """The command loop: one JSON line in, events out, until `shutdown` or end of input."""
     streamer = None
     stream_id = None
     segments = None  # StreamTranscriber while a segment stream is open
     segment_seq = 0
     stable_commits = False
+    remote_vocab: list[str] = []
+    remote_screen_terms: list[str] = []
+    remote_pcm_chunks: list[bytes] = []
+    remote_chunks = None  # remote_asr.RemoteChunkStream while a remote segment stream is open
+    remote_prewarmed = None  # the payload last prewarmed for the open stream
+    remote_draft_text = ""  # latest local Parakeet transcript (speculative_draft), never emitted
+
+    try:
+        import remote_asr
+    except Exception:  # noqa: BLE001
+        remote_asr = None
 
     def close_stream() -> None:
-        nonlocal streamer, stream_id, segments
+        nonlocal streamer, stream_id, segments, remote_pcm_chunks, remote_chunks, remote_prewarmed
+        nonlocal remote_draft_text
         if streamer is not None:
             streamer.__exit__(None, None, None)
         streamer = None
         stream_id = None
         segments = None
+        remote_pcm_chunks = []
+        remote_prewarmed = None
+        remote_draft_text = ""
+        if remote_chunks is not None:
+            try:
+                remote_chunks.close()
+            except Exception:  # noqa: BLE001
+                traceback.print_exc(file=sys.stderr)
+            remote_chunks = None
 
-    from linereader import LineReader
+    def remote_prewarm() -> None:
+        """Warm the server's prompt prefix for the open stream with the vocab/screen terms the
+        later dictate request will carry; re-sent only when they changed (screen terms arrive
+        from the bar's accessibility read after stream_start)."""
+        nonlocal remote_prewarmed
+        if remote_asr is None or stream_id is None:
+            return
+        try:
+            cfg = remote_asr.load_config()
+            if not cfg:
+                return
+            if remote_prewarmed is not None and remote_prewarmed == remote_asr.shape_request(
+                remote_vocab, remote_screen_terms, cfg
+            ):
+                return
+            sent = remote_asr.prewarm_async(remote_vocab, remote_screen_terms, cfg)
+            if sent is not None:
+                remote_prewarmed = sent
+        except Exception:  # noqa: BLE001
+            traceback.print_exc(file=sys.stderr)
 
+    try:
+        from linereader import LineReader
+    except ImportError:
+        from sidecar.linereader import LineReader
+
+    def trim_idle() -> None:
+        if hasattr(model, "trim"):
+            model.trim()
+        else:
+            mx = sys.modules.get("mlx.core")
+            if mx is not None and callable(getattr(mx, "clear_cache", None)):
+                try:
+                    mx.clear_cache()
+                except Exception:  # noqa: BLE001, S110 - best-effort cache trim
+                    pass
+        gc.collect()
+
+    try:
+        idle_trim_s = float(os.environ.get("PHONON_IDLE_TRIM_S", "30"))
+    except ValueError:
+        idle_trim_s = 30.0
+    trimmed_idle = False
     reader = LineReader(sys.stdin.fileno())
     pending: list = []
-    while True:
+    try:
+      while True:
         if not pending:
-            pending = reader.poll(None)
+            timeout = (
+                idle_trim_s
+                if idle_trim_s > 0 and not trimmed_idle and streamer is None and segments is None
+                else None
+            )
+            pending = reader.poll(timeout)
             if not pending:
                 if reader.eof:
                     break
+                if timeout is not None:
+                    trim_idle()
+                    trimmed_idle = True
                 continue
         req = pending.pop(0)
         if isinstance(req, str):
             emit({"type": "error", "msg": f"bad json: {req[:80]}"})
             continue
         cmd = req.get("cmd")
+        if cmd == "trim":
+            if streamer is None and segments is None:
+                trim_idle()
+                trimmed_idle = True
+            continue
+        if cmd not in ("ping", "shutdown"):
+            trimmed_idle = False
         # the user's dictionary for in-decode boosting (Metal only), from the engine
         if cmd == "terms":
+            remote_vocab = [str(t) for t in req.get("terms") or [] if str(t).strip()]
+            remote_prewarm()  # a dictionary reload mid-dictation changes the remote prompt
             try:
-                if hasattr(model, "set_terms"):
-                    note = model.set_terms(req.get("terms") or [])
-                else:
-                    note = "dictionary not applied: speech recognition runs on MLX"
+                note = apply_terms(model, req)
             except Exception as e:  # noqa: BLE001  (a bad list must not take the sidecar down)
                 note = f"dictionary not applied: {e}"
+                traceback.print_exc(file=sys.stderr)
+            print(f"asr_server: {note}", file=sys.stderr, flush=True)
+            continue
+        # unfamiliar terms read off the screen, for the dictation under way (Metal rescoring only)
+        if cmd == "screen_terms":
+            remote_screen_terms = [str(t) for t in req.get("terms") or [] if str(t).strip()]
+            remote_prewarm()  # usually lands just after stream_start (the bar's AX read)
+            try:
+                note = apply_screen_terms(model, req)
+            except Exception as e:  # noqa: BLE001
+                note = f"screen terms not applied: {e}"
                 traceback.print_exc(file=sys.stderr)
             print(f"asr_server: {note}", file=sys.stderr, flush=True)
             continue
@@ -339,7 +970,7 @@ def main() -> None:
             close_stream()
             emit({"type": "status", "phase": "shutdown", "pct": 1.0, "msg": "bye"})
             break
-        if cmd == "stream_start" and req.get("segments"):
+        if cmd == "stream_start" and (req.get("segments") or not hasattr(model, "transcribe_stream")):
             close_stream()
             stream_id = req.get("id")
             segment_seq = 0
@@ -347,6 +978,13 @@ def main() -> None:
             try:
                 segments = stream_transcriber(model, req)
                 emit({"type": "stream_started", "id": stream_id, "segments": True})
+                rcfg = remote_asr.load_config() if remote_asr else None
+                if rcfg:
+                    remote_prewarm()
+                    if remote_asr.rolling_precommit_enabled(rcfg):
+                        remote_chunks = remote_asr.RemoteRollingStream(stream_id, rcfg, emit)
+                    elif remote_asr.stream_chunks_enabled(rcfg):
+                        remote_chunks = remote_asr.RemoteChunkStream(stream_id, rcfg, emit)
             except Exception as e:  # noqa: BLE001
                 close_stream()
                 emit(
@@ -382,13 +1020,43 @@ def main() -> None:
                     and p.get("id") == rid
                     for p in pending
                 )
+                rcfg = remote_asr.load_config() if remote_asr else None
+                use_remote = rcfg is not None
+                # speculative_draft: local Parakeet keeps its rounds so the remote call can carry
+                # its transcript as a draft; the text stays internal (the remote engine's text is the result)
+                spec_draft = use_remote and remote_asr.speculative_draft_enabled(rcfg)
                 texts = []
+                pending_remote_pcm = []
                 for i, chunk in enumerate(chunks):
-                    work = i == len(chunks) - 1 and not finishing
+                    raw_b64 = chunk.get("pcm16") or ""
+                    if use_remote and raw_b64:
+                        import base64 as _b64
+                        raw_pcm = _b64.b64decode(raw_b64)
+                        remote_pcm_chunks.append(raw_pcm)  # full audio, for the fallback
+                        pending_remote_pcm.append(raw_pcm)
+                    work = (not use_remote or spec_draft) and (i == len(chunks) - 1) and not finishing
                     texts = (
-                        segments.feed(decode_pcm16(chunk.get("pcm16") or ""), work=work)
+                        segments.feed(decode_pcm16(raw_b64), work=work)
                         or texts
                     )
+                if use_remote:
+                    if texts:
+                        remote_draft_text = texts[-1]
+                    if remote_chunks is not None and pending_remote_pcm:
+                        joined_pcm = b"".join(pending_remote_pcm)
+                        try:
+                            if isinstance(remote_chunks, remote_asr.RemoteRollingStream):
+                                remote_chunks.feed(
+                                    joined_pcm,
+                                    remote_vocab,
+                                    remote_screen_terms,
+                                    draft_text=remote_draft_text if spec_draft else "",
+                                )
+                            else:
+                                remote_chunks.feed(joined_pcm, remote_vocab, remote_screen_terms)
+                        except Exception:  # noqa: BLE001
+                            traceback.print_exc(file=sys.stderr)
+                    texts = []  # no local partials: the remote stream emits its own
                 for text in texts:
                     # the transcript so far for the correction stage to refine early ("text"
                     # leaves out the last words the release may still revise; "preview" has all)
@@ -416,6 +1084,11 @@ def main() -> None:
                 emit({"type": "error", "id": rid, "msg": f"stream chunk failed: {e}"})
                 traceback.print_exc(file=sys.stderr)
             continue
+        if cmd == "stream_abandon":
+            rid = req.get("id")
+            if rid is None or stream_id is None or rid == stream_id:
+                close_stream()
+            continue
         if cmd == "stream_stop" and segments is not None:
             continue  # the stream stays until stream_finish
         if cmd == "stream_finish":
@@ -425,15 +1098,80 @@ def main() -> None:
                 continue
             t1 = time.perf_counter()
             try:
-                tail = None
                 path = req.get("path") or ""
-                if path and Path(path).is_file():
-                    # the recorder sends audio in 0.4 s chunks, so the last part of the
-                    # recording is only in the wav
-                    full = read_wav(path, model.preprocessor_config.sample_rate)
-                    if full is not None and len(full) > segments.n:
-                        tail = full[segments.n :]
-                text = segments.finish(tail)
+                text = None
+                spec_draft = bool(remote_asr) and remote_asr.speculative_draft_enabled(
+                    remote_asr.load_config()
+                )
+                draft = remote_draft_text if spec_draft else ""
+                if remote_asr and remote_asr.is_enabled() and remote_chunks is not None and remote_chunks.submitted:
+                    # background chunks went out at pauses: wait for them, send only the tail
+                    try:
+                        extra = b""
+                        if path and Path(path).is_file():
+                            streamed = sum(len(c) for c in remote_pcm_chunks) // 2
+                            extra = wav_pcm16_beyond(path, streamed)
+                        # the tail's draft: the local words timed from the tail's start on
+                        tail_draft = (lambda t0, s=segments: draft_after(s, t0)) if draft else ""
+                        text, rmeta = remote_chunks.finish(
+                            extra, remote_vocab, remote_screen_terms, draft_text=tail_draft
+                        )
+                        remote_asr.record_remote_result(text, rmeta)
+                        print(
+                            f"asr_server: remote chunked stream_finish ok ({rmeta.get('ms', 0):.0f}ms after release,"
+                            f" hit={rmeta.get('rolling_hit')} srv_ms={rmeta.get('srv_ms')}"
+                            f" {rmeta.get('chunks')} chunks, tail sent={rmeta.get('tail_sent')},"
+                            f" draft_words={rmeta.get('draft_words')} spec_accept_rate={rmeta.get('spec_accept_rate')})",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                    except Exception as ce:  # noqa: BLE001
+                        print(
+                            f"asr_server: remote chunked stream_finish failed, single-shot fallback: {ce}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                        remote_chunks.close()  # no late chunk events for this rid
+                        text = None
+                if text is None and remote_asr and remote_asr.is_enabled():
+                    try:
+                        if path and Path(path).is_file():
+                            text, rmeta = remote_asr.dictate_wav_path(
+                                path, vocab=remote_vocab, screen_terms=remote_screen_terms, draft_text=draft
+                            )
+                        elif remote_pcm_chunks:
+                            wav_bytes = remote_asr.pcm16_to_wav_bytes(remote_pcm_chunks, 16000)
+                            text, rmeta = remote_asr.dictate_wav_bytes(
+                                wav_bytes, vocab=remote_vocab, screen_terms=remote_screen_terms, draft_text=draft
+                            )
+                        if text is not None:
+                            remote_asr.record_remote_result(text, rmeta)
+                            print(
+                                f"asr_server: remote stream_finish ok ({rmeta.get('ms', 0):.0f}ms,"
+                                f" draft_words={len(draft.split())} spec_steps={rmeta.get('spec_steps')}"
+                                f" spec_accept_rate={rmeta.get('spec_accept_rate')})",
+                                file=sys.stderr,
+                                flush=True,
+                            )
+                    except Exception as re_err:  # noqa: BLE001
+                        print(
+                            f"asr_server: remote stream_finish failed, falling back local: {re_err}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                        text = None
+                if text is None:
+                    tail = None
+                    if path and Path(path).is_file():
+                        # the recorder sends audio in 0.4 s chunks, so the last part of the
+                        # recording is only in the wav
+                        full = read_wav(path, model.preprocessor_config.sample_rate)
+                        if full is not None and len(full) > segments.n:
+                            tail = full[segments.n :]
+                    session = getattr(segments, "session", None)
+                    if session is not None:
+                        session.mark_final()
+                    text = segments.finish(tail)
                 emit(
                     {
                         "type": "result",
@@ -456,6 +1194,8 @@ def main() -> None:
                 streamer = model.transcribe_stream(context_size=(128, 64))
                 streamer.__enter__()
                 emit({"type": "stream_started", "id": stream_id})
+                # the dictation ends in a `transcribe`, which goes remote when enabled
+                remote_prewarm()
             except Exception as e:  # noqa: BLE001
                 close_stream()
                 emit(
@@ -473,8 +1213,6 @@ def main() -> None:
                 emit({"type": "error", "id": rid, "msg": "no matching ASR stream"})
                 continue
             try:
-                import mlx.core as mx
-
                 audio = decode_pcm16(req.get("pcm16") or "")
                 if audio.size:
                     if audio.size < 1600:
@@ -486,7 +1224,12 @@ def main() -> None:
                             [audio, np.zeros(1600 - audio.size, dtype=audio.dtype)]
                         )
                     t1 = time.perf_counter()
-                    streamer.add_audio(mx.array(audio, dtype=mx.bfloat16))
+                    if getattr(streamer, "accepts_numpy", False):
+                        streamer.add_audio(audio)
+                    else:
+                        import mlx.core as mx
+
+                        streamer.add_audio(mx.array(audio, dtype=mx.bfloat16))
                     text = (getattr(streamer.result, "text", "") or "").strip()
                     emit(
                         {
@@ -524,12 +1267,21 @@ def main() -> None:
                     audio = decode_pcm16(
                         base64.b64encode(wav.readframes(wav.getnframes())).decode()
                     )
-                with model.transcribe_stream(context_size=(128, 64)) as demo_stream:
-                    for offset in range(0, len(audio), 6_400):
-                        demo_stream.add_audio(
-                            mx.array(audio[offset : offset + 6_400], dtype=mx.bfloat16)
-                        )
-                    text = (getattr(demo_stream.result, "text", "") or "").strip()
+                if not hasattr(model, "transcribe_stream"):
+                    text = (getattr(model.transcribe_samples(audio), "text", "") or "").strip()
+                else:
+                    with model.transcribe_stream(context_size=(128, 64)) as demo_stream:
+                        if getattr(demo_stream, "accepts_numpy", False):
+                            for offset in range(0, len(audio), 6_400):
+                                demo_stream.add_audio(audio[offset : offset + 6_400])
+                        else:
+                            import mlx.core as mx
+
+                            for offset in range(0, len(audio), 6_400):
+                                demo_stream.add_audio(
+                                    mx.array(audio[offset : offset + 6_400], dtype=mx.bfloat16)
+                                )
+                        text = (getattr(demo_stream.result, "text", "") or "").strip()
                 emit(
                     {
                         "type": "result",
@@ -558,11 +1310,42 @@ def main() -> None:
             )
             t1 = time.perf_counter()
             try:
-                result = transcribe_file(model, path)
-                text = getattr(result, "text", None)
+                text = None
+                local_indic = False
+                router = getattr(model, "router", None)
+                if (
+                    router is not None
+                    and router.current is not None
+                    and not str(rid or "").startswith("__phonon_")
+                    and path.lower().endswith(".wav")
+                ):
+                    local_indic = True  # an Indic model is listening: stay on it, never the remote
+                if remote_asr and remote_asr.is_enabled() and not local_indic:
+                    try:
+                        text, rmeta = remote_asr.dictate_wav_path(
+                            path, vocab=remote_vocab, screen_terms=remote_screen_terms
+                        )
+                        remote_asr.record_remote_result(text, rmeta)
+                        print(
+                            f"asr_server: remote transcribe ok ({rmeta.get('ms', 0):.0f}ms)",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                    except Exception as re_err:  # noqa: BLE001
+                        print(
+                            f"asr_server: remote transcribe failed, falling back local: {re_err}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                        text = None
+                if text is None and local_indic:
+                    text = model.transcribe_dictation(read_wav(path, model.preprocessor_config.sample_rate))
                 if text is None:
-                    text = str(result)
-                text = (text or "").strip()
+                    result = transcribe_file(model, path)
+                    text = getattr(result, "text", None)
+                    if text is None:
+                        text = str(result)
+                    text = (text or "").strip()
                 emit(
                     {
                         "type": "result",
@@ -576,10 +1359,76 @@ def main() -> None:
                 emit({"type": "error", "id": rid, "msg": f"transcribe failed: {e}"})
                 traceback.print_exc(file=sys.stderr)
             continue
+        if cmd == "transcribe_span":
+            # One bounded piece of one meeting track (the engine sends one at a time, only while
+            # no dictation is under way). Answers {"type":"span"} with sentence times in seconds
+            # from start_sample. Nothing of the audio or its text goes to stderr.
+            rid = req.get("id")
+            t1 = time.perf_counter()
+            try:
+                start = int(req.get("start_sample") or 0)
+                end = int(req.get("end_sample") or 0)
+                if end <= start:
+                    raise ValueError("empty span")
+                samples, rate = read_span(req.get("chunks") or [], start, end)
+                quiet = is_quiet(samples, rate)
+                sentences = []
+                if not quiet:
+                    audio = resample_linear(
+                        samples, rate, model.preprocessor_config.sample_rate
+                    )
+                    sentences = sentences_of(transcribe_samples(model, audio))
+                emit(
+                    {
+                        "type": "span",
+                        "id": rid,
+                        "sentences": sentences,
+                        "quiet": quiet,
+                        "audio_seconds": round((end - start) / rate, 3),
+                        "seconds": time.perf_counter() - t1,
+                        "model": model_label(model_id),
+                    }
+                )
+            except Exception as e:  # noqa: BLE001
+                emit(
+                    {"type": "error", "id": rid, "msg": f"transcribe span failed: {e}"}
+                )
+            continue
+        if cmd == "asr_status":
+            emit(model.status() if hasattr(model, "status") else {"type": "asr_status", "engine": "parakeet"})
+            continue
+        if cmd == "asr_release":
+            # memory pressure or quit: the IndicConformer models go, Cohere stays
+            gone = model.router.release_indic() if hasattr(model, "router") else []
+            emit({"type": "asr_released", "languages": list(gone or [])})
+            continue
+        if cmd == "fetch_asr_language":
+            # an explicit request from the app: one IndicConformer language, with progress
+            code = str(req.get("language") or "")
+            try:
+                if not hasattr(model, "store"):
+                    raise ValueError("this speech engine has no downloadable languages")
+
+                def report(pct: float, code: str = code) -> None:
+                    emit({"type": "asr_language_progress", "language": code, "pct": pct})
+
+                model.store.fetch(code, report)
+                emit({"type": "asr_language_ready", "language": code})
+            except Exception as e:  # noqa: BLE001
+                emit({"type": "error", "msg": f"could not fetch {code}: {e}"})
+            continue
         if cmd == "ping":
             emit({"type": "pong"})
             continue
         emit({"type": "error", "msg": f"unknown cmd: {cmd}"})
+    finally:
+        close_stream()
+        close_model = getattr(model, "close", None)
+        if callable(close_model):
+            try:
+                close_model()
+            except Exception:  # noqa: BLE001, S110 - shutting down
+                pass
 
 
 if __name__ == "__main__":

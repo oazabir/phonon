@@ -12,8 +12,12 @@ releases provide a Developer ID-signed and notarized DMG.
   runtime, both sidecars, the native refiner engine (`Contents/Helpers/pe`,
   with its Metal shader sources in `Contents/Resources/engine`), the prompt,
   the English word list, the startup audio fixture, and third-party notices.
-- ASR uses the stock `mlx-community/parakeet-tdt-0.6b-v2` model, pinned by
-  revision. It is public, ungated, CC-BY-4.0, and approximately 2.5 GB.
+- ASR uses Phonon's fine-tuned Parakeet, the same files as Windows and Linux:
+  `Infatoshi/phonon-asr-parakeet-tdt-0.6b-v2-onnx` (int8 ONNX, CC BY-SA 4.0,
+  about 0.66 GB), pinned by revision and sha256, plus the config and tokenizer
+  files of `mlx-community/parakeet-tdt-0.6b-v2` (CC BY 4.0). On first launch
+  the ASR sidecar converts it to the MLX layout (`sidecar/asr_convert.py`,
+  about 1.2 GB in Phonon's data folder) and checks the result's pinned sha256.
 - Correction uses Phonon's public refiner, `Infatoshi/phonon-refiner-1.7b`,
   pinned by revision (`crates/phonon-llm/src/paths.rs`). It is fine-tuned from
   LiquidAI/LFM3-1.7B on transcripts of public audio and synthetic transcripts
@@ -30,9 +34,22 @@ releases provide a Developer ID-signed and notarized DMG.
 - A refiner trained on the owner's own dictations, under
   `~/Library/Application Support/Phonon/models/refiner/`, replaces the
   download on that Mac only. It is never published.
-- Gemma 4 E2B is no longer downloaded. A developer can still compare against
-  it with `PHONON_POLISH_MODEL=mlx-community/gemma-4-e2b-it-4bit` and
+- Dictation polish no longer uses Gemma 4 E2B. A developer can still compare
+  against it with `PHONON_POLISH_MODEL=mlx-community/gemma-4-e2b-it-4bit` and
   `PHONON_POLISH_REVISION=238767527555cb75a05732a84dff5d6ba0dd6809`.
+- Meeting notes in other languages, and action items, use Gemma 4 E2B on a
+  second first-use download of 3,398,849,280 bytes (3.4 GB), separate from the
+  4.9 GB above: `gemma-4-E2B-it-Q4_0.gguf` (2,841,481,184 bytes) and
+  `mmproj-gemma-4-E2B-it-Q8_0.gguf` (557,368,096 bytes) from Hugging Face
+  `ggml-org/gemma-4-E2B-it-GGUF`, pinned to revision
+  `2a8538c2e2d4687953a86c422c7c623cfd022880`, each checked against the sha256
+  in `crates/phonon-gemma/src/assets.rs`, into `models/gemma-4-e2b-it-q4_0/`
+  under Phonon's data folder. It runs on llama.cpp b12132, the release meeting
+  cleanup already downloads (`runtime/llama-b12132-macos-arm64`, 16.7 MB,
+  fetched once and shared). The download is click-only: the app shows its size
+  in a sheet and fetches nothing until the user presses Download, never at
+  launch and never for a job. Macs under 12 GiB of memory are not offered it.
+  Downloads resume after an interruption and are checked before use.
 - Production Phonon does not redistribute FluidVoice or its private MLX helper,
   and does not depend on either. The fluid-1 baseline remains reachable behind
   `PHONON_POLISH_BACKEND=fluid` and `phonon bench --baseline` for local
@@ -60,8 +77,9 @@ website.
 
 ## The native refiner engine
 
-`engine/` holds its source (`pe.mm`, `gguf.cpp`, and the Metal shaders it
-compiles at startup). It links llama.cpp, MIT, at upstream commit
+`engine/` holds its source (`pe.mm`, `gguf.cpp`); the Metal shaders it
+compiles at startup are in `kernels/metal/refiner/` (`mk.metal`, `df.metal`), and
+the Parakeet helper's in `kernels/metal/asr/`. It links llama.cpp, MIT, at upstream commit
 `39febd2adb947b70da35e95f9351b3bf58ad170a` with
 `third_party/llama.cpp/phonon-engine.patch` applied. `scripts/build-engine.sh`
 fetches that commit, applies the patch and builds `target/engine/pe` for the
@@ -100,6 +118,6 @@ updated developer agreement to accept at developer.apple.com.
 
 The script refuses the placeholder refiner revision, builds the app with the
 engine, signs nested executables and the bundle with hardened runtime and
-secure timestamps, creates and signs `bar/dist/Phonon.dmg`, submits it to
+secure timestamps, creates and signs `macos/dist/Phonon.dmg`, submits it to
 Apple, saves the notarization log, staples the ticket, and verifies the final
 artifact with Gatekeeper.

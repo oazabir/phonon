@@ -1,5 +1,9 @@
 import json
+import re
 import sys
+import time
+
+import pytest
 
 from sidecar.polish_server import (
     PROFILE_LEAD_IN,
@@ -12,6 +16,7 @@ from sidecar.polish_server import (
     draft_fields,
     draft_request,
     engine_command,
+    engine_only_files,
     engine_probe_passed,
     guard_output,
     has_mlx_weights,
@@ -22,9 +27,10 @@ from sidecar.polish_server import (
     refiner_vocabulary,
     resolve_model_dir,
     restore_terms,
-    with_transcript,
     snapshot_is_complete,
     split_rendered_prompt,
+    use_refiner_prompt,
+    with_transcript,
     writing_mode,
 )
 
@@ -33,7 +39,7 @@ def word_tokens(text: str) -> int:
     return len(text.split())
 
 
-USER_MD = "# user.md\n\n- Elliot Arledge, handle infatoshi.\n- Machines: anvil, gamer."
+USER_MD = "# user.md\n\n- Alex Rivera, handle arivera.\n- Machines: workstation, laptop."
 VOCAB_MD = (
     "# vocab.md\n\n## project\n- Phonon [phone on]\n- KernelBench [colonel bench]\n"
     "\n## product\n- Claude Code [clawed code]\n- Codex [codecs]"
@@ -149,6 +155,26 @@ def test_refiner_system_prompt_matches_the_training_format():
     )
 
 
+def test_a_request_can_bring_its_own_refiner_prompt():
+    try:
+        assert use_refiner_prompt({"refiner_prompt": "  Fix grammar.  "}) == "Fix grammar."
+        assert refiner_system_prompt([]) == "Fix grammar."
+        assert refiner_system_prompt(["vLLM"], "Mode.") == (
+            "Fix grammar.\nMode.\nVocabulary the speaker may use: vLLM"
+        )
+        # the next request that names none is back on the trained wording
+        assert use_refiner_prompt({"app_category": "chat"}) == REFINER_SYSTEM_PROMPT
+        assert refiner_system_prompt([]) == REFINER_SYSTEM_PROMPT
+    finally:
+        use_refiner_prompt(None)
+
+
+def test_an_unusable_refiner_prompt_falls_back_to_the_trained_one():
+    for bad in ("", "   ", 7, None, ["x"], "x" * 4001, "a\x00PHONON_USER_TURN\x00b"):
+        assert use_refiner_prompt({"refiner_prompt": bad}) == REFINER_SYSTEM_PROMPT
+    assert use_refiner_prompt("not a dict") == REFINER_SYSTEM_PROMPT
+
+
 MODE_LINES = {
     "minimal": "Writing mode: minimal (notes and documents).",
     "casual": "Writing mode: casual (a chat message).",
@@ -172,9 +198,9 @@ def test_writing_mode_follows_the_app_category(tmp_path):
         json.dumps({"writing_modes": MODE_LINES})
     )
     lines, table = read_writing_modes(str(tmp_path))
-    pick = lambda context: writing_mode(lines, table, context)[0]  # noqa: E731
+    pick = lambda context: writing_mode(lines, table, context)[0]
     assert pick({"app_category": "chat"}) == "casual"
-    assert pick({"app_category": "work_chat"}) == "formal"
+    assert pick({"app_category": "work_chat"}) == "casual"
     assert pick({"app_category": "email"}) == "formal"
     assert pick({"app_category": "ai_prompt"}) == "prompt"
     assert pick({"app_category": "code"}) == "prompt"
@@ -192,7 +218,7 @@ def test_a_picked_writing_style_overrides_the_app(tmp_path):
         json.dumps({"writing_modes": MODE_LINES})
     )
     lines, table = read_writing_modes(str(tmp_path))
-    pick = lambda context: writing_mode(lines, table, context)  # noqa: E731
+    pick = lambda context: writing_mode(lines, table, context)
     assert pick({"app_category": "chat", "writing_mode": "formal"}) == (
         "formal",
         MODE_LINES["formal"],
@@ -327,6 +353,40 @@ def test_refiner_engine_round_trip_and_exit_on_close():
     assert engine.process.wait(timeout=5) == 0
 
 
+def test_a_hung_engine_is_killed_at_the_ready_timeout():
+    # An engine that never says it is ready (a hung GPU, a stuck shader build) must
+    # not hold up startup: it is killed and the caller falls back to MLX.
+    hang = "import time\ntime.sleep(60)\n"
+    started = time.monotonic()
+    with pytest.raises(RuntimeError, match="did not answer within 0.5 s"):
+        RefinerEngine("", {}, command=[sys.executable, "-c", hang], ready_timeout=0.5)
+    assert time.monotonic() - started < 10
+
+
+def test_a_hung_probe_times_out_and_kills_the_engine():
+    ready_then_hang = (
+        "import json, sys, time\n"
+        'print(json.dumps({"ready": True, "init_s": 0.1}), flush=True)\n'
+        "sys.stdin.readline()\n"
+        "time.sleep(60)\n"
+    )
+    engine = RefinerEngine("", {}, command=[sys.executable, "-c", ready_then_hang])
+    started = time.monotonic()
+    with pytest.raises(RuntimeError, match="did not answer"):
+        engine.generate("hello", 8, timeout=0.5)
+    assert time.monotonic() - started < 10
+    assert engine.process.poll() is not None
+
+
+def test_an_engine_ready_within_the_timeout_starts():
+    slow = "import time\ntime.sleep(0.3)\n" + FAKE_ENGINE
+    engine = RefinerEngine(
+        "", {}, command=[sys.executable, "-c", slow], ready_timeout=10
+    )
+    assert engine.init_seconds == 0.5
+    engine.close()
+
+
 def test_engine_command_prefers_the_directory_binary(tmp_path):
     own = tmp_path / "engine" / "bin" / "pe"
     own.parent.mkdir(parents=True)
@@ -442,3 +502,541 @@ def test_snapshot_completeness(tmp_path):
     assert not has_mlx_weights(str(tmp_path))
     (tmp_path / "model-00001.safetensors").write_text("")
     assert has_mlx_weights(str(tmp_path))
+
+
+def test_mlx_cache_is_capped_before_the_model_loads():
+    """Issue #27: without a cap MLX kept ~1 GB of freed buffers per dictation."""
+    import inspect
+
+    from sidecar import polish_server
+
+    assert polish_server.POLISH_MLX_CACHE_LIMIT == 1 << 30
+    source = inspect.getsource(polish_server.main)
+    cap = source.index("mx.set_cache_limit(POLISH_MLX_CACHE_LIMIT)")
+    assert cap < source.index("resolve_model_dir(")
+
+
+def test_stopped_at_cap_tells_a_cut_from_an_end_token():
+    from sidecar.polish_server import ENGINE_CONTEXT_TOKENS, stopped_at_cap
+
+    assert not stopped_at_cap(112, 160)  # ended on its own (the end token is dropped)
+    assert stopped_at_cap(160, 160)  # used the whole output budget
+    # the native engine's context: prompt plus output reached 2 * CTX (seen live: 2317 + 1779)
+    assert stopped_at_cap(1779, 2048, 2317, ENGINE_CONTEXT_TOKENS)
+    assert not stopped_at_cap(1779, 2048, 2316, ENGINE_CONTEXT_TOKENS)
+    assert not stopped_at_cap(1779, 2048, 2317)  # MLX: no fixed context
+
+
+def test_split_point_prefers_the_sentence_end_nearest_the_middle():
+    from sidecar.polish_server import split_point
+
+    words = [
+        "one",
+        "two.",
+        "three",
+        "four",
+        "five",
+        "six.",
+        "seven",
+        "eight",
+        "nine",
+        "ten",
+    ]
+    assert split_point(words) == 6  # after "six." (the middle is 5; "two." is at 2)
+    assert (
+        split_point(["a", "b", "c", "d", "e", "f"]) == 3
+    )  # no sentence end: the middle
+    assert (
+        split_point(["a", "b", "c", "d."]) == 2
+    )  # the final word's period is not a split
+
+
+def test_the_settings_editor_shows_the_wording_the_refiner_was_trained_on():
+    # macos/Sources/CorrectionPrompt.swift repeats REFINER_SYSTEM_PROMPT as the editor's default
+    from pathlib import Path
+
+    swift = (Path(__file__).parent.parent / "macos/Sources/CorrectionPrompt.swift").read_text()
+    pieces = re.findall(r'^\s*(?:\+ )?"(.*)"$', swift.split("static let trained =")[1].split("\n\n")[0], re.MULTILINE)
+    assert "".join(pieces) == REFINER_SYSTEM_PROMPT
+
+
+def test_engine_only_files_skips_mlx_safetensors_for_native_refiner():
+    from sidecar.model_pins import load_pins
+
+    pins = load_pins()
+    refiner = "Infatoshi/phonon-refiner-1.7b"
+    rev = pins[refiner]["revision"]
+    only = engine_only_files(refiner, rev, pins)
+    assert only is not None
+    assert "model.safetensors" not in only
+    assert "model.safetensors.index.json" not in only
+    assert "phonon-refiner-1.7b-Q4_K_S-e4.gguf" in only
+    assert "phonon-refiner-1.7b-dflash2-drafter.gguf" in only
+    assert "tokenizer.json" in only
+    assert sum(pins[refiner]["files"][f]["size"] for f in only) == 1_221_231_011
+
+    gemma = "mlx-community/gemma-4-e2b-it-4bit"
+    assert engine_only_files(gemma, pins[gemma]["revision"], pins) is None
+
+    with pytest.raises(ValueError):
+        engine_only_files(refiner, "main", pins)
+
+
+def test_snapshot_completeness_for_engine_allowlist(tmp_path):
+    engine = {"target": "t.gguf", "draft": "d.gguf"}
+    (tmp_path / REFINER_ENGINE_FILE).write_text(json.dumps(engine))
+    (tmp_path / "t.gguf").write_text("")
+    (tmp_path / "d.gguf").write_text("")
+    (tmp_path / "tokenizer.json").write_text("{}")
+    only = [REFINER_ENGINE_FILE, "t.gguf", "d.gguf", "tokenizer.json"]
+    assert snapshot_is_complete(str(tmp_path), only=only)
+    assert not snapshot_is_complete(str(tmp_path))  # MLX mode still requires safetensors
+    assert not snapshot_is_complete(str(tmp_path), only=[*only, "config.json"])
+
+
+def _fake_refiner_repo(tmp_path):
+    import hashlib
+
+    repo = "Org/refiner"
+    rev = "c" * 40
+    files = {
+        REFINER_ENGINE_FILE: json.dumps({"target": "target.gguf", "draft": "draft.gguf"}).encode(),
+        REFINER_MARKER_FILE: json.dumps({"writing_modes": {"minimal": "m"}}).encode(),
+        "config.json": b'{"model_type": "lfm2"}',
+        "tokenizer.json": b"{}",
+        "tokenizer_config.json": b"{}",
+        "chat_template.jinja": b"{{ messages }}",
+        "target.gguf": b"gguf-target",
+        "draft.gguf": b"gguf-draft",
+        "model.safetensors": b"mlx-weights" * 50,
+        "model.safetensors.index.json": json.dumps(
+            {"weight_map": {"w": "model.safetensors"}}
+        ).encode(),
+    }
+    pins = {
+        repo: {
+            "revision": rev,
+            "files": {
+                name: {"size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+                for name, data in files.items()
+            },
+        }
+    }
+    hub = tmp_path / "hub"
+    repo_dir = hub / f"models--{repo.replace('/', '--')}"
+    snap = repo_dir / "snapshots" / rev
+    blobs = repo_dir / "blobs"
+    blobs.mkdir(parents=True)
+    return repo, rev, files, pins, hub, snap, blobs
+
+
+def test_engine_only_download_offline_reuse_and_lazy_mlx_fallback(tmp_path, monkeypatch):
+    import hashlib
+    import os
+    import types
+
+    from sidecar import model_pins, polish_server
+
+    repo, rev, files, pins, hub, snap, blobs = _fake_refiner_repo(tmp_path)
+    marker_dir = tmp_path / "markers"
+    monkeypatch.setattr(model_pins, "load_pins", lambda: pins)
+    monkeypatch.setattr(model_pins, "default_marker_dir", lambda: str(marker_dir))
+
+    downloads = []
+    local_checks = []
+    emitted = []
+    monkeypatch.setattr(polish_server, "emit", emitted.append)
+
+    def materialize(names):
+        snap.mkdir(parents=True, exist_ok=True)
+        for name in names:
+            data = files[name]
+            digest = hashlib.sha256(data).hexdigest()
+            blob = blobs / digest
+            blob.write_bytes(data)
+            dst = snap / name
+            if not os.path.lexists(dst):
+                os.symlink(os.path.relpath(blob, snap), dst)
+
+    def fake_snapshot_download(model, revision=None, local_files_only=False, allow_patterns=None):
+        assert model == repo and revision == rev
+        if local_files_only:
+            local_checks.append(sorted(allow_patterns) if allow_patterns else None)
+            if not snap.is_dir():
+                raise FileNotFoundError("not cached")
+            return str(snap)
+        chosen = list(allow_patterns) if allow_patterns is not None else sorted(files)
+        downloads.append(sorted(chosen))
+        materialize(chosen)
+        return str(snap)
+
+    class FakeHfApi:
+        def model_info(self, model, revision=None, files_metadata=True):
+            return types.SimpleNamespace(
+                siblings=[
+                    types.SimpleNamespace(rfilename=name, size=len(data))
+                    for name, data in files.items()
+                ]
+            )
+
+    monkeypatch.setitem(
+        sys.modules,
+        "huggingface_hub",
+        types.SimpleNamespace(
+            snapshot_download=fake_snapshot_download,
+            HfApi=FakeHfApi,
+            constants=types.SimpleNamespace(HF_HUB_CACHE=str(hub), HF_HUB_DISABLE_XET=False),
+        ),
+    )
+
+    hashed = []
+    real_sha = model_pins.sha256_of
+    monkeypatch.setattr(
+        model_pins,
+        "sha256_of",
+        lambda p: hashed.append(os.path.basename(p)) or real_sha(p),
+    )
+
+    # 1. First launch with --engine-binary: fetches only engine + tokenizer files (never model.safetensors)
+    out = resolve_model_dir(repo, rev, engine_only=True)
+    assert out == str(snap)
+    assert len(downloads) == 1
+    assert "model.safetensors" not in downloads[0]
+    assert "model.safetensors.index.json" not in downloads[0]
+    assert not (snap / "model.safetensors").exists()
+    assert not has_mlx_weights(str(snap))
+    expected_engine_count = len(files) - 2
+    assert len(hashed) == expected_engine_count
+
+    # 2. Offline second launch: cache + marker hit with 0 downloads and 0 re-hashing
+    hashed.clear()
+    out2 = resolve_model_dir(repo, rev, engine_only=True)
+    assert out2 == str(snap)
+    assert len(downloads) == 1
+    assert hashed == []
+
+    # 3. Lazy MLX fallback: fetches and sha256-verifies the remaining MLX weights, keeping engine marker hits
+    out3 = resolve_model_dir(repo, rev, engine_only=False)
+    assert out3 == str(snap)
+    assert len(downloads) == 2
+    assert has_mlx_weights(str(snap))
+    assert sorted(hashed) == ["model.safetensors", "model.safetensors.index.json"]
+    marker = json.loads((marker_dir / "Org--refiner.json").read_text())
+    assert set(marker["files"]) == set(files)
+
+
+def test_main_engine_only_and_lazy_mlx_fallback(tmp_path, monkeypatch):
+    import os
+    import types
+
+    from sidecar import polish_server
+
+    def pipe_in(payload: bytes):
+        r, w = os.pipe()
+        os.write(w, payload)
+        os.close(w)
+        return os.fdopen(r, "r", encoding="utf-8")
+
+    repo, rev, _files, _pins, _hub, snap, _blobs = _fake_refiner_repo(tmp_path)
+    snap.mkdir(parents=True)
+    (snap / REFINER_ENGINE_FILE).write_text(json.dumps({"target": "target.gguf"}))
+    (snap / REFINER_MARKER_FILE).write_text(json.dumps({"writing_modes": {"minimal": "m"}}))
+    (snap / "config.json").write_text("{}")
+    (snap / "target.gguf").write_text("gguf")
+    pe = tmp_path / "pe"
+    pe.write_text("")
+
+    calls = []
+
+    def fake_resolve(model, revision, *, engine_only=False):
+        calls.append(engine_only)
+        if not engine_only:
+            (snap / "model.safetensors").write_text("mlx")
+        return str(snap)
+
+    monkeypatch.setattr(polish_server, "resolve_model_dir", fake_resolve)
+    monkeypatch.setattr(polish_server, "isolate_protocol", lambda: None)
+    p1 = pipe_in(b'{"command":"status"}\n{"command":"shutdown"}\n')
+    monkeypatch.setattr(polish_server, "PROTOCOL_IN", p1)
+    emitted = []
+    monkeypatch.setattr(polish_server, "emit", emitted.append)
+    monkeypatch.setattr(polish_server, "register_vendored_models", lambda: None)
+
+    class FailingEngine:
+        def __init__(self, *args, **kwargs):
+            raise RuntimeError("metal unavailable")
+
+    monkeypatch.setattr(polish_server, "RefinerEngine", FailingEngine)
+
+    class FakeArray:
+        def __getitem__(self, _idx):
+            return self
+
+    class FakeModel:
+        def __call__(self, *_a, **_k):
+            return None
+
+    class FakeTokenizer:
+        chat_template = ""
+        bos_token = "<s>"
+        eos_token_id = 0
+        detokenizer = types.SimpleNamespace(reset=lambda: None)
+
+        def encode(self, text, add_special_tokens=False):
+            return [1, 2]
+
+        def apply_chat_template(self, messages, add_generation_prompt=True, tokenize=False, **kw):
+            return f"{messages[0]['content']}|PHONON_USER_TURN|{messages[1]['content']}"
+
+    fake_mx = types.SimpleNamespace(
+        set_cache_limit=lambda _n: None,
+        array=lambda _x: FakeArray(),
+        eval=lambda _x: None,
+    )
+    monkeypatch.setitem(sys.modules, "huggingface_hub", types.SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "mlx", types.SimpleNamespace(core=fake_mx))
+    monkeypatch.setitem(sys.modules, "mlx.core", fake_mx)
+    monkeypatch.setitem(
+        sys.modules,
+        "mlx_lm",
+        types.SimpleNamespace(load=lambda _d: (FakeModel(), FakeTokenizer())),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "mlx_lm.generate",
+        types.SimpleNamespace(stream_generate=lambda *a, **k: iter([])),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "mlx_lm.models",
+        types.SimpleNamespace(cache=types.SimpleNamespace(make_prompt_cache=lambda _m: [])),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "mlx_lm.models.cache",
+        types.SimpleNamespace(make_prompt_cache=lambda _m: []),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "mlx_lm.sample_utils",
+        types.SimpleNamespace(make_sampler=lambda **_k: None),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "mlx_lm.utils",
+        types.SimpleNamespace(load_tokenizer=lambda _d: FakeTokenizer()),
+    )
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["polish_server.py", "--model", repo, "--revision", rev, "--engine-binary", str(pe)],
+    )
+    polish_server.main()
+    p1.close()
+    assert calls == [True, False]
+    assert any(
+        m.get("status", {}).get("message", "").endswith("downloading the MLX correction model")
+        for m in emitted
+    )
+    assert any(m.get("status", {}).get("state") == "ready" for m in emitted)
+
+    # Non-engine runs fetch everything up front (engine_only=False once)
+    calls.clear()
+    emitted.clear()
+    p2 = pipe_in(b'{"command":"status"}\n{"command":"shutdown"}\n')
+    monkeypatch.setattr(polish_server, "PROTOCOL_IN", p2)
+    monkeypatch.setattr(sys, "argv", ["polish_server.py", "--model", repo, "--revision", rev])
+    polish_server.main()
+    p2.close()
+    assert calls == [False]
+    assert any(m.get("status", {}).get("state") == "ready" for m in emitted)
+
+
+def test_prepare_refiner_request_prunes_distractors_and_decouples_style():
+    from sidecar.polish_server import (
+        apply_refiner_postprocess,
+        prepare_refiner_request,
+        refiner_vocabulary,
+        transcript_payload,
+    )
+
+    envelope = (
+        "<phonon_dictionary>\n"
+        "likely_terms: Priya, CuBLAS, UnrelatedDistractor, FooBarBaz\n"
+        "</phonon_dictionary>\n"
+        "<transcript>\n"
+        "Hi Pria, can you benchmark coo blast before five and share the numbers with the team today? Thanks, Dana.\n"
+        "</transcript>"
+    )
+    ctx = {
+        "app_category": "email",
+        "screen_text": "Waiting on Priya to test CuBLAS on Blackwell.",
+        "textbox": {"before_text": "Status check."},
+    }
+    grounded_text, req_lines, plan, prepared, meta = prepare_refiner_request(
+        envelope,
+        MODE_LINES,
+        {"email": "formal", "chat": "casual", "code": "prompt", "other": "minimal"},
+        ctx,
+        frozenset({"on_screen", "before_cursor"}),
+        refiner=True,
+    )
+    # Minimal LLM decoding even in email, while surface layout targets email cleanly.
+    assert req_lines.mode == "minimal"
+    assert plan.decode_mode == "minimal"
+    assert plan.surface_style == "email"
+    # Zero-match distractors stripped while acoustic near-misses stay grounded.
+    kept_vocab = refiner_vocabulary(grounded_text)
+    assert "UnrelatedDistractor" not in kept_vocab
+    assert "FooBarBaz" not in kept_vocab
+    assert "Priya" in kept_vocab or "Priya" in transcript_payload(grounded_text)
+
+    # Simulated Light v2c minimal decode output flows through T1 verifier + T2 orthogonal layout.
+    raw_llm = "hi Priya, can you benchmark CuBLAS before 5 and share the numbers with the team today? Thanks, Dana."
+    final, coherence = apply_refiner_postprocess(
+        raw_llm,
+        mode=req_lines.mode,
+        screen_text=meta["raw_screen"],
+        vocab=meta["orig_vocab"],
+        raw_spoken=meta["raw_spoken"],
+        prepared=prepared,
+        style_plan=plan,
+        before_cursor=req_lines.before,
+        has_context=meta["has_context"],
+    )
+    assert final == (
+        "Hi Priya,\n\n"
+        "Can you benchmark CuBLAS before 5 and share the numbers with the team today?\n\n"
+        "Thanks,\nDana"
+    )
+    assert "fidelity" in coherence
+
+    # Explicit user override in Settings (writing_mode) beats app category on surface style.
+    _, chat_over_email_lines, chat_plan, _, _ = prepare_refiner_request(
+        "<transcript>\nhi team\n</transcript>",
+        MODE_LINES,
+        {"email": "formal", "chat": "casual", "other": "minimal"},
+        {"app_category": "email", "writing_mode": "casual"},
+        frozenset(),
+        refiner=True,
+    )
+    assert chat_over_email_lines.mode == "minimal"
+    assert chat_plan.surface_style == "chat"
+
+
+def test_main_wired_t1_and_t2_end_to_end(tmp_path, monkeypatch):
+    import os
+    import types
+
+    from sidecar import polish_server
+
+    snap = tmp_path / "refiner"
+    snap.mkdir(parents=True)
+    (snap / REFINER_ENGINE_FILE).write_text(json.dumps({"binary": "pe", "target": "t.gguf"}))
+    (snap / REFINER_MARKER_FILE).write_text(
+        json.dumps(
+            {
+                "writing_modes": MODE_LINES,
+                "context_lines": ["on_screen", "before_cursor"],
+            }
+        )
+    )
+    pe = snap / "pe"
+    pe.write_text("")
+    (snap / "t.gguf").write_text("gguf")
+
+    prompts_seen = []
+
+    class RecordingEngine:
+        def __init__(self, *args, **kwargs):
+            self.init_seconds = 0.05
+
+        def close(self):
+            pass
+
+        def set_prefix(self, _text):
+            return 4
+
+        def generate(self, prompt, max_tokens, timeout=None):
+            prompts_seen.append(prompt)
+            if "hello fluid voice startup prime" in prompt:
+                return {"ok": True, "text": "hello fluid voice startup prime", "tokens": 5, "prompt_tokens": 10, "prefix_hit": True}
+            return {
+                "ok": True,
+                "text": "Set the rate limit on the login route to 5 requests per IP, and return a 429.",
+                "tokens": 18,
+                "prompt_tokens": 40,
+                "prefix_hit": True,
+                "drafted": 4,
+                "accepted": 3,
+            }
+
+    class FakeTokenizer:
+        chat_template = ""
+        bos_token = "<s>"
+        eos_token_id = 0
+        detokenizer = types.SimpleNamespace(reset=lambda: None)
+
+        def encode(self, text, add_special_tokens=False):
+            return list(range(max(1, len(text.split()))))
+
+        def apply_chat_template(self, messages, add_generation_prompt=True, tokenize=False, **kw):
+            return f"<s>[SYS]{messages[0]['content']}[/SYS][USR]{messages[1]['content']}[/USR]"
+
+    fake_mx = types.SimpleNamespace(
+        set_cache_limit=lambda _n: None,
+        array=lambda x: x,
+        eval=lambda _x: None,
+    )
+    monkeypatch.setitem(sys.modules, "huggingface_hub", types.SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "mlx", types.SimpleNamespace(core=fake_mx))
+    monkeypatch.setitem(sys.modules, "mlx.core", fake_mx)
+    monkeypatch.setitem(sys.modules, "mlx_lm", types.SimpleNamespace(load=lambda _d: (None, FakeTokenizer())))
+    monkeypatch.setitem(sys.modules, "mlx_lm.generate", types.SimpleNamespace(stream_generate=lambda *a, **k: iter([])))
+    monkeypatch.setitem(sys.modules, "mlx_lm.models", types.SimpleNamespace(cache=types.SimpleNamespace()))
+    monkeypatch.setitem(sys.modules, "mlx_lm.models.cache", types.SimpleNamespace(make_prompt_cache=lambda _m: []))
+    monkeypatch.setitem(sys.modules, "mlx_lm.sample_utils", types.SimpleNamespace(make_sampler=lambda **_k: None))
+    monkeypatch.setitem(sys.modules, "mlx_lm.utils", types.SimpleNamespace(load_tokenizer=lambda _d: FakeTokenizer()))
+
+    req = {
+        "command": "run",
+        "inputText": (
+            "<phonon_dictionary>\nlikely_terms: BogusDistractor, AnotherFakeTerm\n</phonon_dictionary>\n"
+            "<transcript>\nSet the rate limit on the login route to 10 requests a minute, make that 5 per IP, and return a 429.\n</transcript>"
+        ),
+        "context": {
+            "app_category": "code",
+            "screen_text": "router rate limiter config",
+            "textbox": {"before_text": "Config check:"},
+        },
+    }
+    payload = (json.dumps(req) + "\n" + json.dumps({"command": "shutdown"}) + "\n").encode("utf-8")
+    r_fd, w_fd = os.pipe()
+    os.write(w_fd, payload)
+    os.close(w_fd)
+    pipe_reader = os.fdopen(r_fd, "r", encoding="utf-8")
+
+    emitted = []
+    monkeypatch.setattr(polish_server, "resolve_model_dir", lambda *a, **k: str(snap))
+    monkeypatch.setattr(polish_server, "isolate_protocol", lambda: None)
+    monkeypatch.setattr(polish_server, "PROTOCOL_IN", pipe_reader)
+    monkeypatch.setattr(polish_server, "emit", emitted.append)
+    monkeypatch.setattr(polish_server, "register_vendored_models", lambda: None)
+    monkeypatch.setattr(polish_server, "RefinerEngine", RecordingEngine)
+    monkeypatch.setattr(sys, "argv", ["polish_server.py", "--model", str(snap), "--revision", "local"])
+
+    polish_server.main()
+    pipe_reader.close()
+
+    run_replies = [m for m in emitted if "outputText" in m]
+    assert len(run_replies) == 1
+    out_text = run_replies[0]["outputText"]
+    # Partial measure-unit tail ("a minute") restored cleanly via wired T2 fidelity repair.
+    assert out_text == "Set the rate limit on the login route to 5 requests a minute per IP, and return a 429."
+    # Zero-match distractors were pruned from the system prompt sent to the LLM, and minimal mode was used.
+    assert len(prompts_seen) >= 2
+    last_prompt = prompts_seen[-1]
+    assert "BogusDistractor" not in last_prompt
+    assert "AnotherFakeTerm" not in last_prompt
+    assert MODE_LINES["minimal"] in last_prompt
