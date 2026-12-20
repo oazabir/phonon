@@ -400,6 +400,29 @@ struct HomeView: View {
             }
             .buttonStyle(.plain)
             .padding(.top, 4)
+            HStack(spacing: 8) {
+                Text("Stay warm")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(Ember.mute)
+                Spacer(minLength: 4)
+                HStack(spacing: 4) {
+                    ForEach(BackgroundMicTimeout.allCases) { option in
+                        let selected = session.backgroundMicTimeout == option
+                        Button(option.title) {
+                            session.backgroundMicTimeout = option
+                        }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 11, weight: selected ? .semibold : .medium, design: .monospaced))
+                        .foregroundStyle(selected ? .white : Ember.soft)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(
+                            Capsule().fill(selected ? Ember.ember : Ember.panelRaised)
+                        )
+                    }
+                }
+            }
+            .padding(.top, 2)
             if session.backHint && session.running {
                 // only shown when auto-return failed: make the way back impossible to miss
                 VStack(alignment: .leading, spacing: 6) {
@@ -496,6 +519,12 @@ struct HomeView: View {
         VStack(alignment: .leading, spacing: 4) {
             Text(session.asrStatus)
             Text(session.refinerStatus)
+            // the refiner (988 MB) waits for Wi-Fi; one tap lets it use mobile data, remembered from then on
+            if session.refinerWaitingForWifi {
+                Button("Download it on mobile data") { session.allowRefinerOnCellular() }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(Ember.soft)
+            }
         }
         .font(.system(size: 11, design: .monospaced))
         .foregroundStyle(Ember.dim)

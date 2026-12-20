@@ -174,6 +174,12 @@ impl Engine {
         self.recognizer.is_resident()
     }
 
+    /// Cheap handle to the shared resident speech model for non-blocking live preview passes.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn recognizer_handle(&self) -> Recognizer {
+        self.recognizer.clone()
+    }
+
     /// Run a dictation's captured audio (mono, -1..1) through both stages without
     /// writing a file. Requires a resident speech model (`resident`). A correction
     /// that fails leaves the raw transcript (see `correct_or_raw`).
@@ -201,6 +207,42 @@ impl Engine {
         Ok(self.correct_or_raw(transcript.text, asr_ms, crate::mode::current()))
     }
 
+    /// Correct a transcript the caller recognised (a streamed dictation, `lx::live`): as
+    /// `dictate` after its recognition. `log`: say so in the journal (not for background refines,
+    /// which run several times per dictation).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn correct_transcript(
+        &self,
+        raw: String,
+        asr_ms: f64,
+        mode: &str,
+        log: bool,
+    ) -> PassResult {
+        if log {
+            eprintln!("phonon: correcting in writing mode {mode}");
+        }
+        self.correct_quietly(raw, asr_ms, mode)
+    }
+
+    /// A background refine of a transcript so far (`lx::live`): the corrected text, or an error
+    /// (`polish::Aborted` once `abort` is set). Never falls back to the raw text or the CPU.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn refine_abortable(
+        &self,
+        raw: &str,
+        mode: &str,
+        abort: &std::sync::atomic::AtomicBool,
+    ) -> Result<String> {
+        let dictionary = self
+            .dictionary
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .current()
+            .clone();
+        self.corrector
+            .correct_abortable(raw, mode, &dictionary, abort)
+    }
+
     /// The corrected text in `mode`, or the raw transcript when correction fails: a
     /// dictation the user spoke is inserted either way, never dropped (the correction
     /// server rejected a 900 s transcript with HTTP 400 before sentence groups,
@@ -208,16 +250,21 @@ impl Engine {
     fn correct_or_raw(&self, raw: String, asr_ms: f64, mode: &str) -> PassResult {
         // the mode's name only, never the text
         eprintln!("phonon: correcting in writing mode {mode}");
+        self.correct_quietly(raw, asr_ms, mode)
+    }
+
+    fn correct_quietly(&self, raw: String, asr_ms: f64, mode: &str) -> PassResult {
         let started = Instant::now();
         // the personal dictionary as saved now (re-read when the file changed)
-        let mut dictionary = self
+        // a copy, so the lock is not held across the request: a background refine of a streamed
+        // dictation (`lx::live`) must not hold up the release's correction
+        let dictionary = self
             .dictionary
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let polished = match self
-            .corrector
-            .correct_with(&raw, mode, dictionary.current())
-        {
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .current()
+            .clone();
+        let polished = match self.corrector.correct_with(&raw, mode, &dictionary) {
             Ok(polished) => polished,
             Err(error) => {
                 eprintln!("phonon: correction failed, inserting the raw transcript: {error:#}");
@@ -235,6 +282,26 @@ impl Engine {
             asr_ms,
             polish_ms: started.elapsed().as_secs_f64() * 1000.0,
         }
+    }
+
+    /// Transcribe an audio file through the resident recognizer (for Meeting Notes).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn transcribe_file(&self, wav: &Path) -> Result<String> {
+        let transcript = self
+            .recognizer
+            .transcribe(wav)
+            .with_context(|| format!("transcribe {}", wav.display()))?;
+        Ok(transcript.text)
+    }
+
+    /// Summarize a meeting transcript cleanly using the resident LLM server.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn summarize_meeting(&self, transcript: &str) -> Result<String> {
+        if transcript.trim().is_empty() {
+            return Ok(String::new());
+        }
+        let prompt = crate::meetings::summary_prompt(transcript);
+        self.corrector.complete_prompt(&prompt, 640)
     }
 
     /// Run one wave file through both stages in the default mode (minimal), whatever

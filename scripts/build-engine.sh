@@ -43,23 +43,27 @@ if [[ -z ${SDKROOT:-} ]] &&
 	done
 fi
 
-if [[ ! -f "$llama_dir/.phonon-patched" ]]; then
+patch_stamp="$llama_commit:$(shasum -a 256 "$project_dir/third_party/llama.cpp/phonon-engine.patch" | awk '{print $1}')"
+if [[ ! -f "$llama_dir/.phonon-patched" ]] || [[ "$(cat "$llama_dir/.phonon-patched")" != "$patch_stamp" ]]; then
 	rm -rf "$llama_dir"
 	mkdir -p "$llama_dir"
 	git -C "$llama_dir" init -q
 	git -C "$llama_dir" fetch -q --depth 1 https://github.com/ggml-org/llama.cpp "$llama_commit"
 	git -C "$llama_dir" checkout -q FETCH_HEAD
 	git -C "$llama_dir" apply "$project_dir/third_party/llama.cpp/phonon-engine.patch"
-	touch "$llama_dir/.phonon-patched"
+	printf '%s\n' "$patch_stamp" > "$llama_dir/.phonon-patched"
 fi
 
 # Assertion messages carry source paths; keep the builder's home directory out
 # of the shipped binary.
 prefix_map="-ffile-prefix-map=$llama_dir=llama.cpp -ffile-prefix-map=$project_dir=phonon"
+# Compile only the Metal libraries LFM3 uses up front (others compile lazily if requested).
+# llama.cpp only enables C and CXX in CMake, so .m files compile with CMAKE_C_FLAGS.
+metal_eager_libs='-DGGML_METAL_EAGER_LIBS=\"fa_aux,fa_f16,fa_vec_f16,mul_mv,mul_mv_mma,mul_mm,softmax,norm,unary,binbcast,reduce,rope,ssm,misc\"'
 cmake -S "$llama_dir" -B "$llama_dir/build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF \
-	-DLLAMA_CURL=OFF -DLLAMA_OPENSSL=OFF -DGGML_METAL=ON -DGGML_NATIVE=OFF -DLLAMA_BUILD_TESTS=OFF \
-	-DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_APP=OFF \
-	-DCMAKE_C_FLAGS="$prefix_map" -DCMAKE_CXX_FLAGS="$prefix_map" -DCMAKE_OBJC_FLAGS="$prefix_map" \
+	-DLLAMA_CURL=OFF -DLLAMA_OPENSSL=OFF -DGGML_METAL=ON -DGGML_NATIVE=OFF -DGGML_OPENMP=OFF \
+	-DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_APP=OFF \
+	-DCMAKE_C_FLAGS="$prefix_map $metal_eager_libs" -DCMAKE_CXX_FLAGS="$prefix_map" \
 	-DCMAKE_OSX_DEPLOYMENT_TARGET="$min_macos" >/dev/null
 ninja -C "$llama_dir/build" -j"$jobs" llama llama-common >/dev/null
 

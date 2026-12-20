@@ -86,17 +86,34 @@ pub fn output_budget(raw_tokens: u32) -> u32 {
     (1.5 * raw_tokens as f64) as u32 + 32
 }
 
-/// The length guard: an empty answer, or one with more than 1.2 x the
-/// transcript's words + 20, is a runaway; the raw transcript is kept instead.
+/// Strip accidental wrapper quotes or prompt prefixes and apply the runaway length guard.
 pub fn guarded(raw: &str, answer: &str) -> (String, bool) {
-    let answer = answer.trim();
-    let raw_words = raw.split_whitespace().count() as f64;
+    let raw_trimmed = raw.trim();
+    let mut cleaned = answer.trim();
+    for prefix in [
+        "Corrected:",
+        "Corrected transcript:",
+        "Output:",
+        "Transcript:",
+    ] {
+        if let Some(rest) = cleaned.strip_prefix(prefix) {
+            cleaned = rest.trim();
+        }
+    }
+    if !(raw_trimmed.starts_with('"') && raw_trimmed.ends_with('"'))
+        && cleaned.len() >= 2
+        && cleaned.starts_with('"')
+        && cleaned.ends_with('"')
+    {
+        cleaned = cleaned[1..cleaned.len() - 1].trim();
+    }
+    let raw_words = raw_trimmed.split_whitespace().count() as f64;
     let fired =
-        answer.is_empty() || answer.split_whitespace().count() as f64 > 1.2 * raw_words + 20.0;
+        cleaned.is_empty() || cleaned.split_whitespace().count() as f64 > 1.2 * raw_words + 20.0;
     if fired {
-        (raw.trim().to_string(), true)
+        (raw_trimmed.to_string(), true)
     } else {
-        (answer.to_string(), false)
+        (cleaned.to_string(), false)
     }
 }
 
@@ -375,6 +392,66 @@ pub fn pick_device(listing: &str, kind: &str) -> Option<String> {
     })
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct VulkanDevice {
+    pub id: String,
+    pub name: String,
+}
+
+fn vulkan_devices(listing: &str) -> Vec<VulkanDevice> {
+    listing
+        .lines()
+        .filter_map(|line| {
+            let (id, _) = line.trim().split_once(':')?;
+            id.strip_prefix("Vulkan")?.parse::<u32>().ok()?;
+            Some(VulkanDevice {
+                id: id.into(),
+                name: device_name(listing, id)?,
+            })
+        })
+        .collect()
+}
+
+pub fn resolve_vulkan_device<'a>(
+    devices: &'a [VulkanDevice],
+    selected: &VulkanDevice,
+) -> Result<&'a VulkanDevice> {
+    let matches: Vec<_> = devices
+        .iter()
+        .filter(|device| device.name == selected.name)
+        .collect();
+    match matches.as_slice() {
+        [device] => Ok(*device),
+        [] => bail!("selected Vulkan GPU {} is unavailable", selected.name),
+        // Identical GPU names use enumeration IDs; use UUIDs if the runtime exposes them.
+        same_name => same_name
+            .iter()
+            .copied()
+            .find(|device| device.id == selected.id)
+            .ok_or_else(|| anyhow!("selected Vulkan GPU {} is ambiguous", selected.name)),
+    }
+}
+
+fn selected_vulkan_device(listing: &str, selected: &VulkanDevice) -> Result<String> {
+    let devices = vulkan_devices(listing);
+    Ok(resolve_vulkan_device(&devices, selected)?.id.clone())
+}
+
+/// Query the installed correction runtime without loading a model.
+pub fn available_vulkan_devices() -> Result<Vec<VulkanDevice>> {
+    if !gpu_vendor_present() {
+        return Ok(Vec::new());
+    }
+    let server = fetch::sentinel_path(&manifest::LLAMA_RUNTIME);
+    if !server.is_file() {
+        bail!("Correction runtime is not installed. Start Phonon to download it first.");
+    }
+    let workdir = server.parent().unwrap_or(Path::new("."));
+    let listing = device_listing(&server, &[], workdir, GPU_STEP)
+        .ok_or_else(|| anyhow!("Could not list Vulkan GPUs. Check the driver and try again."))?;
+    Ok(vulkan_devices(&listing))
+}
+
 /// The name the listing gives device `id` ("Vulkan0" in "  Vulkan0: NVIDIA
 /// GeForce RTX 3090 (24322 MiB, 23554 MiB free)" is "NVIDIA GeForce RTX 3090").
 fn device_name(listing: &str, id: &str) -> Option<String> {
@@ -614,6 +691,7 @@ fn gpu_server(
     threads: usize,
     workdir: &Path,
     deadline: Instant,
+    selected: Option<&VulkanDevice>,
 ) -> std::result::Result<GpuStart, String> {
     let kind = target.kind;
     let budget = left(deadline, GPU_STEP);
@@ -626,8 +704,11 @@ fn gpu_server(
             return Err(format!("does not list the chosen {name} alone"));
         }
     }
-    let Some(gpu) = pick_device(&listing, kind) else {
-        return Err(format!("lists no {kind} device"));
+    let gpu = match selected {
+        Some(selected) => {
+            selected_vulkan_device(&listing, selected).map_err(|error| error.to_string())?
+        }
+        None => pick_device(&listing, kind).ok_or_else(|| format!("lists no {kind} device"))?,
     };
     let device = device_name(&listing, &gpu).unwrap_or_else(|| gpu.clone());
     let limits = Limits::gpu(deadline);
@@ -741,6 +822,7 @@ impl Probes for RealProbes {
         target: &Target,
         deadline: Instant,
     ) -> std::result::Result<GpuStart, String> {
+        let selected = crate::settings::Settings::load().vulkan_gpu();
         gpu_server(
             server.unwrap_or(&self.server),
             target,
@@ -748,6 +830,7 @@ impl Probes for RealProbes {
             thread_count(self.logical_cpus),
             &self.workdir,
             deadline,
+            selected.as_ref().filter(|_| target.kind == "Vulkan"),
         )
     }
 
@@ -803,6 +886,26 @@ impl Server {
         match gpu {
             Some(device) => {
                 command.arg("--device").arg(device).arg("-ngl").arg("99");
+                // Prompt-lookup drafts: the refiner mostly copies its transcript, so 2-token
+                // n-grams from the prompt propose up to 16 tokens that one batched pass verifies.
+                // Greedy output is unchanged. 17 of the owner's dictations replayed on an RTX 3090
+                // through Vulkan (b12132, warm, 2 passes each): decode 4.25-4.45 -> 2.57-2.72 ms per
+                // token, total 2.35-2.46 -> 1.43-1.51 s, outputs identical 17/17 in every pass.
+                // One slot: the streamed dictation (lx::live) aborts its background refine before
+                // the correction it waits for, so nothing needs a second one, and a second slot's
+                // first request compiled new GPU kernels for 3.1 s. Linux only: the Windows builds
+                // are unmeasured with these.
+                #[cfg(target_os = "linux")]
+                command.args([
+                    "--spec-type",
+                    "ngram-simple",
+                    "--spec-ngram-simple-size-n",
+                    "2",
+                    "--spec-ngram-simple-size-m",
+                    "16",
+                    "-np",
+                    "1",
+                ]);
             }
             // Nothing leaves the CPU: no layers, and no ops offloaded for big batches.
             None => {
@@ -901,10 +1004,55 @@ impl Server {
         };
         // warm-up, as on the iPhone and Android: loads the weights' pages and caches the prompt head
         if !limits.warm_up.is_zero() {
-            let _ = correct_one_within(&server.base, "warm up", DEFAULT_MODE, &[], limits.warm_up);
+            let _ = correct_one_within(
+                &server.base,
+                "warm up",
+                DEFAULT_MODE,
+                &[],
+                limits.warm_up,
+                None,
+            );
+            #[cfg(target_os = "linux")]
+            if gpu.is_some() {
+                warm_draft_shapes(&server.base, limits.warm_up);
+            }
         }
         Ok(server)
     }
+}
+
+/// Run every batch size a draft verification can use (1 to 17 tokens) once, plus two corrections
+/// that draft, so the GPU kernels they need are built before the first dictation. Vulkan builds a
+/// kernel the first time a shape runs, and until the driver has cached it that took 0.4 to 1.3 s
+/// per size on an RTX 3090 (and 3.1 s for one cold prompt); afterwards the driver's disk cache
+/// makes this pass take about 0.3 s.
+#[cfg(target_os = "linux")]
+fn warm_draft_shapes(base: &str, timeout: Duration) {
+    let started = Instant::now();
+    let filler = "one two three four five six seven eight nine ten eleven twelve thirteen \
+                  fourteen fifteen sixteen seventeen eighteen nineteen twenty";
+    let Ok(tokens) = tokenize(base, filler) else {
+        return;
+    };
+    for k in 1..=tokens.len().min(17) {
+        let _ = http::agent()
+            .post(&format!("{base}/completion"))
+            .timeout(timeout)
+            .send_json(serde_json::json!({
+                "prompt": &tokens[..k], "n_predict": 1, "temperature": 0.0,
+                "cache_prompt": false, "stream": false,
+            }));
+    }
+    for text in [
+        "so I think we should move the meeting to thursday because the build is still failing",
+        "Okay, can you check whether the server is up and send me the logs when you get a chance?",
+    ] {
+        let _ = correct_one_within(base, text, DEFAULT_MODE, &[], timeout, None);
+    }
+    eprintln!(
+        "phonon: correction kernels warmed in {} ms",
+        started.elapsed().as_millis()
+    );
 }
 
 impl Drop for Server {
@@ -945,6 +1093,7 @@ fn correct_at(
     mode: &str,
     dictionary: Option<&crate::dictionary::DictionaryFile>,
     timeout: Duration,
+    abort: Option<&AtomicBool>,
 ) -> Result<String> {
     if raw.trim().is_empty() {
         return Ok(String::new());
@@ -961,7 +1110,7 @@ fn correct_at(
     let mut parts = Vec::new();
     let mut guard_fired = false;
     for group in sentence_groups(input, GROUP_WORDS) {
-        let (text, fired) = correct_one_within(base, &group, mode, vocabulary, timeout)?;
+        let (text, fired) = correct_one_within(base, &group, mode, vocabulary, timeout, abort)?;
         guard_fired |= fired;
         parts.push(text);
     }
@@ -1066,15 +1215,12 @@ fn sentence_groups(raw: &str, max_words: usize) -> Vec<String> {
 
 /// One correction request, with the length guard (true when it kept the raw
 /// text); no layout. The completion request is bounded by `timeout`.
-fn correct_one_within(
+fn complete_tokens(
     base: &str,
-    raw: &str,
-    mode: &str,
-    vocabulary: &[String],
+    tokens: &[serde_json::Value],
+    budget: u32,
     timeout: Duration,
-) -> Result<(String, bool)> {
-    let tokens = tokenize(base, &prompt_with(raw, mode, vocabulary))?;
-    let budget = output_budget(tokenize(base, raw.trim())?.len() as u32);
+) -> Result<String> {
     let value: serde_json::Value = http::agent()
         .post(&format!("{base}/completion"))
         .timeout(timeout)
@@ -1092,7 +1238,80 @@ fn correct_one_within(
         .context("correction request failed")?
         .into_json()
         .context("read correction reply")?;
-    let (text, fired) = guarded(raw, &parse_reply(&value)?);
+    parse_reply(&value)
+}
+
+/// The reply was abandoned because `abort` was set (a background refine a newer one replaced).
+#[derive(Debug)]
+pub struct Aborted;
+
+impl std::fmt::Display for Aborted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("correction aborted")
+    }
+}
+
+impl std::error::Error for Aborted {}
+
+/// `complete_tokens` with the reply streamed, checking `abort` after every token: closing the
+/// connection makes llama-server stop the task, so an abandoned background refine frees the GPU
+/// within a token instead of competing with the correction the user waits for. The text is the
+/// same greedy output.
+fn complete_tokens_abortable(
+    base: &str,
+    tokens: &[serde_json::Value],
+    budget: u32,
+    timeout: Duration,
+    abort: &AtomicBool,
+) -> Result<String> {
+    use std::io::BufRead;
+    let reply = http::agent()
+        .post(&format!("{base}/completion"))
+        .timeout(timeout)
+        .send_json(serde_json::json!({
+            "prompt": tokens,
+            "n_predict": budget,
+            "temperature": 0.0,
+            "top_k": 1,
+            "repeat_penalty": 1.0,
+            "cache_prompt": true,
+            "stream": true,
+        }))
+        .context("correction request failed")?;
+    let mut text = String::new();
+    for line in std::io::BufReader::new(reply.into_reader()).lines() {
+        if abort.load(Ordering::Acquire) {
+            return Err(Aborted.into());
+        }
+        let line = line.context("read correction reply")?;
+        let Some(data) = line.strip_prefix("data: ") else {
+            continue;
+        };
+        let value: serde_json::Value =
+            serde_json::from_str(data).context("parse correction reply")?;
+        text.push_str(&parse_reply(&value)?);
+        if value.get("stop").and_then(|s| s.as_bool()) == Some(true) {
+            return Ok(text);
+        }
+    }
+    bail!("the correction reply ended early")
+}
+
+fn correct_one_within(
+    base: &str,
+    raw: &str,
+    mode: &str,
+    vocabulary: &[String],
+    timeout: Duration,
+    abort: Option<&AtomicBool>,
+) -> Result<(String, bool)> {
+    let tokens = tokenize(base, &prompt_with(raw, mode, vocabulary))?;
+    let budget = output_budget(tokenize(base, raw.trim())?.len() as u32);
+    let reply = match abort {
+        Some(abort) => complete_tokens_abortable(base, &tokens, budget, timeout, abort)?,
+        None => complete_tokens(base, &tokens, budget, timeout)?,
+    };
+    let (text, fired) = guarded(raw, &reply);
     if fired {
         eprintln!("phonon: length guard kept the raw transcript");
     }
@@ -1485,6 +1704,20 @@ impl Corrector {
         lock(&self.main).base.clone()
     }
 
+    /// Complete a raw prompt using the resident server without length-guard clamping
+    /// (used for offline Meeting Notes summarization).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn complete_prompt(&self, prompt: &str, max_tokens: u32) -> Result<String> {
+        let base = self.base();
+        let tokens = tokenize(&base, prompt)?;
+        let timeout = if !self.lean() && self.on_gpu() {
+            self.gpu_timeout
+        } else {
+            CORRECTION_TIMEOUT
+        };
+        complete_tokens(&base, &tokens, max_tokens, timeout)
+    }
+
     /// Correct one transcript in the default writing mode.
     pub fn correct(&self, raw: &str) -> Result<String> {
         self.correct_in(raw, DEFAULT_MODE)
@@ -1505,6 +1738,26 @@ impl Corrector {
         self.correct_recovering(raw, mode, Some(dictionary))
     }
 
+    /// `correct_with` for a background refine (`lx::live`): stops early with `Aborted` when `abort`
+    /// is set, and never moves correction to the CPU (the dictation's own correction does that).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn correct_abortable(
+        &self,
+        raw: &str,
+        mode: &str,
+        dictionary: &crate::dictionary::DictionaryFile,
+        abort: &AtomicBool,
+    ) -> Result<String> {
+        correct_at(
+            &self.base(),
+            raw,
+            mode,
+            Some(dictionary),
+            self.gpu_timeout,
+            Some(abort),
+        )
+    }
+
     /// One correction. When it fails because the main server is gone
     /// (`main_is_gone`: exited, or a GPU server that hangs), correction moves to a
     /// new CPU server and this correction is tried once more there; without that,
@@ -1523,7 +1776,7 @@ impl Corrector {
             CORRECTION_TIMEOUT
         };
         let started = Instant::now();
-        let error = match correct_at(&base, raw, mode, dictionary, timeout) {
+        let error = match correct_at(&base, raw, mode, dictionary, timeout, None) {
             Ok(text) => return Ok(text),
             Err(error) => error,
         };
@@ -1541,7 +1794,14 @@ impl Corrector {
         self.route_changed.store(true, Ordering::Release);
         // on Windows a CPU route gets its one-thread fallback for saturated moments
         self.start_lean();
-        correct_at(&self.base(), raw, mode, dictionary, CORRECTION_TIMEOUT)
+        correct_at(
+            &self.base(),
+            raw,
+            mode,
+            dictionary,
+            CORRECTION_TIMEOUT,
+            None,
+        )
     }
 }
 
@@ -1757,6 +2017,66 @@ mod tests {
     }
 
     #[test]
+    fn selects_saved_vulkan_gpu_after_device_reordering() {
+        let listing = "backend log\n  Vulkan0: AMD Radeon Vega 10 Graphics (2048 MiB)\n  Vulkan1: NVIDIA GeForce GTX 1650 (4096 MiB, 3000 MiB free)\n  CUDA0: NVIDIA GeForce GTX 1650 (4096 MiB)\n";
+        let devices = vulkan_devices(listing);
+        assert_eq!(devices.len(), 2);
+        let selected = VulkanDevice {
+            id: "Vulkan0".into(),
+            name: "NVIDIA GeForce GTX 1650".into(),
+        };
+        assert_eq!(
+            selected_vulkan_device(listing, &selected).unwrap(),
+            "Vulkan1"
+        );
+        assert!(selected_vulkan_device("Vulkan0: AMD Radeon Vega 10 Graphics", &selected).is_err());
+        assert!(vulkan_devices("Vulkanx: invalid\nVulkan0: \n").is_empty());
+    }
+
+    #[test]
+    fn identical_vulkan_gpu_names_use_the_saved_id() {
+        let listing = "Vulkan0: NVIDIA GeForce RTX 3090 (24000 MiB)\nVulkan1: NVIDIA GeForce RTX 3090 (24000 MiB)";
+        let selected = VulkanDevice {
+            id: "Vulkan1".into(),
+            name: "NVIDIA GeForce RTX 3090".into(),
+        };
+        assert_eq!(
+            selected_vulkan_device(listing, &selected).unwrap(),
+            "Vulkan1"
+        );
+        let missing = VulkanDevice {
+            id: "Vulkan2".into(),
+            ..selected.clone()
+        };
+        assert!(selected_vulkan_device(listing, &missing).is_err());
+        // If one of two identically named GPUs is removed, the unique remaining card resolves.
+        let single_remaining = "Vulkan0: NVIDIA GeForce RTX 3090 (24000 MiB)";
+        assert_eq!(
+            selected_vulkan_device(single_remaining, &selected).unwrap(),
+            "Vulkan0"
+        );
+        // UI resolver matches by name after enumeration ID reordering.
+        let reordered = vec![
+            VulkanDevice {
+                id: "Vulkan0".into(),
+                name: "AMD Radeon Vega 10 Graphics".into(),
+            },
+            VulkanDevice {
+                id: "Vulkan1".into(),
+                name: "NVIDIA GeForce GTX 1650".into(),
+            },
+        ];
+        let saved = VulkanDevice {
+            id: "Vulkan0".into(),
+            name: "NVIDIA GeForce GTX 1650".into(),
+        };
+        assert_eq!(
+            resolve_vulkan_device(&reordered, &saved).unwrap().id,
+            "Vulkan1"
+        );
+    }
+
+    #[test]
     fn picks_the_listed_vulkan_device() {
         let listing = "load_backend: loaded Vulkan backend from ggml-vulkan.dll\n\
             Available devices:\n  Vulkan0: NVIDIA GeForce RTX 3090 (24322 MiB, 23554 MiB free)\n";
@@ -1834,6 +2154,58 @@ mod tests {
         path
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn saved_vulkan_gpu_is_passed_to_the_server() {
+        let root = std::env::temp_dir().join(format!("phonon-selected-gpu-{}", std::process::id()));
+        let server = fake_server(
+            &root,
+            "echo 'Vulkan0: AMD Radeon Vega 10 Graphics (2048 MiB)'; echo 'Vulkan1: NVIDIA GeForce GTX 1650 (4096 MiB)'",
+            "printf '%s\\n' \"$@\" > arguments; exit 1",
+        );
+        let target = Target {
+            kind: "Vulkan",
+            env: Vec::new(),
+            pinned: None,
+        };
+        let selected = VulkanDevice {
+            id: "Vulkan0".into(),
+            name: "NVIDIA GeForce GTX 1650".into(),
+        };
+        let result = gpu_server(
+            &server,
+            &target,
+            &root.join("model.gguf"),
+            1,
+            &root,
+            Instant::now() + Duration::from_secs(3),
+            Some(&selected),
+        );
+        assert!(result
+            .err()
+            .unwrap()
+            .contains("NVIDIA GeForce GTX 1650 did not start"));
+        let arguments = std::fs::read_to_string(root.join("arguments")).unwrap();
+        assert!(arguments.contains("--device\nVulkan1\n"), "{arguments}");
+        std::fs::remove_file(root.join("arguments")).unwrap();
+        let missing = VulkanDevice {
+            name: "missing GPU".into(),
+            ..selected
+        };
+        let result = gpu_server(
+            &server,
+            &target,
+            &root.join("model.gguf"),
+            1,
+            &root,
+            Instant::now() + Duration::from_secs(3),
+            Some(&missing),
+        );
+        assert!(result.err().unwrap().contains("missing GPU is unavailable"));
+        assert!(!root.join("arguments").exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     /// Every way a tuned CUDA server can fail at start ends in None (the caller
     /// goes on to the next build, Vulkan or the CPU) within the GPU deadline.
     #[cfg(unix)]
@@ -1865,7 +2237,15 @@ mod tests {
             let server = fake_server(&dir, listing, serve);
             let started = Instant::now();
             let deadline = started + Duration::from_secs(3);
-            let main = gpu_server(&server, &target, &dir.join("model.gguf"), 1, &dir, deadline);
+            let main = gpu_server(
+                &server,
+                &target,
+                &dir.join("model.gguf"),
+                1,
+                &dir,
+                deadline,
+                None,
+            );
             assert!(main.is_err(), "{name}");
             assert!(
                 started.elapsed() < Duration::from_secs(10),
@@ -1876,7 +2256,7 @@ mod tests {
         // no time left: nothing is started at all
         let server = fake_server(&root.join("late"), rtx3090, "exit 1");
         let started = Instant::now();
-        let late = gpu_server(&server, &target, &root.join("m"), 1, &root, started);
+        let late = gpu_server(&server, &target, &root.join("m"), 1, &root, started, None);
         assert_eq!(
             late.err().as_deref(),
             Some("no time left in the GPU budget")

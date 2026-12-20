@@ -709,6 +709,14 @@ impl PolishSidecar {
         self.polish_with_context(text, None)
     }
 
+    /// Startup verification request (`startup: true`): keeps the sidecar's native
+    /// engine timeout active until the mandatory startup checks complete.
+    pub fn polish_startup(&mut self, text: &str) -> Result<()> {
+        writeln!(self.stdin, "{}", startup_run_request(text))?;
+        self.stdin.flush()?;
+        Ok(())
+    }
+
     /// `context` (app category, site, approved style preferences, text-box
     /// text) rides along for a correction model that reads it; the sidecar
     /// ignores keys it does not use.
@@ -749,11 +757,38 @@ impl PolishSidecar {
         Ok(())
     }
 
-    pub fn shutdown(&mut self) {
+    /// Release idle caches in the polish sidecar and native engine without unloading weights.
+    pub fn trim(&mut self) -> Result<()> {
+        writeln!(self.stdin, "{}", trim_request())?;
+        self.stdin.flush()?;
+        Ok(())
+    }
+
+    pub fn send_shutdown(&mut self) {
         let _ = writeln!(self.stdin, "{}", json!({"command":"shutdown"}));
+        let _ = self.stdin.flush();
+    }
+
+    pub fn wait_shutdown_until(&mut self, deadline: Instant) {
+        while Instant::now() < deadline {
+            if matches!(self.child.try_wait(), Ok(Some(_))) {
+                return;
+            }
+            thread::sleep(std::time::Duration::from_millis(10));
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+
+    pub fn shutdown(&mut self) {
+        self.send_shutdown();
+        self.wait_shutdown_until(Instant::now() + std::time::Duration::from_millis(300));
+    }
+}
+
+/// One `trim` line for the serve-json sidecar.
+pub fn trim_request() -> serde_json::Value {
+    json!({"command": "trim"})
 }
 
 impl Drop for PolishSidecar {
@@ -773,6 +808,11 @@ pub fn run_request(text: &str, context: Option<&serde_json::Value>) -> serde_jso
     request
 }
 
+/// One startup verification `run` line (`startup: true` keeps bounded engine timeouts).
+pub fn startup_run_request(text: &str) -> serde_json::Value {
+    json!({"command": "run", "inputText": text, "startup": true})
+}
+
 /// One `stream_commit` line: a `run` line by another name, context included.
 pub fn stream_commit_request(text: &str, context: Option<&serde_json::Value>) -> serde_json::Value {
     let mut request = run_request(text, context);
@@ -782,7 +822,12 @@ pub fn stream_commit_request(text: &str, context: Option<&serde_json::Value>) ->
 
 #[cfg(test)]
 mod run_request_tests {
-    use super::{run_request, stream_commit_request};
+    use super::{run_request, stream_commit_request, trim_request};
+
+    #[test]
+    fn trim_request_matches_the_sidecar_wire() {
+        assert_eq!(trim_request(), serde_json::json!({"command": "trim"}));
+    }
 
     #[test]
     fn a_stream_commit_carries_the_same_context_as_its_run() {

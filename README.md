@@ -1,9 +1,9 @@
 # Phonon
 
 Open-source voice typing. Fast. Local. Yours.
-macOS is the shipped platform. Windows is in beta; Linux is a preview.
+macOS and [iOS](https://apps.apple.com/us/app/phonon-local-voice-typing/id6838796061) are shipped; Windows is in beta; Linux is a preview.
 
-[Website](https://phonon.sh) · [Releases](https://github.com/Infatoshi/phonon/releases)
+[Website](https://phonon.sh) · [Releases](https://github.com/Infatoshi/phonon/releases) · [App Store](https://apps.apple.com/us/app/phonon-local-voice-typing/id6838796061)
 
 ## Install
 
@@ -87,6 +87,13 @@ the next dictation and is saved as `writing_mode.txt` in the data folder.
 next start: `auto` (the default: GPU when one is fast enough, else CPU), `cpu`, `vulkan` or `cuda`; a forced GPU
 that fails still ends on the CPU. `phonon-win.exe info` shows the setting and the path the last start took.
 
+On Windows and Linux, **Settings > System > Vulkan GPU** lists GPUs detected by the
+installed correction runtime. Choose **Auto** to use the first detected GPU, or pick a specific
+device to use when correction runs on Vulkan. Restart Phonon to apply changes. **Refresh** scans
+again without loading the model. Identical GPU models are distinguished by enumeration ID (if only
+one card with that name remains, it is selected); if the selected GPU is unavailable or fails to
+start, correction falls back to the CPU.
+
 ```
 phonon-win.exe info      # what first run downloads, and what is installed
 phonon-win.exe fetch     # download and verify, then stop
@@ -119,7 +126,7 @@ install.
 ## Pipeline
 
 ```
-mic → Parakeet speech recognition → dictionary lookup → correction model → typed into the app
+mic → Parakeet speech recognition → uncertainty & context grounding → correction model → style layout & fidelity guard → typed into the app
 ```
 
 Both models load in parallel at launch. The startup screen reaches 100% only
@@ -131,26 +138,28 @@ The correction model is the Phonon refiner 1.7B, fine-tuned from LiquidAI's
 LFM3-1.7B on transcripts of public audio and synthetic transcripts; no personal
 dictation went into it. It writes what you meant to type: misheard terms
 fixed, filler and false starts gone, and only the final version kept when you
-correct yourself. Its writing mode follows the app you dictate into: casual in
-personal chat (Discord, Messages, WhatsApp), formal in email and work chat
-(Slack, Teams), prompt in AI assistants, terminals and editors, minimal
-everywhere else. It runs on
-Phonon's native Metal engine (a decode megakernel with a speculative drafter,
-prefill through a patched llama.cpp), and falls back to an MLX copy of the same
-model when the engine cannot run. Parakeet also runs on Phonon's own Metal
-kernels, with MLX as the fallback. On Macs with 16 GB or more, both stages work
-while you talk: Parakeet re-transcribes the recording every 0.4 s and the
-refiner corrects the transcript so far, so at key-up only the last seconds are
-transcribed again. On an M4 Max that took the median from key release to
-corrected text from about 215 ms to about 30 ms (40 real dictations, measured in
-the engine; pasting adds a few ms), with the same text as transcribing the whole
-recording at once. While the key is held, a card above the capsule shows the
-corrected text so far and the words just heard after it. It changes only while
-you speak, and words more than a dozen back stay put until key-up (Settings
-turns it off). Dictations of any length stream: past about 200 words the older
-sentences are corrected once and kept, so key-up stays short.
-`sidecar/polish_server.py` drives it. Correction is a pipeline stage, not a
-provider setting: there is no way to point it at a remote model.
+correct yourself. Semantic decoding runs in `minimal` mode while
+`sidecar/asr_uncertainty.py` prunes ungrounded vocabulary distractors and resolves
+phonetic near-misses against active screen text, and `sidecar/coherence_guard.py`
+applies deterministic app-aware formatting (`casual` in chat and work chat,
+`formal` layout in email, `prompt` layout in AI assistants, terminals and
+editors, `minimal` elsewhere) plus cursor-join casing and semantic fidelity checks.
+On macOS it runs on Phonon's native Metal engine (a decode megakernel with a
+speculative drafter, prefill through a patched llama.cpp), and falls back to an
+MLX copy of the same model when the engine cannot run. Parakeet also runs on
+Phonon's own Metal kernels, with MLX as the fallback. On Macs with 16 GB or
+more, both stages work while you talk: Parakeet re-transcribes the recording
+every 0.4 s and the refiner corrects the transcript so far, so at key-up only
+the last seconds are transcribed again. On an M4 Max that took the median from
+key release to corrected text from about 215 ms to about 30 ms (40 real
+dictations, measured in the engine; pasting adds a few ms), with the same text as
+transcribing the whole recording at once. While the key is held, a card above the
+capsule shows the corrected text so far and the words just heard after it. It
+changes only while you speak, and words more than a dozen back stay put until
+key-up (Settings turns it off). Dictations of any length stream: past about 200
+words the older sentences are corrected once and kept, so key-up stays short.
+`sidecar/polish_server.py` drives the local pipeline, with optional opt-in remote
+ASR/dictation support in `sidecar/remote_asr.py`.
 
 ## Build from source
 
@@ -285,12 +294,15 @@ crates/phonon-profile/ Metal dispatch, model phase, and key-to-insertion profile
 crates/phonon-core/    pipeline coordination and engine events
 crates/phonon-cli/     the phonon command: app launcher, doctor, bench, data tools
 crates/phonon-hotkey/  hold-to-talk and tap-to-toggle, shared by macOS and Windows
-crates/phonon-win/     Windows tray app, keyboard hook, WASAPI capture, insertion
+crates/phonon-win/     Windows and Linux tray app, keyboard hooks, capture, insertion
 crates/phonon-mine/    source-identifier extraction for vocabulary mining
 macos/                 SwiftPM macOS app: Home, History, Dictionary, Settings, capsule
-sidecar/               speech recognition and correction servers (Python, run by uv)
+ios/                   iOS app and keyboard extension (`sh.phonon.ios`)
+android/               Android app and IME (`sh.phonon.android`, preview)
+sidecar/               speech recognition, uncertainty grounding, correction servers (Python, uv)
 prompts/               correction prompt
 assets/                startup clip, English word list, recording cues
+bench/phonon_bench_v1/ zero-leak Easy/Medium/Hard dictation benchmark and eval harness
 ```
 
 The phonon.sh landing page lives in [Infatoshi/phonon-website](https://github.com/Infatoshi/phonon-website).

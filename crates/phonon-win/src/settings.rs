@@ -33,15 +33,22 @@ pub const FILE: &str = "settings.json";
 pub const CORRUPT_FILE: &str = "settings.json.corrupt";
 
 pub const SHORTCUT_MODE: &str = "shortcut_mode";
-#[cfg(test)]
 pub const WRITING_STYLE: &str = "writing_style";
+pub const WRITING_MODES_BY_APP: &str = "writing_modes_by_app";
 pub const LOCAL_HISTORY: &str = "local_history";
 pub const HISTORY_RETENTION_DAYS: &str = "history_retention_days";
 pub const CLIPBOARD_AFTER_PASTE: &str = "clipboard_after_paste";
 pub const LAUNCH_AT_LOGIN: &str = "launch_at_login";
+pub const SOUND_FEEDBACK: &str = "sound_feedback";
+pub const SHOW_IDLE_CAPSULE: &str = "show_idle_capsule";
+pub const LIVE_TEXT: &str = "live_text";
+pub const TARGET_SNAP: &str = "target_snap";
+pub const BACKGROUND_AUDIO: &str = "background_audio";
 /// Which compute paths correction may use: "auto" (the default: tuned CUDA,
 /// Vulkan, CPU), "cpu", "vulkan" or "cuda" (`polish::Compute`). Read at start.
 pub const COMPUTE: &str = "compute";
+/// Preferred Vulkan GPU for text correction, applied on the next start.
+pub const VULKAN_GPU: &str = "vulkan_gpu";
 
 /// The legacy one-setting files.
 pub const LEGACY_HOTKEY: &str = "hotkey.txt";
@@ -72,6 +79,43 @@ pub fn shortcut_label(name: &str) -> String {
 
 /// The retention choices the Mac offers (0 keeps history until it is cleared).
 pub const RETENTION_CHOICES: [u32; 4] = [0, 7, 30, 90];
+
+/// settings.json `background_audio`, matching macOS (`BackgroundAudio`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackgroundAudio {
+    Off,
+    Lower,
+    Mute,
+}
+
+impl BackgroundAudio {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Lower => "lower",
+            Self::Mute => "mute",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "off" | "none" | "false" => Some(Self::Off),
+            "lower" | "true" => Some(Self::Lower),
+            "mute" => Some(Self::Mute),
+            _ => None,
+        }
+    }
+
+    /// Gain drop in dB while dictating (`None` = untouched, `-inf` = mute).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn drop_db(self) -> Option<f64> {
+        match self {
+            Self::Off => None,
+            Self::Lower => Some(-15.0),
+            Self::Mute => Some(f64::NEG_INFINITY),
+        }
+    }
+}
 
 /// settings.json `clipboard_after_paste`, the Mac's values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -185,13 +229,77 @@ impl Settings {
             .or_else(|| self.legacy_shortcut.clone())
     }
 
-    /// Legacy setting reader (writing mode now follows the focused app).
+    /// Legacy setting reader (writing mode now follows the focused app when set to "app").
     #[cfg(test)]
     pub fn writing_style(&self) -> &'static str {
         match self.string(WRITING_STYLE) {
             Some(text) => crate::mode::parse(text).unwrap_or(DEFAULT_MODE),
             None => self.legacy_mode.unwrap_or(DEFAULT_MODE),
         }
+    }
+
+    /// Selected writing style: `"app"` (auto-route by focused app, default) or one
+    /// of the fixed modes (`"minimal"`, `"casual"`, `"formal"`, `"prompt"`).
+    pub fn writing_style_choice(&self) -> &'static str {
+        match self.string(WRITING_STYLE) {
+            Some(text) => {
+                let norm = text.trim().to_ascii_lowercase();
+                if norm == "app" {
+                    "app"
+                } else {
+                    crate::mode::parse(&norm).unwrap_or("app")
+                }
+            }
+            None => self.legacy_mode.unwrap_or("app"),
+        }
+    }
+
+    /// Per-app writing mode overrides (`writing_modes_by_app`), mapping normalized
+    /// app/window class to one of `"minimal"`, `"casual"`, `"formal"`, `"prompt"`.
+    pub fn writing_modes_by_app(&self) -> std::collections::BTreeMap<String, String> {
+        let mut out = std::collections::BTreeMap::new();
+        let Some(Value::Object(obj)) = self.map.get(WRITING_MODES_BY_APP) else {
+            return out;
+        };
+        for (app, mode_val) in obj {
+            let Some(raw_mode) = mode_val.as_str() else {
+                continue;
+            };
+            if let Some(parsed) = crate::mode::parse(raw_mode) {
+                let key = app.trim().to_ascii_lowercase();
+                if !key.is_empty() {
+                    out.insert(key, parsed.to_string());
+                }
+            }
+        }
+        out
+    }
+
+    /// Keep the small floating capsule visible on screen between dictations; true by default on desktop.
+    pub fn show_idle_capsule(&self) -> bool {
+        self.get_bool(SHOW_IDLE_CAPSULE).unwrap_or(true)
+    }
+
+    /// Stream interim recognized words in a card above the floating capsule; off by default matching macOS.
+    pub fn live_text(&self) -> bool {
+        self.get_bool(LIVE_TEXT).unwrap_or(false)
+    }
+
+    /// Subtle rising/falling chime on dictation start and stop; off by default matching macOS.
+    pub fn sound_feedback(&self) -> bool {
+        self.get_bool(SOUND_FEEDBACK).unwrap_or(false)
+    }
+
+    /// Snap focus back to the remembered text field when scrolling in a browser view (off by default).
+    pub fn target_snap(&self) -> bool {
+        self.get_bool(TARGET_SNAP).unwrap_or(false)
+    }
+
+    /// What other audio does while the dictation key is held; `Lower` (-15 dB) by default matching macOS.
+    pub fn background_audio(&self) -> BackgroundAudio {
+        self.string(BACKGROUND_AUDIO)
+            .and_then(BackgroundAudio::parse)
+            .unwrap_or(BackgroundAudio::Lower)
     }
 
     /// Local history; on by default, matching the Mac.
@@ -226,6 +334,13 @@ impl Settings {
             .unwrap_or(crate::polish::Compute::Auto)
     }
 
+    pub fn vulkan_gpu(&self) -> Option<crate::polish::VulkanDevice> {
+        let device: crate::polish::VulkanDevice =
+            serde_json::from_value(self.map.get(VULKAN_GPU)?.clone()).ok()?;
+        (device.id.strip_prefix("Vulkan")?.parse::<u32>().is_ok() && !device.name.trim().is_empty())
+            .then_some(device)
+    }
+
     /// The saved launch-at-login choice. The operating system's own state
     /// (`autostart::enabled`) is the truth; this records what the user picked.
     #[cfg(test)]
@@ -252,12 +367,167 @@ impl Settings {
             .and_then(Value::as_str)
             .map(str::to_string)
     }
+
+    /// How incoming calls are handled on Linux/macOS parity (`rules`, `every_call`, `off`).
+    #[allow(dead_code)]
+    pub fn meeting_mode(&self) -> MeetingMode {
+        self.string(MEETING_MODE)
+            .and_then(MeetingMode::parse)
+            .unwrap_or(MeetingMode::Rules)
+    }
+
+    /// Per-app or per-site auto-record choices (`always` / `never`), keyed lowercased.
+    #[allow(dead_code)]
+    pub fn meeting_rules(&self) -> std::collections::BTreeMap<String, MeetingRule> {
+        let Some(obj) = self.map.get(MEETING_RULES).and_then(Value::as_object) else {
+            return std::collections::BTreeMap::new();
+        };
+        let mut out = std::collections::BTreeMap::new();
+        for (raw_key, value) in obj {
+            let Some(rule) = value.as_str().and_then(MeetingRule::parse) else {
+                continue;
+            };
+            let key = raw_key.trim().to_ascii_lowercase();
+            if !key.is_empty() {
+                out.insert(key, rule);
+            }
+        }
+        out
+    }
+
+    /// Look up the saved rule for `key`, matching exact id or domain suffix (`sub.meet.google.com` -> `meet.google.com`).
+    #[allow(dead_code)]
+    pub fn meeting_rule_for(&self, key: &str) -> Option<MeetingRule> {
+        let key = key.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            return None;
+        }
+        let rules = self.meeting_rules();
+        if let Some(exact) = rules.get(&key) {
+            return Some(*exact);
+        }
+        rules
+            .iter()
+            .filter(|(suffix, _)| suffix.contains('.') && key.ends_with(&format!(".{suffix}")))
+            .max_by_key(|(suffix, _)| suffix.len())
+            .map(|(_, rule)| *rule)
+    }
+}
+
+pub const MEETING_MODE: &str = "meeting_mode";
+pub const MEETING_RULES: &str = "meeting_rules";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum MeetingMode {
+    Rules,
+    EveryCall,
+    Off,
+}
+
+impl MeetingMode {
+    #[allow(dead_code)]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Rules => "rules",
+            Self::EveryCall => "every_call",
+            Self::Off => "off",
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Rules => "Remember per app",
+            Self::EveryCall => "Ask every time",
+            Self::Off => "Don't detect calls",
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "rules" | "remember" | "per_app" | "per-app" => Some(Self::Rules),
+            "every_call" | "every-call" | "ask" => Some(Self::EveryCall),
+            "off" | "disabled" | "none" => Some(Self::Off),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum MeetingRule {
+    Always,
+    Never,
+}
+
+impl MeetingRule {
+    #[allow(dead_code)]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Always => "always",
+            Self::Never => "never",
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "always" => Some(Self::Always),
+            "never" => Some(Self::Never),
+            _ => None,
+        }
+    }
+}
+
+/// Persist or remove a single per-app/per-site meeting rule in `settings.json`.
+#[allow(dead_code)]
+pub fn set_meeting_rule_in(root: &Path, key: &str, rule: Option<MeetingRule>) -> Result<()> {
+    let key = key.trim().to_ascii_lowercase();
+    if key.is_empty() {
+        return Ok(());
+    }
+    let mut map = read_map(root);
+    let mut rules = map
+        .get(MEETING_RULES)
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    match rule {
+        Some(r) => {
+            rules.insert(key, Value::String(r.name().to_string()));
+        }
+        None => {
+            rules.remove(&key);
+        }
+    }
+    map.insert(MEETING_RULES.to_string(), Value::Object(rules));
+    write_map(root, &map)
+}
+
+#[allow(dead_code)]
+pub fn set_meeting_rule(key: &str, rule: Option<MeetingRule>) -> Result<()> {
+    set_meeting_rule_in(&paths::data_root(), key, rule)
 }
 
 /// Change one key in the settings file at `root`, keeping every other key.
 pub fn set_in(root: &Path, key: &str, value: Value) -> Result<()> {
     let mut map = read_map(root);
     map.insert(key.to_string(), value);
+    write_map(root, &map)
+}
+
+pub fn set_vulkan_gpu_in(root: &Path, device: Option<&crate::polish::VulkanDevice>) -> Result<()> {
+    let mut map = read_map(root);
+    match device {
+        Some(device) => {
+            map.insert(VULKAN_GPU.into(), serde_json::to_value(device)?);
+        }
+        None => {
+            map.remove(VULKAN_GPU);
+        }
+    }
     write_map(root, &map)
 }
 
@@ -509,6 +779,37 @@ mod tests {
     }
 
     #[test]
+    fn vulkan_gpu_choice_survives_reload_and_preserves_other_settings() {
+        use crate::polish::{Compute, VulkanDevice};
+        let root = scratch("vulkan-gpu");
+        set_in(&root, LOCAL_HISTORY, true.into()).unwrap();
+        let settings = Settings::load_in(&root);
+        assert_eq!(settings.vulkan_gpu(), None);
+        assert_eq!(settings.compute(), Compute::Auto);
+        let device = VulkanDevice {
+            id: "Vulkan1".into(),
+            name: "NVIDIA GeForce GTX 1650".into(),
+        };
+        set_vulkan_gpu_in(&root, Some(&device)).unwrap();
+        let settings = Settings::load_in(&root);
+        assert_eq!(settings.vulkan_gpu(), Some(device));
+        assert_eq!(settings.compute(), Compute::Auto);
+        assert!(settings.local_history());
+        set_vulkan_gpu_in(&root, None).unwrap();
+        assert_eq!(Settings::load_in(&root).vulkan_gpu(), None);
+        for invalid in [
+            serde_json::json!({"id": "CUDA0", "name": "GPU"}),
+            serde_json::json!({"id": "Vulkan0", "name": " "}),
+            serde_json::json!({"id": "Vulkanx", "name": "GPU"}),
+            serde_json::json!("Vulkan0"),
+        ] {
+            set_in(&root, VULKAN_GPU, invalid).unwrap();
+            assert_eq!(Settings::load_in(&root).vulkan_gpu(), None);
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn compute_is_auto_unless_set_to_a_known_path() {
         use crate::polish::Compute;
         let root = scratch("compute");
@@ -552,5 +853,35 @@ mod tests {
         }
         assert_eq!(shortcut_label("ctrl+shift+d"), "Ctrl+Shift+D");
         assert_eq!(shortcut_label("rihgtctrl"), "Right Ctrl");
+    }
+
+    #[test]
+    fn meeting_mode_and_rules_round_trip() {
+        let root = scratch("meeting-rules");
+        let s = Settings::load_in(&root);
+        assert_eq!(s.meeting_mode(), MeetingMode::Rules);
+        assert!(s.meeting_rules().is_empty());
+
+        set_in(&root, MEETING_MODE, MeetingMode::EveryCall.name().into()).unwrap();
+        assert_eq!(
+            Settings::load_in(&root).meeting_mode(),
+            MeetingMode::EveryCall
+        );
+        set_in(&root, MEETING_MODE, MeetingMode::Off.name().into()).unwrap();
+        assert_eq!(Settings::load_in(&root).meeting_mode(), MeetingMode::Off);
+
+        set_meeting_rule_in(&root, "Zoom", Some(MeetingRule::Always)).unwrap();
+        set_meeting_rule_in(&root, "meet.google.com", Some(MeetingRule::Never)).unwrap();
+        let s = Settings::load_in(&root);
+        assert_eq!(s.meeting_rule_for("zoom"), Some(MeetingRule::Always));
+        assert_eq!(
+            s.meeting_rule_for("app.meet.google.com"),
+            Some(MeetingRule::Never)
+        );
+        assert_eq!(s.meeting_rule_for("discord"), None);
+
+        set_meeting_rule_in(&root, "Zoom", None).unwrap();
+        assert_eq!(Settings::load_in(&root).meeting_rule_for("zoom"), None);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

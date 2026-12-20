@@ -11,9 +11,9 @@ import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 
-/** The pinned public refiner (Infatoshi/phonon-refiner-1.7b @2a2f6ef, Q4_K_S-e4), as on the desktop builds. */
+/** The pinned public refiner (Infatoshi/phonon-refiner-1.7b @90e40ad, Clean-Room Light v2c Q4_K_S-e4). */
 const val REFINER_URL = "https://huggingface.co/Infatoshi/phonon-refiner-1.7b/resolve/" +
-    "2a2f6ef99da599e7db244905faf7da77ce3755d1/phonon-refiner-1.7b-Q4_K_S-e4.gguf"
+    "90e40ad29f234f3c3e8261e2af6acd9d126bf8d8/phonon-refiner-1.7b-Q4_K_S-e4.gguf"
 const val REFINER_BYTES = 988_453_504L
 
 /**

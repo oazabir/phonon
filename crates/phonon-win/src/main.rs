@@ -22,6 +22,7 @@ mod history;
 mod http;
 mod indicator;
 mod manifest;
+mod meetings;
 mod mode;
 mod paths;
 mod pipeline;
@@ -30,6 +31,12 @@ mod settings;
 mod shortcut;
 mod single;
 mod smoke;
+mod snap;
+#[cfg(any(windows, target_os = "linux"))]
+mod snap_ring;
+// streaming recognition while the key is held (the Linux app; tested everywhere)
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod stream;
 mod update;
 #[cfg(any(windows, target_os = "linux"))]
 mod window;
@@ -121,6 +128,21 @@ enum Command {
         key: PathBuf,
         manifest: PathBuf,
     },
+    /// Internal: render the floating click-through snap target highlight overlay.
+    #[command(hide = true)]
+    SnapRing {
+        #[arg(long)]
+        state_file: PathBuf,
+    },
+    /// Internal (Linux): replay 16 kHz mono recordings at 1x through the streaming path and the
+    /// whole-file path, and print what each costs after key-up (no text is printed).
+    #[command(hide = true)]
+    StreamBench {
+        /// Replays of the whole list.
+        #[arg(long, default_value_t = 1)]
+        runs: usize,
+        wavs: Vec<PathBuf>,
+    },
 }
 
 fn main() -> Result<()> {
@@ -141,6 +163,11 @@ fn main() -> Result<()> {
         }
         Command::Dictate { wav } => dictate(&wav),
         Command::SignBackends { key, manifest } => sign_backends(&key, &manifest),
+        Command::SnapRing { state_file } => run_snap_ring(state_file),
+        #[cfg(target_os = "linux")]
+        Command::StreamBench { runs, wavs } => lx::live::bench(&wavs, runs),
+        #[cfg(not(target_os = "linux"))]
+        Command::StreamBench { .. } => bail!("stream-bench runs on Linux"),
         Command::Run => {
             let Some(_guard) = single::claim(&paths::data_root())? else {
                 // Started again from the Start menu or a launcher: the user wants to see Phonon, and a line on a
@@ -182,19 +209,30 @@ fn run() -> Result<()> {
 
 #[cfg(any(windows, target_os = "linux"))]
 fn settings_window(page: Option<&str>) -> Result<()> {
-    let page =
-        match page {
-            None => None,
-            Some(text) => Some(window::Page::parse(text).ok_or_else(|| {
-                anyhow::anyhow!("no settings page {text:?}; use general or history")
-            })?),
-        };
+    let page = match page {
+        None => None,
+        Some(text) => Some(window::Page::parse(text).ok_or_else(|| {
+            anyhow::anyhow!(
+                "no settings page {text:?}; use home, notes, history, dictionary, or settings"
+            )
+        })?),
+    };
     window::run(page)
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]
 fn settings_window(_page: Option<&str>) -> Result<()> {
     bail!("the settings window is for Windows and Linux. On macOS use the Phonon app.")
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+fn run_snap_ring(state_file: PathBuf) -> Result<()> {
+    snap_ring::run_overlay(state_file)
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn run_snap_ring(_state_file: PathBuf) -> Result<()> {
+    bail!("snap-ring overlay subprocess is only used on Windows and Linux.")
 }
 
 #[cfg(target_os = "linux")]

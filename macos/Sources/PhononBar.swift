@@ -81,6 +81,9 @@ final class PillState: ObservableObject {
     var physicalMemory = ProcessInfo.processInfo.physicalMemory
     /// Settings `show_idle_capsule`: off hides the capsule between dictations.
     @Published var showWhenIdle = true
+    /// A capture.sock client asked for `pill: "command"`: the same capsule in amber, so
+    /// a capture that will be routed reads differently from one that will be pasted.
+    @Published var commandTint = false
     /// The dictation's stage for the capsule's light (BarStages.swift), replaced at each real event: key down,
     /// key up, text inserted, nothing inserted. Back to rest when the capsule goes idle.
     @Published var beat = BarBeat.rest
@@ -1029,46 +1032,62 @@ enum ScreenContextCapture {
         }
     }
 
+    private static let warmedUp = OSAllocatedUnfairLock(initialState: false)
+
     /// The final correction waits for the screen read, and the first accurate text
     /// recognition in a process loads Vision's models (cold after a reboot it took
     /// ~14 s and held the first dictation). Recognize one rendered word at launch
-    /// so that load happens before the first dictation; no screen is captured.
+    /// only when Screen Recording permission is granted, so Vision models are not
+    /// loaded unnecessarily when screen capture cannot run.
     static func warmUp() {
+        guard CGPreflightScreenCaptureAccess() else { return }
+        let shouldRun = warmedUp.withLock { done -> Bool in
+            if done { return false }
+            done = true
+            return true
+        }
+        guard shouldRun else { return }
         Task.detached(priority: .utility) {
-            let width = 192
-            let height = 48
-            guard
-                let context = CGContext(
-                    data: nil, width: width, height: height, bitsPerComponent: 8,
-                    bytesPerRow: 0, space: CGColorSpaceCreateDeviceGray(),
-                    bitmapInfo: CGImageAlphaInfo.none.rawValue)
-            else { return }
-            context.setFillColor(gray: 1, alpha: 1)
-            context.fill(CGRect(x: 0, y: 0, width: width, height: height))
-            let word = NSAttributedString(
-                string: "Phonon",
-                attributes: [.font: NSFont.systemFont(ofSize: 28), .foregroundColor: NSColor.black])
-            context.textPosition = CGPoint(x: 12, y: 12)
-            CTLineDraw(CTLineCreateWithAttributedString(word), context)
-            guard let image = context.makeImage() else { return }
-            _ = recognize(image)
+            autoreleasepool {
+                let width = 192
+                let height = 48
+                guard
+                    let context = CGContext(
+                        data: nil, width: width, height: height, bitsPerComponent: 8,
+                        bytesPerRow: 0, space: CGColorSpaceCreateDeviceGray(),
+                        bitmapInfo: CGImageAlphaInfo.none.rawValue)
+                else { return }
+                context.setFillColor(gray: 1, alpha: 1)
+                context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+                let word = NSAttributedString(
+                    string: "Phonon",
+                    attributes: [
+                        .font: NSFont.systemFont(ofSize: 28), .foregroundColor: NSColor.black,
+                    ])
+                context.textPosition = CGPoint(x: 12, y: 12)
+                CTLineDraw(CTLineCreateWithAttributedString(word), context)
+                guard let image = context.makeImage() else { return }
+                _ = recognize(image)
+            }
         }
     }
 
     private static func recognize(_ image: CGImage) -> String {
         recognizeText { level in
-            let request = VNRecognizeTextRequest()
-            request.recognitionLevel = level
-            // Language correction "fixes" identifiers toward English words and
-            // costs about 30% of the time; screen context exists to read exactly
-            // those identifiers. Measured 2026-10-29 (synthetic Retina screens,
-            // 316 dictionary terms, warm, M4 Max): on 96.9/96.1% of terms exact
-            // in 202/218 ms (code/UI screen), off 96.9/98.7% in 156/135 ms.
-            request.usesLanguageCorrection = false
-            try VNImageRequestHandler(cgImage: image).perform([request])
-            return (request.results ?? [])
-                .compactMap { $0.topCandidates(1).first?.string }
-                .joined(separator: "\n")
+            try autoreleasepool {
+                let request = VNRecognizeTextRequest()
+                request.recognitionLevel = level
+                // Language correction "fixes" identifiers toward English words and
+                // costs about 30% of the time; screen context exists to read exactly
+                // those identifiers. Measured 2026-10-29 (synthetic Retina screens,
+                // 316 dictionary terms, warm, M4 Max): on 96.9/96.1% of terms exact
+                // in 202/218 ms (code/UI screen), off 96.9/98.7% in 156/135 ms.
+                request.usesLanguageCorrection = false
+                try VNImageRequestHandler(cgImage: image).perform([request])
+                return (request.results ?? [])
+                    .compactMap { $0.topCandidates(1).first?.string }
+                    .joined(separator: "\n")
+            }
         }
     }
 
@@ -1132,13 +1151,15 @@ struct PillView: View {
             Capsule(style: .continuous)
                 .fill(
                     LinearGradient(
-                        stops: Self.gradientStops(lightLook(at: date, energy: energy), indic: state.indic),
+                        stops: Self.gradientStops(
+                            lightLook(at: date, energy: energy), indic: state.indic,
+                            command: state.commandTint),
                         startPoint: .leading,
                         endPoint: .trailing
                     )
                 )
                 .shadow(
-                    color: (state.indic ? Self.indicGlow : Color(red: 0.55, green: 0.16, blue: 0.04))
+                    color: (state.indic ? Self.indicGlow : PillTint.glow(command: state.commandTint))
                         .opacity(glow(energy)),
                     radius: 4,
                     y: 1
@@ -1238,14 +1259,17 @@ struct PillView: View {
 
     /// The capsule's gradient: the stage's ember between black ends, or, while an Indic
     /// language is chosen, a green light between dark green ends.
-    static func gradientStops(_ look: BarLook, indic: Bool) -> [Gradient.Stop] {
+    static func gradientStops(_ look: BarLook, indic: Bool, command: Bool = false) -> [Gradient.Stop] {
         look.stops.map { stop in
-            guard indic else {
-                return Gradient.Stop(
-                    color: Color(red: stop.r, green: stop.g, blue: stop.b).opacity(stop.a),
-                    location: stop.location)
-            }
             let centre = stop.location == 0.5
+            guard indic else {
+                // the light's centre is amber for a capture.sock `command` capture
+                let color =
+                    command && centre
+                    ? PillTint.core(command: true)
+                    : Color(red: stop.r, green: stop.g, blue: stop.b)
+                return Gradient.Stop(color: color.opacity(stop.a), location: stop.location)
+            }
             let color =
                 centre
                 ? Color(red: 0.24, green: 0.86, blue: 0.47).opacity(stop.a)
@@ -1318,6 +1342,40 @@ struct PillView: View {
     }
 }
 
+/// The capsule's warm center and glow: ember for dictation, a subtle amber for a
+/// capture.sock `command` capture.
+enum PillTint {
+    static func core(command: Bool) -> Color {
+        command
+            ? Color(red: 0.46, green: 0.30, blue: 0.05)
+            : Color(
+                red: BarStages.baseColor.r, green: BarStages.baseColor.g,
+                blue: BarStages.baseColor.b)
+    }
+
+    static func glow(command: Bool) -> Color {
+        command ? Color(red: 0.62, green: 0.43, blue: 0.08) : Color(red: 0.55, green: 0.16, blue: 0.04)
+    }
+}
+
+/// Apps that embed Phonon's capsule inside their own window, so the bottom-center
+/// floating `PillPanel` stays hidden whenever one of them is frontmost (idle, Fn
+/// dictation, and `capture.sock` command captures).
+enum PillSuppressionPolicy {
+    static let suppressedBundleIDs: Set<String> = ["dev.lapis.rust"]
+    static let suppressedAppNames: Set<String> = ["lapis-rust.app"]
+
+    static func suppressesPill(bundleID: String?, bundleURL: URL?) -> Bool {
+        if let bundleID, suppressedBundleIDs.contains(bundleID) {
+            return true
+        }
+        if let name = bundleURL?.lastPathComponent, suppressedAppNames.contains(name) {
+            return true
+        }
+        return false
+    }
+}
+
 final class PillPanel: NSPanel {
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
@@ -1372,16 +1430,32 @@ final class CueSounds {
     /// or trip `VoiceDetector` when sound feedback is enabled (GitHub #84).
     static let startCaptureBlankSeconds: TimeInterval = 0.35
 
-    private let start: AVAudioPlayer?
-    private let stop: AVAudioPlayer?
+    private var start: AVAudioPlayer?
+    private var stop: AVAudioPlayer?
 
-    init() {
-        start = CueSounds.load("record_start")
-        stop = CueSounds.load("record_stop")
+    init() {}
+
+    func warmUp() {
+        if start == nil { start = CueSounds.load("record_start") }
+        if stop == nil { stop = CueSounds.load("record_stop") }
     }
 
-    func playStart() { CueSounds.restart(start) }
-    func playStop() { CueSounds.restart(stop) }
+    func playStart() {
+        if start == nil { start = CueSounds.load("record_start") }
+        CueSounds.restart(start)
+    }
+
+    func playStop() {
+        if stop == nil { stop = CueSounds.load("record_stop") }
+        CueSounds.restart(stop)
+    }
+
+    func release() {
+        start?.stop()
+        stop?.stop()
+        start = nil
+        stop = nil
+    }
 
     private static func load(_ name: String) -> AVAudioPlayer? {
         guard let resources = Bundle.main.resourcePath else { return nil }
@@ -2123,6 +2197,8 @@ final class MicRecorder {
             engine.inputNode.removeTap(onBus: 0)
         }
         engine.stop()
+        engine.reset()
+        tapFormat = nil
         configuredDeviceID = nil
         primed = false
     }
@@ -2263,9 +2339,18 @@ enum Typer {
     }
 
     @MainActor
-    static func emit(_ text: String, target: NSRunningApplication?, restoreClipboard: Bool = false)
+    static func emit(
+        _ text: String, target: NSRunningApplication?, restoreClipboard: Bool = false,
+        windowTitle: String? = nil
+    )
         throws
     {
+        // A delivered capture's text goes back over capture.sock: no clipboard, no paste.
+        guard !PasteGuard.deliveredCaptureActive else {
+            throw NSError(
+                domain: "PhononBar", code: 4,
+                userInfo: [NSLocalizedDescriptionKey: "A delivered capture never pastes"])
+        }
         guard !text.isEmpty else { return }
         guard AXIsProcessTrusted() else {
             throw NSError(
@@ -2283,12 +2368,6 @@ enum Typer {
                 }
                 return copy
             } : []
-        pasteboard.clearContents()
-        guard pasteboard.writeObjects([dictationItem(text, temporary: restoreClipboard)]) else {
-            throw NSError(
-                domain: "PhononBar", code: 2,
-                userInfo: [NSLocalizedDescriptionKey: "Could not copy dictation to the pasteboard"])
-        }
 
         let ownPID = ProcessInfo.processInfo.processIdentifier
         if NSWorkspace.shared.frontmostApplication?.processIdentifier == ownPID,
@@ -2298,16 +2377,43 @@ enum Typer {
             RunLoop.current.run(until: Date().addingTimeInterval(0.05))
         }
 
-        guard let (down, up) = makePasteEvents() else {
-            throw NSError(
-                domain: "PhononBar", code: 3,
-                userInfo: [NSLocalizedDescriptionKey: "Could not create paste keyboard events"])
+        let chunks: [String]
+        if let cli = PasteDeliveryPolicy.codingCLI(
+            bundleID: target?.bundleIdentifier, windowTitle: windowTitle)
+        {
+            chunks = PasteDeliveryPolicy.chunks(for: text, cli: cli)
+        } else {
+            chunks = [text]
         }
-        down.post(tap: .cghidEventTap)
-        up.post(tap: .cghidEventTap)
+        for (index, chunk) in chunks.enumerated() {
+            pasteboard.clearContents()
+            guard pasteboard.writeObjects([dictationItem(chunk, temporary: restoreClipboard)])
+            else {
+                throw NSError(
+                    domain: "PhononBar", code: 2,
+                    userInfo: [
+                        NSLocalizedDescriptionKey: "Could not copy dictation to the pasteboard"
+                    ])
+            }
+            guard let (down, up) = makePasteEvents() else {
+                throw NSError(
+                    domain: "PhononBar", code: 3,
+                    userInfo: [
+                        NSLocalizedDescriptionKey: "Could not create paste keyboard events"
+                    ])
+            }
+            down.post(tap: .cghidEventTap)
+            up.post(tap: .cghidEventTap)
+            if index + 1 < chunks.count {
+                RunLoop.current.run(until: Date().addingTimeInterval(0.06))
+            }
+        }
         guard restoreClipboard, !previous.isEmpty else { return }
         let ours = pasteboard.changeCount
-        DispatchQueue.main.asyncAfter(deadline: .now() + restoreDelay) {
+        let effectiveRestoreDelay =
+            PasteDeliveryPolicy.usesChromePasteWorkaround(bundleID: target?.bundleIdentifier)
+            ? max(restoreDelay, 1.2) : restoreDelay
+        DispatchQueue.main.asyncAfter(deadline: .now() + effectiveRestoreDelay) {
             guard pasteboard.changeCount == ours else { return }
             pasteboard.clearContents()
             pasteboard.writeObjects(previous)
@@ -2563,7 +2669,8 @@ final class AppController: NSObject, NSApplicationDelegate {
     static let notHeardMinSeconds: TimeInterval = 1.0
 
     private func checkMicSilence() {
-        guard isRecording, let started = recordingStartedAt,
+        // A delivered capture shows only the capsule, never a card.
+        guard delivered == nil, isRecording, let started = recordingStartedAt,
             Date().timeIntervalSince(started) >= Self.micSilenceSeconds
         else { return }
         let silent =
@@ -2691,6 +2798,8 @@ final class AppController: NSObject, NSApplicationDelegate {
     /// The engine holds terms from this dictation and must be told to drop them.
     private var screenTermsSent = false
     private var screenVocabulary = ScreenVocabularySession()
+    /// Rolling per-app entity LRU cache for immediate key-down ASR/refiner biasing.
+    private var screenVocabularyLRU = ScreenVocabularyLRU()
     /// Keeps the Ctrl+Space Carbon hotkey armed while another app holds Secure Event Input.
     private let secureInput = SecureInputMonitor()
     /// `PHONON_AUDIO_FIXTURE` / `PHONON_NO_PASTE` (headless benchmark harness).
@@ -2743,8 +2852,30 @@ final class AppController: NSObject, NSApplicationDelegate {
     private var languageSync: AnyCancellable?
     /// The capsule panel is wider only while the start button and its chip show.
     private var pillWide = false
+    private var frontmostAppObserver: NSObjectProtocol?
+    private var sleepObserver: NSObjectProtocol?
+    private var wakeObserver: NSObjectProtocol?
+    private var memoryPressureSource: DispatchSourceMemoryPressure?
+    private var lastCaptureLevelSentAt: TimeInterval = 0
     private lazy var updates = UpdateController(store: appStore)
     private var updateMenuItem: NSMenuItem?
+    /// The open capture.sock capture (CaptureSocket.swift): its text goes back to the
+    /// client, never typed, pasted or put on the clipboard.
+    private var delivered: DeliveredPass?
+    private var captureServer: CaptureSocketServer?
+    private var captureCoordinator: CaptureCoordinator?
+
+    /// One delivered capture, from `capture.begin` to its `final`.
+    private struct DeliveredPass {
+        let captureID: String
+        let pill: CapturePill
+        var passID: String?
+        /// The context fields the client asked for, read at begin, during speech.
+        var context: Task<[String: String], Never>?
+        var keyUpNs: UInt64?
+        var asrMs = 0
+        var polishSubmittedNs: UInt64?
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         ducker.recoverAfterCrash()
@@ -2809,9 +2940,12 @@ final class AppController: NSObject, NSApplicationDelegate {
         installHotkey()
         refreshStatusTitle()
         showIdle()
+        startCaptureSocket()
 
         warmMicrophoneIfAuthorized()
+        if appStore.settings.soundFeedback { cues.warmUp() }
         if appStore.settings.screenContext { ScreenContextCapture.warmUp() }
+        installLifecycleObservers()
         // The https handler list is looked up once per process (7-11 ms,
         // 3 runs); do it now, off the main thread, not at the first key-down.
         Task.detached(priority: .utility) { _ = BrowserCatalog.httpsHandlers() }
@@ -2990,9 +3124,20 @@ final class AppController: NSObject, NSApplicationDelegate {
             .sink { [weak self] _ in
                 MainActor.assumeIsolated {
                     guard let self else { return }
-                    self.capsuleHover.setArmed(self.state.offersStartButton)
+                    self.capsuleHover.setArmed(
+                        self.state.offersStartButton && !self.pillSuppressedForFrontmostApp)
                 }
             }
+        frontmostAppObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            Task { @MainActor [weak self] in
+                self?.syncPillVisibility(for: app)
+            }
+        }
         let livePanel = LiveTextPanel()
         let liveHost = NSHostingController(rootView: LiveTextView(state: liveText))
         liveHost.view.frame = NSRect(origin: .zero, size: LiveTextPanel.size)
@@ -3010,6 +3155,7 @@ final class AppController: NSObject, NSApplicationDelegate {
     /// covers the transcript the engine committed for it (`source`); later partial words
     /// show after it as the uncorrected tail.
     private func showLiveText(_ text: String, source: String, complete: Bool) {
+        guard liveTextPass else { return }
         let shown = PreviewRevisionPolicy.safeFinalText(source: source, candidate: text)
         let sourceWords = LiveTextPolicy.words(source)
         let covered = sourceWords.count
@@ -3253,6 +3399,14 @@ final class AppController: NSObject, NSApplicationDelegate {
         } else if !isRecording {
             recorder.releaseHardware()
         }
+        if appStore.settings.soundFeedback {
+            cues.warmUp()
+        } else {
+            cues.release()
+        }
+        if appStore.settings.screenContext {
+            ScreenContextCapture.warmUp()
+        }
         applyDockVisibility()
         refreshStatusTitle()
         if enginesReady { sendOwnEndpoint() }
@@ -3379,6 +3533,13 @@ final class AppController: NSObject, NSApplicationDelegate {
         statusBase = "ϕ…"
         refreshStatusTitle()
         modelStartupState.markRestarting()
+        if delivered != nil {
+            // A delivered capture fails now rather than waiting for the restart, and
+            // the main window does not come forward over the client.
+            abandonDelivered(code: "engine_restart")
+            scheduleEngineRestart()
+            return
+        }
         showMainWindow()
         if processing, let submittedTranscribe, submittedTranscribe.id == activeId {
             pendingTranscribe = submittedTranscribe
@@ -3505,6 +3666,9 @@ final class AppController: NSObject, NSApplicationDelegate {
                         previous: latestAcousticPreview, candidate: text)
                     guard stable != latestAcousticPreview else { return }
                     latestAcousticPreview = stable
+                    if let capture = delivered, capture.passID == id {
+                        captureCoordinator?.capturePartial(id: capture.captureID, text: stable)
+                    }
                     if e2eTrace?.passId == id, e2eTrace?.firstPreviewNs == nil {
                         e2eTrace?.firstPreviewNs = DispatchTime.now().uptimeNanoseconds
                     }
@@ -3524,6 +3688,9 @@ final class AppController: NSObject, NSApplicationDelegate {
                 }
                 rawText = text
                 submittedTranscribe = nil
+                if let keyUp = delivered?.keyUpNs, delivered?.passID == id {
+                    delivered?.asrMs = Self.elapsedMs(since: keyUp)
+                }
                 let pid = activeId ?? "p\(pass)"
                 if text.isEmpty {
                     // Empty ASR — don't hang the loader forever.
@@ -3531,7 +3698,10 @@ final class AppController: NSObject, NSApplicationDelegate {
                     clearScreenTerms()
                     processing = false
                     finishRecordingRetention()
-                    if heldSeconds >= Self.notHeardMinSeconds {
+                    if delivered != nil {
+                        // no speech: the client gets an empty final, nothing shows
+                        finishDelivered(text: "", raw: "")
+                    } else if heldSeconds >= Self.notHeardMinSeconds {
                         hideLiveText()
                         notPasted.show(.notHeard(mic: recorder.selectedDeviceName))
                     }
@@ -3561,6 +3731,15 @@ final class AppController: NSObject, NSApplicationDelegate {
                     PreviewRevisionPolicy.safeFinalText(source: rawText, candidate: text),
                     macros: appStore.macros)
                 processing = false
+                if delivered != nil {
+                    // Delivered, never inserted: no paste, no clipboard, no card, no
+                    // activation. The text goes back over capture.sock.
+                    finishDelivered(text: final, raw: rawText)
+                    finishRecordingRetention()
+                    state.fadeOut()
+                    hideAfter(BarStages.fadeOutSeconds)
+                    return
+                }
                 if !final.isEmpty {
                     e2eTrace?.insertionStartedNs = DispatchTime.now().uptimeNanoseconds
                     if let category = ev["app_category"] as? String, let id {
@@ -3571,7 +3750,29 @@ final class AppController: NSObject, NSApplicationDelegate {
                     // from the text around it after the paste.
                     let editSnapshot = id.flatMap { editLearning.takeSnapshot(passID: $0) }
                     var insertionSucceeded = false
-                    let target = insertionTarget ?? NSWorkspace.shared.frontmostApplication
+                    let effectiveInsertionTarget = insertionTarget
+                    let target =
+                        effectiveInsertionTarget ?? NSWorkspace.shared.frontmostApplication
+                    let activeTextbox =
+                        appStore.settings.textboxContext ? dictationTextbox : nil
+                    let knownProperNouns = appStore.dictionaryEntries.map {
+                        $0.replacement ?? $0.phrase
+                    }
+                    let joinedFinal = PasteBoundaryJoin.join(
+                        text: final, textbox: activeTextbox, knownProperNouns: knownProperNouns)
+                    let spacedFinal =
+                        (activeTextbox?.after.isEmpty ?? true)
+                        ? Typer.spaced(joinedFinal) : joinedFinal
+                    let pastedText =
+                        PasteDeliveryPolicy.usesChromePasteWorkaround(
+                            bundleID: target?.bundleIdentifier)
+                        ? PasteDeliveryPolicy.protectBoundarySpaces(
+                            spacedFinal, before: activeTextbox?.before ?? "",
+                            after: activeTextbox?.after ?? "")
+                        : spacedFinal
+                    let frontTitle = target.flatMap {
+                        ScreenContextCapture.frontWindow(of: $0.processIdentifier)?.title
+                    }
                     if audioFixture.noPaste {
                         // Benchmark harness: no clipboard, no ⌘V; the text goes to a file.
                         do {
@@ -3598,8 +3799,9 @@ final class AppController: NSObject, NSApplicationDelegate {
                     } else {
                         do {
                             try Typer.emit(
-                                Typer.spaced(final), target: insertionTarget,
-                                restoreClipboard: appStore.settings.clipboardAfterPaste == .restore)
+                                pastedText, target: effectiveInsertionTarget,
+                                restoreClipboard: appStore.settings.clipboardAfterPaste == .restore,
+                                windowTitle: frontTitle ?? dictationTarget?.name)
                             insertionSucceeded = true
                         } catch {
                             NSLog("phonon insertion failed: \(error.localizedDescription)")
@@ -3630,7 +3832,7 @@ final class AppController: NSObject, NSApplicationDelegate {
                     }
                     if insertionSucceeded, !audioFixture.noPaste, let editSnapshot, let id {
                         editLearning.didPaste(
-                            editSnapshot, passID: id, pasted: Typer.spaced(final),
+                            editSnapshot, passID: id, pasted: pastedText,
                             record: appStore.settings.localHistory)
                     }
                     if var record = e2eTrace?.finish(
@@ -3657,7 +3859,7 @@ final class AppController: NSObject, NSApplicationDelegate {
             } else if kind == "draft" {
                 // Live text: the engine sends these only with settings.json `live_text` on,
                 // for the open stream. Display only; the polish result is what gets pasted.
-                guard isRecording, id == activeId else { return }
+                guard isRecording, id == activeId, delivered == nil else { return }
                 showLiveText(
                     ev["text"] as? String ?? "", source: ev["source"] as? String ?? "",
                     complete: ev["complete"] as? Bool ?? true)
@@ -3694,6 +3896,7 @@ final class AppController: NSObject, NSApplicationDelegate {
             // Don't kill a queued first pass on boot-stream noise.
             if pendingTranscribe != nil { return }
             processing = false
+            failDelivered(code: "engine")
             finishRecordingRetention()
             state.fadeOut()  // an engine error: the core fades
             hideAfter(BarStages.fadeOutSeconds)
@@ -3712,6 +3915,9 @@ final class AppController: NSObject, NSApplicationDelegate {
         state.level = 0
         state.beat = .rest
         state.mode = .idle
+        if delivered == nil {
+            captureCoordinator?.broadcastDictationState("idle")
+        }
         present()
     }
 
@@ -3720,6 +3926,9 @@ final class AppController: NSObject, NSApplicationDelegate {
         state.level = 0
         state.ignite()  // key down: the light is on this frame, before the mic opens
         state.mode = .listening
+        if delivered == nil {
+            captureCoordinator?.broadcastDictationState("listening")
+        }
         present()
     }
 
@@ -3728,12 +3937,44 @@ final class AppController: NSObject, NSApplicationDelegate {
         state.startProcessing()  // key up: the light starts gathering now
         state.level = 0
         state.mode = .working
+        if delivered == nil {
+            captureCoordinator?.broadcastDictationState("working")
+        }
         present()
+    }
+
+    private var pillSuppressedForFrontmostApp: Bool {
+        guard ProcessInfo.processInfo.environment["PHONON_UI_DEMO"] == nil else { return false }
+        let front = NSWorkspace.shared.frontmostApplication
+        return PillSuppressionPolicy.suppressesPill(
+            bundleID: front?.bundleIdentifier,
+            bundleURL: front?.bundleURL)
+    }
+
+    private func syncPillVisibility(for activatedApp: NSRunningApplication?) {
+        guard ProcessInfo.processInfo.environment["PHONON_UI_DEMO"] == nil else { return }
+        let app = activatedApp ?? NSWorkspace.shared.frontmostApplication
+        let suppressed = PillSuppressionPolicy.suppressesPill(
+            bundleID: app?.bundleIdentifier,
+            bundleURL: app?.bundleURL)
+        if suppressed {
+            panel?.orderOut(nil)
+            capsuleHover.setArmed(false)
+        } else {
+            present()
+        }
     }
 
     private func present() {
         guard let panel else { return }
         hideWork?.cancel()
+        if pillSuppressedForFrontmostApp {
+            if panel.isVisible {
+                panel.orderOut(nil)
+            }
+            capsuleHover.setArmed(false)
+            return
+        }
         // The frame is recomputed every time, not only on the first show. The
         // panel is never ordered out, so gating this on visibility left the
         // capsule stranded on whichever display it first appeared on. It now
@@ -3747,12 +3988,27 @@ final class AppController: NSObject, NSApplicationDelegate {
             panel.alphaValue = 1
             panel.orderFrontRegardless()
         }
+        capsuleHover.setArmed(state.offersStartButton)
     }
 
     private func hidePill() {
         hideWork?.cancel()
         hideLiveText()
+        state.commandTint = false
         guard let panel else { return }
+        if pillSuppressedForFrontmostApp {
+            state.level = 0
+            state.beat = .rest
+            state.mode = .idle
+            if delivered == nil {
+                captureCoordinator?.broadcastDictationState("idle")
+            }
+            if panel.isVisible {
+                panel.orderOut(nil)
+            }
+            capsuleHover.setArmed(false)
+            return
+        }
         if !panel.isVisible {
             showIdle()
             return
@@ -3760,6 +4016,9 @@ final class AppController: NSObject, NSApplicationDelegate {
         state.level = 0
         state.beat = .rest
         state.mode = .idle
+        if delivered == nil {
+            captureCoordinator?.broadcastDictationState("idle")
+        }
     }
 
     /// Whether an engine error ends the dictation in flight: only one that names it. An error with no id is about
@@ -3901,6 +4160,8 @@ final class AppController: NSObject, NSApplicationDelegate {
 
     private func toggleRecordFromKeyboard(source: String, eventNs: UInt64, callbackNs: UInt64) {
         guard shortcutAllows(source: source), !appStore.isRecordingShortcut else { return }
+        // The keys neither stop nor join a delivered capture that is recording.
+        guard !(delivered != nil && isRecording) else { return }
         if isRecording {
             stopDictation(source: source, eventNs: eventNs, callbackNs: callbackNs)
         } else {
@@ -3920,13 +4181,25 @@ final class AppController: NSObject, NSApplicationDelegate {
         guard !isRecording else { return }
         // The previous pass is still processing: start at once, and finish that one in the
         // background; its text goes to the "not pasted" card, never dropped.
-        if processing { setEarlierAside() }
-        // A card holding an earlier dictation's text stays until it times out or is closed.
-        if earlierCardText == nil || notPasted.current?.text != earlierCardText {
-            notPasted.dismiss()
-            earlierCardText = nil
+        // A delivered capture still being corrected is not set aside: it loses to the key
+        // press, and its client gets an error instead of a card.
+        if processing {
+            if delivered != nil {
+                abandonDelivered(code: "preempted")
+            } else {
+                setEarlierAside()
+            }
         }
-        editLearning.interrupt(reason: .nextDictation)
+        // A delivered capture pastes nothing, so the last dictation's card and edit
+        // watch stay as they were.
+        if delivered == nil {
+            // A card holding an earlier dictation's text stays until it times out or is closed.
+            if earlierCardText == nil || notPasted.current?.text != earlierCardText {
+                notPasted.dismiss()
+                earlierCardText = nil
+            }
+            editLearning.interrupt(reason: .nextDictation)
+        }
         clearScreenTerms()  // nothing from the previous dictation carries over
         let ownPID = ProcessInfo.processInfo.processIdentifier
         if let frontmost = NSWorkspace.shared.frontmostApplication,
@@ -3941,13 +4214,17 @@ final class AppController: NSObject, NSApplicationDelegate {
         activeId = "p\(pass)"
         skippedPass = nil
         rawText = ""
-        e2eTrace = E2ETrace(
-            passId: activeId ?? "p\(pass)",
-            source: source,
-            keyDownEventNs: eventNs,
-            keyDownCallbackNs: callbackNs,
-            keyDownHandledNs: DispatchTime.now().uptimeNanoseconds
-        )
+        // The e2e profile is for keyboard dictations only (SPEC "Profiling contract").
+        e2eTrace =
+            delivered != nil
+            ? nil
+            : E2ETrace(
+                passId: activeId ?? "p\(pass)",
+                source: source,
+                keyDownEventNs: eventNs,
+                keyDownCallbackNs: callbackNs,
+                keyDownHandledNs: DispatchTime.now().uptimeNanoseconds
+            )
         isRecording = true
         // Off the key-down path: a competitor that appeared since launch is
         // noted now and asked about after this dictation ends.
@@ -3959,7 +4236,9 @@ final class AppController: NSObject, NSApplicationDelegate {
         hideLiveText()  // a previous pass abandoned mid-correction left its text
         // The engine reads `live_text` at the stream start too; drafts need streaming refine.
         liveTextPass =
-            appStore.settings.liveText && engineStreamRefine && state.streamingPreviewEnabled
+            delivered == nil && appStore.settings.liveText && engineStreamRefine
+            && state.streamingPreviewEnabled
+        liveText.listening = liveTextPass
         if liveTextPass { liveTrace.begin() }
         let denylist = appStore.settings.screenContextDenylist
         let initialBundleID = ContextPolicy.appIdentifier(
@@ -3995,12 +4274,23 @@ final class AppController: NSObject, NSApplicationDelegate {
             cueBlankUntil = 0
         }
         ducker.start(appStore.settings.backgroundAudio)
+        state.commandTint = delivered?.pill == .command
         showListening()
         e2eTrace?.panelShownNs = DispatchTime.now().uptimeNanoseconds
+        lastCaptureLevelSentAt = 0
         recorder.onAmplitude = { [weak self] a in
             Task { @MainActor in
                 guard let self, self.isRecording else { return }
                 self.state.level = a
+                let now = ProcessInfo.processInfo.systemUptime
+                if now - self.lastCaptureLevelSentAt >= 0.030 {
+                    self.lastCaptureLevelSentAt = now
+                    if let capture = self.delivered {
+                        self.captureCoordinator?.captureLevel(id: capture.captureID, level: a)
+                    } else {
+                        self.captureCoordinator?.broadcastDictationLevel(a)
+                    }
+                }
                 self.checkMicSilence()
                 let voice = self.voiceDetector.isVoice(a)
                 self.latchAutoStop.note(voice: voice, at: ProcessInfo.processInfo.systemUptime)
@@ -4008,8 +4298,6 @@ final class AppController: NSObject, NSApplicationDelegate {
                     // the dot answers the voice at once, before any word is recognized
                     self.liveText.noteLevel(a)
                     if voice, self.liveText.noteVoice() { self.presentLiveText() }
-                } else if voice {
-                    self.liveText.noteVoice()
                 }
                 self.liveTrace.voice(voice)
             }
@@ -4053,9 +4341,10 @@ final class AppController: NSObject, NSApplicationDelegate {
             e2eTrace?.recordingStartedNs = DispatchTime.now().uptimeNanoseconds
         } catch {
             isRecording = false
-            // The engine heard `prewarm` and maybe `stream_start`: end both there.
+            // The engine heard `prewarm` and maybe `stream_start`: abandon the stream so
+            // segment state and audio buffers do not pin memory until the next dictation.
             if streamActive {
-                engine.send(["cmd": "stream_stop", "id": activeId ?? "p\(pass)"])
+                engine.send(["cmd": "stream_abandon", "id": activeId ?? "p\(pass)"])
                 streamActive = false
             } else {
                 engine.send(["cmd": "dictation_end", "id": activeId ?? "p\(pass)"])
@@ -4075,6 +4364,7 @@ final class AppController: NSObject, NSApplicationDelegate {
         guard isRecording else { return }
         e2eTrace?.keyUpEventNs = eventNs
         e2eTrace?.keyUpHandledNs = DispatchTime.now().uptimeNanoseconds
+        delivered?.keyUpNs = DispatchTime.now().uptimeNanoseconds
         isRecording = false
         processing = true
         stopLatchAutoStop()
@@ -4116,7 +4406,7 @@ final class AppController: NSObject, NSApplicationDelegate {
         // Instant fireball on key-up.
         if appStore.settings.soundFeedback { cues.playStop() }
         showWorking()
-        if competitors.hasPendingPrompt {
+        if delivered == nil, competitors.hasPendingPrompt {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
                 self?.presentCompetitorPromptWhenIdle()
             }
@@ -4150,6 +4440,7 @@ final class AppController: NSObject, NSApplicationDelegate {
                     self.clearScreenTerms()
                     // Stay visible briefly so it doesn't feel broken, then hide.
                     self.processing = false
+                    self.finishDelivered(text: "", raw: "")
                     self.state.fadeOut()  // nothing captured: the core fades
                     self.hideAfter(max(0.25, BarStages.fadeOutSeconds))
                     return
@@ -4219,9 +4510,8 @@ final class AppController: NSObject, NSApplicationDelegate {
         dropScreenContext()
         clearScreenTerms()
         if streamActive {
-            // Without stream_finish or a transcribe the engine emits no result for it; the
-            // next stream_start replaces it.
-            engine.send(["cmd": "stream_stop", "id": activeId ?? "p\(pass)"])
+            // Abandon the stream explicitly so segment buffers clear and idle trim can run.
+            engine.send(["cmd": "stream_abandon", "id": activeId ?? "p\(pass)"])
             streamActive = false
         } else {
             // No stream to stop, but the engine heard the key go down (`prewarm`): tell it the
@@ -4234,7 +4524,7 @@ final class AppController: NSObject, NSApplicationDelegate {
         e2eTrace = nil
         state.fadeOut()  // nothing pasted: the light fades, no snap
         hideAfter(BarStages.fadeOutSeconds)
-        if competitors.hasPendingPrompt {
+        if delivered == nil, competitors.hasPendingPrompt {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
                 self?.presentCompetitorPromptWhenIdle()
             }
@@ -4300,7 +4590,7 @@ final class AppController: NSObject, NSApplicationDelegate {
         }
         let target = dictationTarget
         let textbox = appStore.settings.textboxContext ? dictationTextbox : nil
-        let screen = screenCollection.text
+        let screen = screenCollection.activePromptText()
         let history = appStore.settings.localHistory
         let terms = activeScreenTerms
         run(
@@ -4376,7 +4666,8 @@ final class AppController: NSObject, NSApplicationDelegate {
             executableName: app?.executableURL?.lastPathComponent ?? app?.localizedName)
         let name = app?.localizedName
         let pid = app?.processIdentifier
-        let watchEdits = appStore.settings.editLearning
+        // A delivered capture is never pasted, so there is no paste to learn edits from.
+        let watchEdits = appStore.settings.editLearning && delivered == nil
         let readsFields = readTextbox || watchEdits
         let screenContext = appStore.settings.screenContext
         dictationTargetTask = Task { [weak self] in
@@ -4400,7 +4691,11 @@ final class AppController: NSObject, NSApplicationDelegate {
                 self.engine.send(["cmd": "stream_app", "id": pass, "app": target.enginePayload])
             }
             self.dictationTextbox = field.textbox
-            self.editLearning.store(field.editSnapshot, passID: pass)
+            if let snapshot = field.editSnapshot {
+                self.editLearning.store(snapshot, passID: pass)
+            } else {
+                self.editLearning.store(nil, passID: pass)
+            }
             if target.denied {
                 self.dropScreenContext()
             } else if self.screenStartAwaitsTarget {
@@ -4432,7 +4727,15 @@ final class AppController: NSObject, NSApplicationDelegate {
         else { return }
         let token = screenVocabulary.begin()
         let bundleID = target.bundleID
+        let urlHost = target.urlHost
         let denylist = appStore.settings.screenContextDenylist
+        let cachedTerms = screenVocabularyLRU.terms(
+            for: bundleID, host: urlHost, denylist: denylist)
+        if !cachedTerms.isEmpty {
+            activeScreenTerms = cachedTerms
+            screenTermsSent = true
+            engine.send(["cmd": "screen_terms", "terms": cachedTerms])
+        }
         let known = Set(
             appStore.dictionaryEntries.flatMap { [$0.phrase] + ($0.replacement.map { [$0] } ?? []) })
         Task { [weak self] in
@@ -4443,19 +4746,28 @@ final class AppController: NSObject, NSApplicationDelegate {
                 let terms = text.map { ScreenVocabularyExtractor.extract(from: $0, known: known) }
                 return (terms ?? [], Int(Date().timeIntervalSince(started) * 1_000))
             }.value
-            self?.applyScreenTerms(terms, token: token, elapsedMs: elapsedMs)
+            self?.applyScreenTerms(
+                terms, token: token, elapsedMs: elapsedMs, bundleID: bundleID, host: urlHost,
+                denylist: denylist)
         }
     }
 
-    private func applyScreenTerms(_ terms: [String], token: Int, elapsedMs: Int) {
+    private func applyScreenTerms(
+        _ terms: [String], token: Int, elapsedMs: Int, bundleID: String?, host: String?,
+        denylist: [String]
+    ) {
         // A read from a dictation that already ended, or was superseded, is dropped.
         guard screenVocabulary.accept(token) else { return }
         // Counts only: window text and terms never reach the log.
         NSLog("phonon screen vocabulary: \(terms.count) terms in \(elapsedMs) ms")
-        guard !terms.isEmpty else { return }
-        activeScreenTerms = terms
+        screenVocabularyLRU.record(
+            terms: terms, bundleID: bundleID, host: host, denylist: denylist)
+        let merged = screenVocabularyLRU.mergedTerms(
+            fresh: terms, bundleID: bundleID, host: host, denylist: denylist)
+        guard !merged.isEmpty else { return }
+        activeScreenTerms = merged
         screenTermsSent = true
-        engine.send(["cmd": "screen_terms", "terms": terms])
+        engine.send(["cmd": "screen_terms", "terms": merged])
     }
 
     /// The dictation is over (pasted, cancelled, dropped, superseded): its terms must never
@@ -4558,8 +4870,12 @@ final class AppController: NSObject, NSApplicationDelegate {
                 }.value
                 reads = ScreenContextCapture.keptReads(reads, allowed: focusedPage, now: after)
             }
+            let frontWindowID = frontPID.flatMap { ScreenContextCapture.frontWindow(of: $0)?.id }
             guard !Task.isCancelled, let self, self.screenReads.isCurrent(token) else { return }
-            for read in reads { self.screenCollection.add(keys: read.keys, text: read.text) }
+            for read in reads {
+                let focused = frontWindowID.map { read.windowIDs.contains($0) } ?? false
+                self.screenCollection.add(keys: read.keys, text: read.text, isFocused: focused)
+            }
             self.screenInitialDone = true
             self.screenContextUpdated()
         }
@@ -4621,7 +4937,9 @@ final class AppController: NSObject, NSApplicationDelegate {
             // A read from before a reset (new dictation, private target) is
             // dropped whole: its text must never reach the correction.
             guard let self, self.screenReads.finish(token), !Task.isCancelled else { return }
-            if let text { self.screenCollection.add(keys: [window.captureKey], text: text) }
+            if let text {
+                self.screenCollection.add(keys: [window.captureKey], text: text, isFocused: true)
+            }
             self.screenContextUpdated()
         }
         screenSwitchTasks.append(task)
@@ -4653,7 +4971,7 @@ final class AppController: NSObject, NSApplicationDelegate {
     private func sendStreamScreenContext() {
         guard engineStreamRefine, isRecording else { return }
         let id = activeId ?? "p\(pass)"  // the stream's id (startAsrStream)
-        let text = screenCollection.text
+        let text = screenCollection.activePromptText()
         guard !text.isEmpty, text != streamScreenTextSent else { return }
         streamScreenTextSent = text
         engine.send(withScreenTerms(["cmd": "screen_context", "id": id, "text": text]))
@@ -4705,7 +5023,10 @@ final class AppController: NSObject, NSApplicationDelegate {
         if e2eTrace?.passId == id {
             e2eTrace?.polishSubmittedNs = DispatchTime.now().uptimeNanoseconds
         }
-        engine.send(withScreenTerms(polishCommand(text: text, id: id, context: screenCollection.text)))
+        if delivered?.passID == id { delivered?.polishSubmittedNs = DispatchTime.now().uptimeNanoseconds }
+        engine.send(
+            withScreenTerms(
+                polishCommand(text: text, id: id, context: screenCollection.activePromptText())))
         // The terms are in the correction now; a read finishing later is no use.
         screenVocabulary.cancel()
     }
@@ -4901,6 +5222,7 @@ final class AppController: NSObject, NSApplicationDelegate {
         // After the checks below settle `inputMonitoringAvailable`.
         defer { DispatchQueue.main.async { [weak self] in self?.refreshStatusTitle() } }
         warmMicrophoneIfAuthorized()
+        if appStore.settings.screenContext { ScreenContextCapture.warmUp() }
         guard CGPreflightListenEventAccess() else {
             if let eventTap { CGEvent.tapEnable(tap: eventTap, enable: false) }
             appStore.inputMonitoringAvailable = false
@@ -5125,6 +5447,9 @@ final class AppController: NSObject, NSApplicationDelegate {
     private func holdKey(
         _ edge: HoldKeyEdges.Edge, source: String, eventNs: UInt64, callbackNs: UInt64
     ) {
+        // A delivered capture that is recording owns the mic; the key press is ignored
+        // whole, so its latch stays as it was.
+        guard !(delivered != nil && isRecording) else { return }
         // Settings is recording a key to bind: a press must not start a dictation (a
         // release still ends one, so nothing is left recording).
         if appStore.isRecordingShortcut && (edge == .down || edge == .repress) { return }
@@ -5286,6 +5611,7 @@ final class AppController: NSObject, NSApplicationDelegate {
 
     @objc func quit() {
         terminating = true
+        captureServer?.stop()
         engineRestartWork?.cancel()
         screenContextTask?.cancel()
         stopScreenSwitchWatch()
@@ -5297,8 +5623,78 @@ final class AppController: NSObject, NSApplicationDelegate {
         NSApp.terminate(nil)
     }
 
+    private func installLifecycleObservers() {
+        sleepObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.willSleepNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleSystemSleep()
+            }
+        }
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleSystemWake()
+            }
+        }
+        let pressure = DispatchSource.makeMemoryPressureSource(
+            eventMask: [.warning, .critical], queue: .main)
+        pressure.setEventHandler { [weak self] in
+            MainActor.assumeIsolated {
+                self?.handleMemoryPressure()
+            }
+        }
+        pressure.resume()
+        memoryPressureSource = pressure
+    }
+
+    private func handleSystemSleep() {
+        AppIcons.clearCache()
+        liveText.clearWidthCache()
+        if !appStore.settings.soundFeedback { cues.release() }
+        if !isRecording {
+            recorder.releaseHardware()
+        }
+        if !isRecording && !processing {
+            engine.send(["cmd": "trim"])
+        }
+    }
+
+    private func handleSystemWake() {
+        warmMicrophoneIfAuthorized()
+    }
+
+    private func handleMemoryPressure() {
+        AppIcons.clearCache()
+        liveText.clearWidthCache()
+        if !appStore.settings.soundFeedback { cues.release() }
+        if !isRecording && !processing {
+            engine.send(["cmd": "trim"])
+        }
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         terminating = true
+        if let frontmostAppObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(frontmostAppObserver)
+            self.frontmostAppObserver = nil
+        }
+        if let sleepObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(sleepObserver)
+            self.sleepObserver = nil
+        }
+        if let wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
+            self.wakeObserver = nil
+        }
+        memoryPressureSource?.cancel()
+        memoryPressureSource = nil
+        captureServer?.stop()
         ducker.restoreNow()
         engineRestartWork?.cancel()
         screenContextTask?.cancel()
@@ -5321,6 +5717,145 @@ final class AppController: NSObject, NSApplicationDelegate {
     ) -> Bool {
         if !flag { showMainWindow() }
         return true
+    }
+}
+
+// MARK: - Capture socket host
+
+/// capture.sock (CaptureSocket.swift): a delivered capture runs the keyboard dictation's
+/// pipeline (warm mic, streaming ASR, final ASR, correction, macros) and ends in
+/// `finishDelivered`, which hands the text to the client. While it is open, `PasteGuard`
+/// makes `Typer.emit` refuse, so nothing can reach the clipboard or Command-V.
+extension AppController: CaptureHost {
+    var phononVersion: String {
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev"
+    }
+
+    var keyboardDictationActive: Bool { isRecording || processing }
+
+    fileprivate func startCaptureSocket() {
+        do {
+            (captureServer, captureCoordinator) = try CaptureSocketServer.serve(host: self)
+        } catch {
+            NSLog("phonon capture: socket not started: \(error)")
+        }
+    }
+
+    func beginDeliveredCapture(_ request: CaptureBegin) -> Result<Int, CaptureFailure> {
+        guard !isRecording, !processing, delivered == nil else { return .failure(.busy) }
+        let startedNs = DispatchTime.now().uptimeNanoseconds
+        var capture = DeliveredPass(captureID: request.id, pill: request.pill)
+        // The context is read now, while the user speaks, so the final never waits on it.
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+        let front = NSWorkspace.shared.frontmostApplication.flatMap {
+            $0.processIdentifier == ownPID ? nil : $0
+        }
+        let fields = request.context
+        let bundleID = front?.bundleIdentifier
+        let name = front?.localizedName
+        let pid = front?.processIdentifier
+        let denylist = appStore.settings.screenContextDenylist
+        capture.context = Task.detached(priority: .userInitiated) {
+            CaptureContextSnapshot.read(
+                requested: fields, bundleID: bundleID, name: name, pid: pid, denylist: denylist)
+        }
+        delivered = capture
+        PasteGuard.deliveredCaptureActive = true
+        startDictation(source: "capture-socket")
+        guard isRecording else {
+            capture.context?.cancel()
+            delivered = nil
+            PasteGuard.deliveredCaptureActive = false
+            return .failure(.mic)
+        }
+        delivered?.passID = activeId
+        NSLog("phonon capture: \(request.id) recording as \(activeId ?? "?")")
+        return .success(Self.elapsedMs(since: startedNs))
+    }
+
+    func endDeliveredCapture(id: String) {
+        guard delivered?.captureID == id, isRecording else { return }
+        stopDictation(source: "capture-socket")
+    }
+
+    func cancelDeliveredCapture(id: String) {
+        guard delivered?.captureID == id else { return }
+        abandonDelivered(code: nil)
+    }
+
+    /// End the open delivered capture without text: stop the recording, or drop the
+    /// correction in flight, and say why to the client (`code`), unless it cancelled.
+    fileprivate func abandonDelivered(code: String?) {
+        guard delivered != nil else { return }
+        if isRecording {
+            discardDictation()
+        } else if processing {
+            if let id = DeliveredAbandonPolicy.dictationEndID(
+                processing: processing, activeId: activeId, code: code)
+            {
+                engine.send(["cmd": "dictation_end", "id": id])
+            }
+            if let pendingTranscribe { MicRecorder.discardWav(at: pendingTranscribe.path) }
+            pendingTranscribe = nil
+            submittedTranscribe = nil
+            pendingFinalPolish = nil
+            screenWaitWork?.cancel()
+            screenWaitWork = nil
+            clearScreenTerms()
+            processing = false
+            finishRecordingRetention()
+        }
+        // Results still on their way for this pass no longer match and are dropped.
+        activeId = nil
+        hidePill()
+        if let code {
+            failDelivered(code: code)
+        } else {
+            delivered?.context?.cancel()
+            delivered = nil
+            PasteGuard.deliveredCaptureActive = false
+        }
+    }
+
+    enum DeliveredAbandonPolicy {
+        /// Pass ID that needs `dictation_end` when a delivered capture is abandoned while
+        /// processing (e.g. cancelled or disconnected while WAV writing is pending after
+        /// `stream_finish`), so Rust releases its `finishing` entry and unblocks idle trim.
+        static func dictationEndID(processing: Bool, activeId: String?, code: String?) -> String? {
+            guard processing, code != "engine_restart", let activeId, !activeId.isEmpty else {
+                return nil
+            }
+            return activeId
+        }
+    }
+
+    /// Hand the delivered capture's text to its client, once its context is read.
+    fileprivate func finishDelivered(text: String, raw: String) {
+        guard let capture = delivered else { return }
+        delivered = nil
+        PasteGuard.deliveredCaptureActive = false
+        let refineMs = capture.polishSubmittedNs.map { Self.elapsedMs(since: $0) } ?? 0
+        Task { @MainActor [weak self] in
+            let context = await capture.context?.value ?? [:]
+            self?.captureCoordinator?.captureFinished(
+                id: capture.captureID,
+                CaptureFinal(
+                    text: text, raw: raw, asrMs: capture.asrMs, refineMs: refineMs,
+                    context: context))
+        }
+    }
+
+    fileprivate func failDelivered(code: String) {
+        guard let capture = delivered else { return }
+        delivered = nil
+        PasteGuard.deliveredCaptureActive = false
+        capture.context?.cancel()
+        captureCoordinator?.captureFailed(id: capture.captureID, code: code)
+    }
+
+    fileprivate static func elapsedMs(since startNs: UInt64) -> Int {
+        let now = DispatchTime.now().uptimeNanoseconds
+        return now > startNs ? Int((now - startNs) / 1_000_000) : 0
     }
 }
 

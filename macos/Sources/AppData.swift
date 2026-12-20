@@ -9,8 +9,9 @@ import ServiceManagement
 struct NativeSettings: Codable, Equatable {
     /// Schema 2 made screen OCR and recording retention opt-in. Schema 1 files
     /// keep the values their owner already saw in Settings. Schema 3 turned
-    /// meeting detection on by default (see `meetingCapture`).
-    static let currentSchemaVersion = 3
+    /// meeting detection on by default (see `meetingCapture`). Schema 4 turned
+    /// textbox context on by default.
+    static let currentSchemaVersion = 4
     /// 0 keeps recordings until they are deleted by hand.
     static let keepRecordingsForever = 0
 
@@ -157,7 +158,7 @@ struct NativeSettings: Codable, Equatable {
         editLearning: Bool = true,
         stylePreferences: [String: [String]] = [:],
         screenContextDenylist: [String] = ContextPolicy.defaultDenylist,
-        textboxContext: Bool = false,
+        textboxContext: Bool = true,
         meetingMode: MeetingMode = .standard,
         meetingRules: MeetingRuleBook = MeetingRuleBook(),
         meetingQuestionsAsked: Bool = false,
@@ -252,8 +253,11 @@ struct NativeSettings: Codable, Equatable {
         screenContextDenylist =
             try values.decodeIfPresent([String].self, forKey: .screenContextDenylist)
             ?? ContextPolicy.defaultDenylist
-        // Off until the user turns it on: it reads what they are typing.
-        textboxContext = try values.decodeIfPresent(Bool.self, forKey: .textboxContext) ?? false
+        // Every save writes every key, so a stored false before schema 4 is the old
+        // off-by-default, indistinguishable from a choice. Those files turn it on once;
+        // the next save writes schema 4, and from then on an explicit false is honored.
+        let storedTextboxContext = try values.decodeIfPresent(Bool.self, forKey: .textboxContext)
+        textboxContext = storedSchema < 4 ? true : (storedTextboxContext ?? true)
         // Every save writes every key, so a stored false before schema 3 is the old
         // off-by-default, indistinguishable from a choice. Those files turn it on once;
         // the next save writes schema 3, and from then on a false is the owner's.
@@ -488,6 +492,7 @@ struct NativeDictionaryEntry: Codable, Identifiable, Equatable {
     var source: String
     var starred: Bool
     var usageCount: UInt64
+    var lastUsedUnixMs: UInt64?
 
     var id: String { "\(phrase.lowercased())\u{0}\(replacement ?? "")" }
 
@@ -495,6 +500,7 @@ struct NativeDictionaryEntry: Codable, Identifiable, Equatable {
         case phrase, replacement, source, starred
         case spokenForms = "spoken_forms"
         case usageCount = "usage_count"
+        case lastUsedUnixMs = "last_used_unix_ms"
     }
 
     init(
@@ -503,7 +509,8 @@ struct NativeDictionaryEntry: Codable, Identifiable, Equatable {
         spokenForms: [String] = [],
         source: String = "phonon-app",
         starred: Bool = false,
-        usageCount: UInt64 = 0
+        usageCount: UInt64 = 0,
+        lastUsedUnixMs: UInt64? = nil
     ) {
         self.phrase = phrase
         self.replacement = replacement
@@ -511,6 +518,7 @@ struct NativeDictionaryEntry: Codable, Identifiable, Equatable {
         self.source = source
         self.starred = starred
         self.usageCount = usageCount
+        self.lastUsedUnixMs = lastUsedUnixMs
     }
 
     init(from decoder: Decoder) throws {
@@ -521,6 +529,7 @@ struct NativeDictionaryEntry: Codable, Identifiable, Equatable {
         source = try values.decodeIfPresent(String.self, forKey: .source) ?? ""
         starred = try values.decodeIfPresent(Bool.self, forKey: .starred) ?? false
         usageCount = try values.decodeIfPresent(UInt64.self, forKey: .usageCount) ?? 0
+        lastUsedUnixMs = try values.decodeIfPresent(UInt64.self, forKey: .lastUsedUnixMs)
     }
 }
 
@@ -1807,7 +1816,7 @@ final class NativeAppStore: ObservableObject {
         NSWorkspace.shared.activateFileViewerSelecting([mirrorDirectory])
     }
 
-    private func saveDictionary(_ entries: [NativeDictionaryEntry]) {
+    func saveDictionary(_ entries: [NativeDictionaryEntry]) {
         let sorted = entries.sorted {
             $0.phrase.localizedCaseInsensitiveCompare($1.phrase) == .orderedAscending
         }

@@ -599,6 +599,11 @@ final class LiveTextState: ObservableObject {
         lastDraftText = nil
         lastTranscriptText = nil
         changedSpans = []
+        widths.removeAll(keepingCapacity: false)
+    }
+
+    func clearWidthCache() {
+        widths.removeAll(keepingCapacity: false)
     }
 
     /// The mic heard a voice just now (the bar calls this from the level meter). The first
@@ -1144,7 +1149,8 @@ enum LiveSweep {
 
     /// 0...1 across one pass; stays at 1 (band off the right edge) during the rest.
     static func phase(at t: TimeInterval) -> Double {
-        let cycle = (t / period).truncatingRemainder(dividingBy: 1)
+        let raw = (t / period).truncatingRemainder(dividingBy: 1)
+        let cycle = raw < 0 ? raw + 1 : raw
         let moving = 1 - rest
         return LiveTextMotion.ease(min(cycle / moving, 1))
     }
@@ -1318,13 +1324,15 @@ struct LiveTextCard: View {
 /// the mouse, so it can never take focus or change where the paste goes. Its transparent
 /// area (the room the card grows into, and the shadow's margin) passes clicks through.
 final class LiveTextPanel: NSPanel {
-    /// Room around the card for its shadow (0 10px 24px in the mock).
+    /// Room around the card for its shadow (0 10px 24px in the mock) and the
+    /// CorrectionNote pill + shadow rendered beneath a 5-line card during final polish.
     static let sideMargin: CGFloat = 24
     static let topMargin: CGFloat = 6
-    static let bottomMargin: CGFloat = 24
+    static let bottomMargin: CGFloat = 46
+    static let correctionNoteReserve: CGFloat = 44
     static let size = NSSize(
         width: LiveTextMetrics.cardWidth + 2 * sideMargin,
-        height: topMargin + LiveTextMetrics.maxCardHeight + bottomMargin)
+        height: topMargin + LiveTextMetrics.maxCardHeight + max(bottomMargin, correctionNoteReserve))
     /// Gap between the overlay panel and the capsule's resting frame.
     static let gap: CGFloat = 4
     /// The capsule container's height (AppController.containerSize).
@@ -1447,7 +1455,12 @@ struct LiveTextTrace {
 
     /// Appends the dictation's line (nothing when it had no live-text events).
     mutating func finish() {
-        defer { start = nil }
+        defer {
+            start = nil
+            events.removeAll(keepingCapacity: false)
+            lastInput.removeAll(keepingCapacity: false)
+            lastCard.removeAll(keepingCapacity: false)
+        }
         guard start != nil, events.contains(where: { $0.kind != "voice_on" && $0.kind != "voice_off" })
         else { return }
         let started = Date(timeIntervalSinceReferenceDate: start ?? 0)
