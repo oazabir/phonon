@@ -811,6 +811,13 @@ def main() -> None:
             import fast_tdt
 
             fast_tdt.install()  # same tokens, fewer GPU round trips per decode step
+    except ModuleNotFoundError as e:
+        if not metal:
+            emit({"type": "error", "msg": f"weight materialization failed: {e}"})
+            traceback.print_exc(file=sys.stderr)
+            return
+        # Metal serves speech; the MLX fallback model is not installed, so there is nothing to size or pin
+        print(f"asr_server: MLX not available, skipped: {e}", file=sys.stderr, flush=True)
     except Exception as e:  # noqa: BLE001
         emit({"type": "error", "msg": f"weight materialization failed: {e}"})
         traceback.print_exc(file=sys.stderr)
