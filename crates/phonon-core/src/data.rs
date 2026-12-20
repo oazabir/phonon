@@ -1981,7 +1981,6 @@ mod tests {
         normalize_screen_terms, safe_polish_output, AsrTermEntry, DictionaryEntry, DictionaryFile,
         SettingsFile,
     };
-    use std::path::PathBuf;
 
     #[test]
     fn phonon_data_dir_overrides_the_application_support_folder() {

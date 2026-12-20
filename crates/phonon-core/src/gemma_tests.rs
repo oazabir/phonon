@@ -164,7 +164,7 @@ fn request_audio(body: &str) -> (Vec<f32>, String, u32) {
         .unwrap();
     assert_eq!(u32::from_le_bytes(wav[24..28].try_into().unwrap()), 16_000);
     let samples = wav[44..]
-        .chunks_exact(2)
+        .chunks(2)
         .map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32767.0)
         .collect();
     (

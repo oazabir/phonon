@@ -1680,7 +1680,7 @@ fn read_wav_mono(path: &Path) -> Result<(u32, Vec<f32>)> {
         .chunks_exact(2 * channels)
         .map(|frame| {
             frame
-                .chunks_exact(2)
+                .chunks(2)
                 .map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0)
                 .sum::<f32>()
                 / channels as f32
